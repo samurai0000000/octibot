@@ -1,6 +1,6 @@
 # OCTIBOT - AI Robot Starter Toolkit & SDK for OCTI
 
-**Version: 1.7.0**
+**Version: 1.8.0**
 
 Copyright (C) 2026, Charles Chiou
 
@@ -200,3 +200,11 @@ int main(int argc, char **argv) {
 
 - See **[`doc/WRITING_BOTS.md`](doc/WRITING_BOTS.md)** for a complete walk-through of `OctiBotAgent`, fast `captureSnapshot`/`restoreSnapshot` tree search, `StockAlphaBetaAgent` customization, and external engine integration.
 - See **[`doc/ROBOT_PROTOCOL.md`](doc/ROBOT_PROTOCOL.md)** for complete wire protocol details (HTTP REST + SSE, headers, superseding token lifecycle, and payload schemas).
+
+---
+
+## License
+
+`octibot` is released under the **MIT License**. See [`LICENSE`](LICENSE) for the full text.
+
+Bundled third-party submodules keep their own licenses: [`third_party/cpp-httplib`](third_party/cpp-httplib/LICENSE) (MIT) and [`third_party/json`](third_party/json/LICENSE.MIT) (MIT).
