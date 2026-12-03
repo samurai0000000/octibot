@@ -3711,7 +3711,11 @@ TEST(OctiBotPolicyAndOverrideClockTest, OctiCoreVersionInfoAndEngineTimedSoftSto
     }
     const std::string customProgVer = OctiCore::buildVersionInfo("mybot");
     CHECK_TRUE(customProgVer.rfind("mybot ", 0) == 0);
-    CHECK_EQUAL(std::string("1.9.0"), std::string(OCTI_VERSION_STRING));
+    const std::string expectedSemVer =
+        std::to_string(OCTI_VERSION_MAJOR) + "." +
+        std::to_string(OCTI_VERSION_MINOR) + "." +
+        std::to_string(OCTI_VERSION_PATCH);
+    CHECK_EQUAL(expectedSemVer, std::string(OCTI_VERSION_STRING));
 
     // Engine determinism when timedSoftStop == false vs clean early exit & safety guards when timedSoftStop == true
     OctiBoard board(GAME_MODE_2);
@@ -4309,6 +4313,260 @@ TEST(OctiBotPolicyAndOverrideClockTest, ReadOnlyChatCommandsVersionMuteTournamen
     CHECK_TRUE_TEXT(sawClockReply, "Expected bot to reply to @ro_chat_bot clock in lobby chat");
 
     liveRunner.stop();
+}
+
+namespace {
+
+class RaceInjectBotRunner : public OctiBotRunner {
+public:
+    using OctiBotRunner::OctiBotRunner;
+    ~RaceInjectBotRunner() override { stop(); }
+
+    std::atomic<bool> enableStandUp{false};
+    std::string standUpRoom;
+    std::atomic<bool> standUpInjectTriggered{false};
+    std::atomic<bool> standUpOverrideApplied{false};
+    BotMatchOverride standUpInjectedOv;
+    std::string standUpOverrideErr;
+
+    std::atomic<bool> enableCommitFailRace{false};
+    std::string commitFailRoom;
+    std::atomic<bool> commitRaceTriggered{false};
+    std::atomic<bool> commitOverrideApplied{false};
+    BotMatchOverride commitInjectedOv;
+    std::string commitOverrideErr;
+    std::thread::id workerThreadId;
+
+    void triggerWake(bool mr, bool ml) { wakeLoop(mr, ml); }
+
+protected:
+    void onRunnerLoopStarted() override {
+        OctiBotRunner::onRunnerLoopStarted();
+        workerThreadId = std::this_thread::get_id();
+    }
+
+    bool shouldStandUpAndUnhostWaitingRoom(const std::string &roomId) const override {
+        return enableStandUp.load() && !standUpRoom.empty() && roomId == standUpRoom;
+    }
+
+    void onRoomClosedOrLeft(const std::string &roomId) override {
+        OctiBotRunner::onRoomClosedOrLeft(roomId);
+        if (std::this_thread::get_id() == workerThreadId &&
+            enableStandUp.load() && roomId == standUpRoom &&
+            !standUpInjectTriggered.load()) {
+            std::thread inj([this]() {
+                std::string sum, err;
+                const bool ok = applyMatchOverride(standUpInjectedOv, sum, err);
+                standUpOverrideErr = err;
+                standUpOverrideApplied.store(ok);
+            });
+            inj.join();
+            standUpInjectTriggered.store(true);
+        }
+    }
+
+    bool onBeforeCommitMatch(const std::string &roomId,
+                             std::string &outDeclineReason) override {
+        if (std::this_thread::get_id() == workerThreadId &&
+            enableCommitFailRace.load() && !commitFailRoom.empty() &&
+            roomId == commitFailRoom && !commitRaceTriggered.load()) {
+            outDeclineReason = "simulated busy host";
+            std::thread inj([this]() {
+                std::string sum, err;
+                const bool ok = applyMatchOverride(commitInjectedOv, sum, err);
+                commitOverrideErr = err;
+                commitOverrideApplied.store(ok);
+            });
+            inj.join();
+            commitRaceTriggered.store(true);
+            return false;
+        }
+        return OctiBotRunner::onBeforeCommitMatch(roomId, outDeclineReason);
+    }
+};
+
+}  // namespace
+
+TEST(OctiBotPolicyAndOverrideClockTest,
+     StandUpWaitingRoomRacePreservesConcurrentlyArmedMatchOverrideAndSse) {
+    auto owner = loginTestHuman(*env, "sub-race-owner", "race_owner");
+    auto rA = env->store.createRobot(owner.profile.playerId, "race_host_bot", "Race Host Bot");
+    auto rB = env->store.createRobot(owner.profile.playerId, "race_join_bot", "Race Join Bot");
+    auto rC = env->store.createRobot(owner.profile.playerId, "race_commit_bot", "Race Commit Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rA.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rB.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rC.status));
+
+    OctiNetworkClient obsClient;
+    obsClient.setEndpoint("127.0.0.1", env->port);
+    obsClient.setSessionToken(owner.sessionToken);
+
+    // 1. Subcase A: Bot B stands up from waiting room R1 because shouldStandUpAndUnhostWaitingRoom(R1)
+    // fires; concurrently, applyMatchOverride(join R2, allowRobots=true) runs during onRoomClosedOrLeft(R1)
+    // before standUpFromWaitingRoomWithoutResign stops SSE and before loopStep calls clearMatchOverrideIfSeq.
+    OctiBotConfigStore cfgA;
+    cfgA.set("server_host", "127.0.0.1");
+    cfgA.set("server_port", std::to_string(env->port));
+    cfgA.set("robot_name", "race_host_bot");
+    cfgA.set("bot_token", rA.rawToken);
+    cfgA.set("table_behavior", "idle");
+    cfgA.set("opponent_filter", "humans_only");
+    cfgA.set("verbosity", "0");
+    cfgA.set("max_search_depth", "1");
+    cfgA.set("time_budget_ms", "80");
+    cfgA.set("post_game_linger_sec", "0");
+
+    OctiBotConfigStore cfgB = cfgA;
+    cfgB.set("robot_name", "race_join_bot");
+    cfgB.set("bot_token", rB.rawToken);
+    cfgB.set("table_behavior", "host_only");
+    cfgB.set("host_mode", "2P");
+    cfgB.set("host_bases", "3");
+    cfgB.set("host_allow_robots", "false");
+
+    std::string err;
+    OctiBotRunner runnerA(std::make_unique<StockAlphaBetaAgent>(cfgA), cfgA);
+    CHECK_TRUE_TEXT(runnerA.connectAndAuthenticate(err), err.c_str());
+    runnerA.start();
+
+    CreateTableRequest hostR2;
+    hostR2.mode = "2P";
+    hostR2.bases = 3;
+    hostR2.allowRobots = true;
+    hostR2.seat = 1;
+    std::string roomR2;
+    int seatR2 = 0;
+    CHECK_TRUE_TEXT(runnerA.hostRoomWithRequest(hostR2, roomR2, seatR2, err), err.c_str());
+
+    RaceInjectBotRunner runnerB(std::make_unique<StockAlphaBetaAgent>(cfgB), cfgB);
+    CHECK_TRUE_TEXT(runnerB.connectAndAuthenticate(err), err.c_str());
+    runnerB.standUpInjectedOv.active = true;
+    runnerB.standUpInjectedOv.targetRoomId = roomR2;
+    runnerB.standUpInjectedOv.allowRobots = true;
+    runnerB.standUpInjectedOv.remainingGames = 1;
+    runnerB.start();
+
+    std::string roomR1;
+    for (int i = 0; i < 120; ++i) {
+        std::string cur = runnerB.currentRoomId();
+        if (!cur.empty() && runnerB.currentPhase() == "WAITING_FOR_PLAYERS") {
+            roomR1 = cur;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK_FALSE_TEXT(roomR1.empty(), "Expected runnerB to host waiting room R1");
+
+    runnerB.standUpRoom = roomR1;
+    runnerB.enableStandUp.store(true);
+    runnerB.triggerWake(true, true);
+
+    for (int i = 0; i < 160 && !runnerB.standUpInjectTriggered.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK_TRUE_TEXT(runnerB.standUpInjectTriggered.load(), "Expected standUp inject trigger to fire");
+    CHECK_TRUE_TEXT(runnerB.standUpOverrideApplied.load(),
+                    ("Expected applyMatchOverride(R2) to succeed: " + runnerB.standUpOverrideErr).c_str());
+
+    // Disable forced standup and verify R2 is seated, SSE is alive, override allowRobots stayed intact,
+    // and both humans_only bots play >= 2 plies in IN_PROGRESS without ply-0 abort/resignation.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    runnerB.enableStandUp.store(false);
+    CHECK_EQUAL(roomR2, runnerB.currentRoomId());
+    CHECK_TRUE_TEXT(runnerB.networkClient().isGameEventStreamActive(),
+                    "Expected concurrent join R2 game SSE stream not to be killed by old R1 standup");
+    const BotMatchOverride ovB = runnerB.matchOverride();
+    CHECK_TRUE_TEXT(ovB.active && ovB.allowRobots && ovB.targetRoomId == roomR2,
+                    "Expected concurrently armed matchOverride for R2 to remain active with allowRobots=true");
+
+    int maxPly = 0;
+    bool abortedAtPly0 = false;
+    for (int i = 0; i < 200; ++i) {
+        auto gv = obsClient.fetchGameView(roomR2);
+        if (gv.ok) {
+            maxPly = std::max(maxPly, gv.data.plyCount);
+            if ((gv.data.phase == "FINISHED" || gv.data.phase == "GAME_OVER" ||
+                 gv.data.phase == "ABANDONED") &&
+                gv.data.plyCount == 0) {
+                abortedAtPly0 = true;
+                break;
+            }
+            if (maxPly >= 2) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    CHECK_FALSE_TEXT(abortedAtPly0, "R2 must not abort at ply 0 under opponent_filter=humans_only");
+    CHECK_TRUE_TEXT(maxPly >= 2, "Expected bots in R2 to play >= 2 moves without ply-0 abort");
+
+    runnerB.stop();
+    runnerA.stop();
+
+    // 2. Subcase B: onBeforeCommitMatch returns false on waiting room R3 while an older override
+    // targeting R3 is active; concurrently a newer override targeting R4 is armed. Clear-if-seq must
+    // NOT wipe R4's newer override.
+    CreateTableRequest extR4;
+    extR4.mode = "2P";
+    extR4.bases = 3;
+    extR4.allowRobots = true;
+    extR4.seat = 1;
+    auto resR4 = obsClient.createTable(extR4);
+    CHECK_TRUE(resR4.ok);
+    const std::string roomR4 = resR4.data.roomId;
+
+    OctiBotConfigStore cfgC = cfgA;
+    cfgC.set("robot_name", "race_commit_bot");
+    cfgC.set("bot_token", rC.rawToken);
+    cfgC.set("table_behavior", "host_only");
+    cfgC.set("host_mode", "2P");
+    cfgC.set("host_bases", "3");
+    cfgC.set("host_allow_robots", "false");
+
+    RaceInjectBotRunner runnerC(std::make_unique<StockAlphaBetaAgent>(cfgC), cfgC);
+    CHECK_TRUE_TEXT(runnerC.connectAndAuthenticate(err), err.c_str());
+
+    CreateTableRequest hostR3;
+    hostR3.mode = "2P";
+    hostR3.bases = 3;
+    hostR3.allowRobots = false;
+    hostR3.seat = 1;
+    std::string roomR3;
+    int seatR3 = 0;
+    CHECK_TRUE_TEXT(runnerC.hostRoomWithRequest(hostR3, roomR3, seatR3, err), err.c_str());
+
+    std::string sum, ovErr;
+    BotMatchOverride oldOvR3;
+    oldOvR3.active = true;
+    oldOvR3.targetRoomId = roomR3;
+    oldOvR3.allowRobots = true;
+    oldOvR3.remainingGames = 1;
+    CHECK_TRUE_TEXT(runnerC.applyMatchOverride(oldOvR3, sum, ovErr), ovErr.c_str());
+
+    runnerC.commitInjectedOv.active = true;
+    runnerC.commitInjectedOv.targetRoomId = roomR4;
+    runnerC.commitInjectedOv.allowRobots = true;
+    runnerC.commitInjectedOv.remainingGames = 1;
+    runnerC.commitFailRoom = roomR3;
+    runnerC.enableCommitFailRace.store(true);
+    runnerC.start();
+
+    for (int i = 0; i < 160 && !runnerC.commitRaceTriggered.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK_TRUE_TEXT(runnerC.commitRaceTriggered.load(), "Expected commit-fail inject trigger to fire");
+    CHECK_TRUE_TEXT(runnerC.commitOverrideApplied.load(),
+                    ("Expected concurrent applyMatchOverride(R4) to succeed: " + runnerC.commitOverrideErr).c_str());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    runnerC.enableCommitFailRace.store(false);
+    const BotMatchOverride ovC = runnerC.matchOverride();
+    CHECK_TRUE_TEXT(ovC.active && ovC.allowRobots && ovC.targetRoomId == roomR4,
+                    "Expected newer R4 override to survive failed commit-check clear of old R3 override");
+    CHECK_EQUAL(roomR4, runnerC.currentRoomId());
+
+    runnerC.stop();
+    obsClient.leaveTable(roomR4);
 }
 
 int main(int argc, char **argv) {

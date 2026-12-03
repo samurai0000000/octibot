@@ -2039,6 +2039,7 @@ void OctiBotRunner::armMatchOverrideWithGrace(const BotMatchOverride &ov,
     const std::string normTargetRoom = normalizeHandleOrId(ov.targetRoomId, '#');
     std::lock_guard<std::mutex> lock(_stateMutex);
     _matchOverride = ov;
+    ++_matchOverrideSeq;
     _matchOverrideDeferredRoomId =
         (_currentPhase == "IN_PROGRESS" && !_currentRoomId.empty() &&
          _currentRoomId != normTargetRoom)
@@ -2400,14 +2401,12 @@ bool OctiBotRunner::standUpFromWaitingRoomWithoutResign(const std::string &rawRo
                                                         bool &outTransitionedToInProgress) {
     outTransitionedToInProgress = false;
     std::string roomId = normalizeHandleOrId(rawRoomId, '#');
-    bool wasCurrent = false;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         if (roomId.empty()) {
             roomId = _currentRoomId;
         }
         if (roomId == _currentRoomId && !roomId.empty()) {
-            wasCurrent = true;
             if (_currentPhase == "IN_PROGRESS" || _activeGameView.phase == "IN_PROGRESS") {
                 outTransitionedToInProgress = true;
                 return false;
@@ -2511,6 +2510,7 @@ bool OctiBotRunner::standUpFromWaitingRoomWithoutResign(const std::string &rawRo
         return false;
     }
 
+    bool clearedCurrent = false;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _chatMutedRooms.erase(roomId);
@@ -2529,30 +2529,37 @@ bool OctiBotRunner::standUpFromWaitingRoomWithoutResign(const std::string &rawRo
             _resumedActiveRoomId.clear();
             _lastLoggedPlyCount = -1;
             _postGameSilenceStartMs.store(0);
-            wasCurrent = true;
+            clearedCurrent = true;
         }
     }
     onRoomClosedOrLeft(roomId);
     onMatchReleased(roomId);
-    if (wasCurrent) {
-        _client.stopGameEventStream();
-        if (_running && !_superseded && !_client.isLobbyEventStreamActive()) {
-            std::uint64_t resumeSeq = 0;
-            {
-                std::lock_guard<std::mutex> lock(_stateMutex);
-                if (_lastProcessedLobbyChatSeq > 0) {
-                    resumeSeq = static_cast<std::uint64_t>(_lastProcessedLobbyChatSeq);
-                }
-                _lastLobbyStreamRestartMs = nowMs();
-            }
-            _client.startLobbyEventStream(resumeSeq,
-                [this](const SseEvent &ev) {
-                    handleLobbySseEvent(ev.event, ev.dataJson);
-                });
+    if (clearedCurrent) {
+        bool stillEmpty = false;
+        {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            stillEmpty = _currentRoomId.empty();
         }
-        logMsg(2, "Stood up from waiting room #" + roomId + " without resigning.");
-        notifyEvent("ROOM_LEFT");
-        wakeLoop(true, true);
+        if (stillEmpty) {
+            _client.stopGameEventStream();
+            if (_running && !_superseded && !_client.isLobbyEventStreamActive()) {
+                std::uint64_t resumeSeq = 0;
+                {
+                    std::lock_guard<std::mutex> lock(_stateMutex);
+                    if (_lastProcessedLobbyChatSeq > 0) {
+                        resumeSeq = static_cast<std::uint64_t>(_lastProcessedLobbyChatSeq);
+                    }
+                    _lastLobbyStreamRestartMs = nowMs();
+                }
+                _client.startLobbyEventStream(resumeSeq,
+                    [this](const SseEvent &ev) {
+                        handleLobbySseEvent(ev.event, ev.dataJson);
+                    });
+            }
+            logMsg(2, "Stood up from waiting room #" + roomId + " without resigning.");
+            notifyEvent("ROOM_LEFT");
+            wakeLoop(true, true);
+        }
     }
     return true;
 }
@@ -2606,7 +2613,7 @@ LeaveRoomResult OctiBotRunner::leaveRoomWithOptions(const std::string &rawRoomId
                                   bool stoodUpPly0,
                                   const std::string &finalPhase,
                                   int finalPlyCount) -> LeaveRoomResult {
-        bool clearedCurrent = wasCurrent;
+        bool clearedCurrent = false;
         {
             std::lock_guard<std::mutex> lock(_stateMutex);
             _excludedRoomId = roomId;
@@ -2636,28 +2643,35 @@ LeaveRoomResult OctiBotRunner::leaveRoomWithOptions(const std::string &rawRoomId
         onRoomClosedOrLeft(roomId);
         onMatchReleased(roomId);
         if (clearedCurrent) {
-            _client.stopGameEventStream();
-            if (_running && !_superseded && !_client.isLobbyEventStreamActive()) {
-                std::uint64_t resumeSeq = 0;
-                {
-                    std::lock_guard<std::mutex> lock(_stateMutex);
-                    if (_lastProcessedLobbyChatSeq > 0) {
-                        resumeSeq = static_cast<std::uint64_t>(_lastProcessedLobbyChatSeq);
+            bool stillEmpty = false;
+            {
+                std::lock_guard<std::mutex> lock(_stateMutex);
+                stillEmpty = _currentRoomId.empty();
+            }
+            if (stillEmpty) {
+                _client.stopGameEventStream();
+                if (_running && !_superseded && !_client.isLobbyEventStreamActive()) {
+                    std::uint64_t resumeSeq = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(_stateMutex);
+                        if (_lastProcessedLobbyChatSeq > 0) {
+                            resumeSeq = static_cast<std::uint64_t>(_lastProcessedLobbyChatSeq);
+                        }
+                        _lastLobbyStreamRestartMs = nowMs();
                     }
-                    _lastLobbyStreamRestartMs = nowMs();
+                    _client.startLobbyEventStream(resumeSeq,
+                        [this](const SseEvent &ev) {
+                            handleLobbySseEvent(ev.event, ev.dataJson);
+                        });
                 }
-                _client.startLobbyEventStream(resumeSeq,
-                    [this](const SseEvent &ev) {
-                        handleLobbySseEvent(ev.event, ev.dataJson);
-                    });
+                if (stoodUpPly0) {
+                    logMsg(2, "Stood up from table #" + roomId + " at Ply 0 without resigning.");
+                } else {
+                    logMsg(2, "Left table #" + roomId + (resigned ? " (resigned active game)" : ""));
+                }
+                notifyEvent("ROOM_LEFT");
+                wakeLoop(true, true);
             }
-            if (stoodUpPly0) {
-                logMsg(2, "Stood up from table #" + roomId + " at Ply 0 without resigning.");
-            } else {
-                logMsg(2, "Left table #" + roomId + (resigned ? " (resigned active game)" : ""));
-            }
-            notifyEvent("ROOM_LEFT");
-            wakeLoop(true, true);
         }
         LeaveRoomResult done;
         done.ok = true;
@@ -2975,17 +2989,38 @@ BotMatchOverride OctiBotRunner::matchOverride() const {
     return _matchOverride;
 }
 
+void OctiBotRunner::clearMatchOverrideLocked() {
+    _matchOverride = BotMatchOverride();
+    _matchOverrideDeferredRoomId.clear();
+    _matchOverrideRequesterHandle.clear();
+    _matchOverrideRequesterIsRobot = false;
+    _matchOverrideJoinGraceUntilMs = 0;
+    ++_matchOverrideSeq;
+}
+
 void OctiBotRunner::clearMatchOverride() {
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
-        _matchOverride = BotMatchOverride();
-        _matchOverrideDeferredRoomId.clear();
-        _matchOverrideRequesterHandle.clear();
-        _matchOverrideRequesterIsRobot = false;
-        _matchOverrideJoinGraceUntilMs = 0;
+        clearMatchOverrideLocked();
     }
     wakeLoop(true, true);
     logMsg(2, "[MatchOverride] Cleared match override; reverted to normal policy.");
+}
+
+bool OctiBotRunner::clearMatchOverrideIfSeq(std::uint64_t expectedSeq) {
+    if (expectedSeq == 0) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (!_matchOverride.active || _matchOverrideSeq != expectedSeq) {
+            return false;
+        }
+        clearMatchOverrideLocked();
+    }
+    wakeLoop(true, true);
+    logMsg(2, "[MatchOverride] Cleared match override; reverted to normal policy.");
+    return true;
 }
 
 bool OctiBotRunner::checkAgentSupportsVariant(const OctiVariantSpec &spec,
@@ -3188,6 +3223,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         }
     }
 
+    std::uint64_t armedSeq = 0;
     auto failUnsupported = [&](const OctiVariantSpec &badSpec, const std::string &reason) -> bool {
         errorOut = reason;
         if (outVariantUnsupported) {
@@ -3196,7 +3232,9 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         if (outUnsupportedSpec) {
             *outUnsupportedSpec = badSpec;
         }
-        clearMatchOverride();
+        if (armedSeq != 0) {
+            clearMatchOverrideIfSeq(armedSeq);
+        }
         return false;
     };
     auto failResourceMaxed = [&](const std::string &reason) -> bool {
@@ -3204,7 +3242,9 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         if (outResourceMaxedOut) {
             *outResourceMaxedOut = true;
         }
-        clearMatchOverride();
+        if (armedSeq != 0) {
+            clearMatchOverrideIfSeq(armedSeq);
+        }
         return false;
     };
 
@@ -3298,9 +3338,10 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         }
     }
 
-    auto armOverrideState = [&](const std::string &deferredRoomId = std::string()) {
+    auto armOverrideState = [&](const std::string &deferredRoomId = std::string()) -> std::uint64_t {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _matchOverride = ov;
+        const std::uint64_t newSeq = ++_matchOverrideSeq;
         _matchOverrideDeferredRoomId = deferredRoomId;
         _matchOverrideJoinGraceUntilMs = 0;
         if (!ov.targetRoomId.empty() && _excludedRoomId == ov.targetRoomId) {
@@ -3311,11 +3352,12 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
             _excludedPlayerHandle.clear();
             _excludedPlayerUntilMs = 0;
         }
+        return newSeq;
     };
 
     if (!ov.targetRoomId.empty() && curRoom == ov.targetRoomId) {
         if (curPhase != "IN_PROGRESS") {
-            armOverrideState();
+            armedSeq = armOverrideState();
         }
         wakeLoop(true, true);
         outSummary = "Already in requested table #" + ov.targetRoomId + ".";
@@ -3323,7 +3365,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
     }
 
     if (curPhase == "IN_PROGRESS") {
-        armOverrideState(curRoom);
+        armedSeq = armOverrideState(curRoom);
         logMsg(2, "[MatchOverride] Queued override during active game in #" + curRoom);
         wakeLoop(true, true);
         outSummary = "Match override queued for after current game in #" + curRoom + ".";
@@ -3335,7 +3377,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         if (!canCommitToMatch(ov.targetRoomId, "match_override", resReason)) {
             return failResourceMaxed(resReason);
         }
-        armOverrideState();
+        armedSeq = armOverrideState();
         wakeLoop(true, true);
         outSummary = "Match override activated: target_player=" +
                      (ov.targetPlayerHandle.empty() ? "(any)" : ("@" + ov.targetPlayerHandle)) +
@@ -3349,7 +3391,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         if (!canCommitToMatch(ov.targetRoomId, "match_override", resReason)) {
             return failResourceMaxed(resReason);
         }
-        armOverrideState();
+        armedSeq = armOverrideState();
         logMsg(2, "[MatchOverride] Activated room override: target_room=#" + ov.targetRoomId);
         if (curRoom == ov.targetRoomId) {
             wakeLoop(true, true);
@@ -3431,7 +3473,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
             if (!canCommitToMatch(compatibleJoinTable->roomId, "match_override_join", resReason)) {
                 return failResourceMaxed(resReason);
             }
-            armOverrideState();
+            armedSeq = armOverrideState();
             if (curRoom != compatibleJoinTable->roomId) {
                 if (!curRoom.empty()) {
                     std::string dummyErr;
@@ -3451,7 +3493,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
                 if (joinMaxed) {
                     return failResourceMaxed(errorOut);
                 }
-                clearMatchOverride();
+                clearMatchOverrideIfSeq(armedSeq);
                 return false;
             }
             outSummary = "Waiting in table #" + curRoom + " with @" + curTarget + ".";
@@ -3473,7 +3515,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
             return failResourceMaxed(resReason);
         }
 
-        armOverrideState();
+        armedSeq = armOverrideState();
         if (!curRoom.empty()) {
             std::string dummyErr;
             leaveRoomById(curRoom, dummyErr);
@@ -3485,7 +3527,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
             if (hostMaxed) {
                 return failResourceMaxed(errorOut);
             }
-            clearMatchOverride();
+            clearMatchOverrideIfSeq(armedSeq);
             return false;
         }
         {
@@ -3519,7 +3561,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         return failResourceMaxed(resReason);
     }
 
-    armOverrideState();
+    armedSeq = armOverrideState();
     if (!curRoom.empty()) {
         std::string dummyErr;
         leaveRoomById(curRoom, dummyErr);
@@ -3531,7 +3573,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         if (hostMaxed) {
             return failResourceMaxed(errorOut);
         }
-        clearMatchOverride();
+        clearMatchOverrideIfSeq(armedSeq);
         return false;
     }
     {
@@ -3648,10 +3690,14 @@ void OctiBotRunner::drainPendingSseActions() {
 
             if (act.proposal.type == "REMATCH_REQUEST") {
                 bool hasDeferredOverrideForRoom = false;
+                std::uint64_t rematchOvSeq = 0;
                 {
                     std::lock_guard<std::mutex> lock(_stateMutex);
                     hasDeferredOverrideForRoom =
                         _matchOverride.active && _matchOverrideDeferredRoomId == curRoom;
+                    if (_matchOverride.active && _matchOverrideDeferredRoomId != curRoom) {
+                        rematchOvSeq = _matchOverrideSeq;
+                    }
                 }
                 if (hasDeferredOverrideForRoom) {
                     _client.submitGameAction(curRoom, "decline_rematch");
@@ -3665,7 +3711,7 @@ void OctiBotRunner::drainPendingSseActions() {
                     _client.submitGameAction(curRoom, "decline_rematch");
                     emitVariantDeclineMessage("game", curRoom, proposerHandle, proposerIsRobot,
                                               remSpec, remReason, true);
-                    clearMatchOverride();
+                    clearMatchOverrideIfSeq(rematchOvSeq);
                     std::string leaveErr;
                     leaveRoomById(curRoom, leaveErr);
                     break;
@@ -3676,7 +3722,7 @@ void OctiBotRunner::drainPendingSseActions() {
                            " (hardware resources maxed out)");
                     _client.submitGameAction(curRoom, "decline_rematch");
                     emitResourceMaxedDeclineMessage("game", curRoom, proposerHandle, proposerIsRobot);
-                    clearMatchOverride();
+                    clearMatchOverrideIfSeq(rematchOvSeq);
                     std::string leaveErr;
                     leaveRoomById(curRoom, leaveErr);
                     break;
@@ -3705,7 +3751,14 @@ void OctiBotRunner::drainPendingSseActions() {
                                " (hardware resources maxed out on commit)");
                         _client.submitGameAction(curRoom, "decline_rematch");
                         emitResourceMaxedDeclineMessage("game", curRoom, proposerHandle, proposerIsRobot);
-                        clearMatchOverride();
+                        std::uint64_t commitOvSeq = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(_stateMutex);
+                            if (_matchOverride.active && _matchOverrideDeferredRoomId != curRoom) {
+                                commitOvSeq = _matchOverrideSeq;
+                            }
+                        }
+                        clearMatchOverrideIfSeq(commitOvSeq);
                         std::string leaveErr;
                         leaveRoomById(curRoom, leaveErr);
                         break;
@@ -3805,6 +3858,8 @@ void OctiBotRunner::loopStep() {
     std::string roomId;
     bool explicitAllowRobotsForRoom = false;
     BotMatchOverride ov;
+    std::uint64_t ovSeq = 0;
+    std::string ovDeferredRoom;
     std::string exclRoom;
     std::int64_t exclRoomUntil = 0;
     std::string exclPlayer;
@@ -3816,6 +3871,8 @@ void OctiBotRunner::loopStep() {
         explicitAllowRobotsForRoom =
             (!_currentRoomId.empty() && _explicitAllowRobotsRoomId == _currentRoomId);
         ov = _matchOverride;
+        ovSeq = ov.active ? _matchOverrideSeq : 0;
+        ovDeferredRoom = _matchOverrideDeferredRoomId;
         exclRoom = _excludedRoomId;
         exclRoomUntil = _excludedRoomUntilMs;
         exclPlayer = _excludedPlayerHandle;
@@ -3846,6 +3903,8 @@ void OctiBotRunner::loopStep() {
                     return;
                 }
                 ov = _matchOverride;
+                ovSeq = ov.active ? _matchOverrideSeq : 0;
+                ovDeferredRoom = _matchOverrideDeferredRoomId;
                 graceUntilMs = _matchOverrideJoinGraceUntilMs;
                 ovRequesterHandle = _matchOverrideRequesterHandle;
                 ovRequesterIsRobot = _matchOverrideRequesterIsRobot;
@@ -3860,8 +3919,7 @@ void OctiBotRunner::loopStep() {
                 bool whoIsRobot = !ovRequesterHandle.empty()
                     ? ovRequesterIsRobot
                     : isKnownRobotHandle(who);
-                clearMatchOverride();
-                if (!who.empty()) {
+                if (clearMatchOverrideIfSeq(ovSeq) && !who.empty()) {
                     emitVariantDeclineMessage("lobby", "", who, whoIsRobot, badSpec, badReason);
                 }
             };
@@ -3870,8 +3928,7 @@ void OctiBotRunner::loopStep() {
                 bool whoIsRobot = !ovRequesterHandle.empty()
                     ? ovRequesterIsRobot
                     : isKnownRobotHandle(who);
-                clearMatchOverride();
-                if (!who.empty()) {
+                if (clearMatchOverrideIfSeq(ovSeq) && !who.empty()) {
                     emitResourceMaxedDeclineMessage("lobby", "", who, whoIsRobot);
                 }
             };
@@ -4554,7 +4611,7 @@ void OctiBotRunner::loopStep() {
                     }
                     std::string leaveErr;
                     leaveRoomById(roomId, leaveErr);
-                    clearMatchOverride();
+                    clearMatchOverrideIfSeq(ovSeq);
                     return;
                 }
             }
@@ -4621,7 +4678,7 @@ void OctiBotRunner::loopStep() {
                 bool transitionedToInProgress = false;
                 standUpFromWaitingRoomWithoutResign(roomId, transitionedToInProgress);
                 if (!transitionedToInProgress && !overrideTargetsDifferentRoom) {
-                    clearMatchOverride();
+                    clearMatchOverrideIfSeq(ovSeq);
                 }
                 return;
             }
@@ -4644,7 +4701,7 @@ void OctiBotRunner::loopStep() {
                     bool transitionedToInProgress = false;
                     standUpFromWaitingRoomWithoutResign(roomId, transitionedToInProgress);
                     if (!transitionedToInProgress && !overrideTargetsDifferentRoom) {
-                        clearMatchOverride();
+                        clearMatchOverrideIfSeq(ovSeq);
                     }
                     return;
                 }
@@ -4773,8 +4830,9 @@ void OctiBotRunner::loopStep() {
                                                 reqRob = _matchOverrideRequesterIsRobot;
                                             }
                                         }
-                                        clearMatchOverride();
-                                        emitVariantDeclineMessage("lobby", "", reqH, reqRob, hopSpec, hopReason);
+                                        if (clearMatchOverrideIfSeq(ovSeq)) {
+                                            emitVariantDeclineMessage("lobby", "", reqH, reqRob, hopSpec, hopReason);
+                                        }
                                         return;
                                     }
                                     std::string hopResReason;
@@ -4790,8 +4848,9 @@ void OctiBotRunner::loopStep() {
                                                 reqRob = _matchOverrideRequesterIsRobot;
                                             }
                                         }
-                                        clearMatchOverride();
-                                        emitResourceMaxedDeclineMessage("lobby", "", reqH, reqRob);
+                                        if (clearMatchOverrideIfSeq(ovSeq)) {
+                                            emitResourceMaxedDeclineMessage("lobby", "", reqH, reqRob);
+                                        }
                                         return;
                                     }
                                     std::string dummyErr;
@@ -4854,9 +4913,22 @@ void OctiBotRunner::loopStep() {
                                               activeSpec, activeVarReason, true);
                     std::string leaveErr;
                     leaveRoomById(roomId, leaveErr);
-                    clearMatchOverride();
+                    if (ovDeferredRoom != roomId) {
+                        clearMatchOverrideIfSeq(ovSeq);
+                    }
                     return;
                 }
+            }
+            {
+                std::lock_guard<std::mutex> lock(_stateMutex);
+                if (_currentRoomId != roomId) {
+                    return;
+                }
+                ov = _matchOverride;
+                ovSeq = ov.active ? _matchOverrideSeq : 0;
+                ovDeferredRoom = _matchOverrideDeferredRoomId;
+                explicitAllowRobotsForRoom =
+                    (!_currentRoomId.empty() && _explicitAllowRobotsRoomId == _currentRoomId);
             }
             bool allowRobotsNow =
                 (_activeGameView.isTournamentRoom && _policy.acceptTournamentMatches()) ||
@@ -4946,9 +5018,7 @@ void OctiBotRunner::loopStep() {
                         } else {
                             _matchOverride.remainingGames--;
                             if (_matchOverride.remainingGames <= 0) {
-                                _matchOverride = BotMatchOverride();
-                                _matchOverrideDeferredRoomId.clear();
-                                _matchOverrideJoinGraceUntilMs = 0;
+                                clearMatchOverrideLocked();
                                 overrideExpired = true;
                             } else if (_matchOverride.targetPlayerHandle.find(',') != std::string::npos) {
                                 _matchOverride.targetPlayerHandle =
@@ -5151,11 +5221,15 @@ void OctiBotRunner::playEngineTurn() {
     bool edgeless = false;
     GameViewData gameViewSnap;
     std::int64_t gameViewFetchedMs = 0;
+    std::uint64_t turnOvSeq = 0;
 
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         roomId = _currentRoomId;
         mySeat = _currentSeat;
+        if (_matchOverride.active && _matchOverrideDeferredRoomId != _currentRoomId) {
+            turnOvSeq = _matchOverrideSeq;
+        }
         gameViewSnap = _activeGameView;
         gameViewFetchedMs = _activeGameViewFetchedMs;
         fen = _activeGameView.fen;
@@ -5204,7 +5278,7 @@ void OctiBotRunner::playEngineTurn() {
         emitVariantDeclineMessage("game", roomId, oppH, oppRob, turnSpec, reason, true);
         std::string leaveErr;
         leaveRoomById(roomId, leaveErr);
-        clearMatchOverride();
+        clearMatchOverrideIfSeq(turnOvSeq);
     };
 
     {

@@ -385,6 +385,8 @@ private:
                                  bool *outResourceMaxedOut);
     CreateTableRequest buildOverrideHostRequest(const BotMatchOverride &ov,
                                                 const std::string &curTarget) const;
+    void clearMatchOverrideLocked();
+    bool clearMatchOverrideIfSeq(std::uint64_t expectedSeq);
     bool applyMatchOverrideImpl(const BotMatchOverride &ov,
                                 std::string &outSummary,
                                 std::string &errorOut,
@@ -449,6 +451,7 @@ private:
     std::unique_ptr<OctiBoard> _activeBoard;
     BotMoveTelemetry _lastTelemetry;
     BotMatchOverride _matchOverride;
+    std::uint64_t _matchOverrideSeq = 0;
     std::string _matchOverrideDeferredRoomId;
     std::string _matchOverrideRequesterHandle;
     bool _matchOverrideRequesterIsRobot = false;
