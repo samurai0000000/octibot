@@ -99,3 +99,13 @@ When `OctiBotAgent::versionString()` returns a non-empty string, `OctiBotRunner:
 
 - **Upstream `octibot` SDK** provides the deterministic read-only baseline documented above (`version`, `ping`, `uptime`, `policy`, `clock`, `help`) out of the box with zero external dependencies.
 - **Downstream bot deployments** (such as multi-engine fleet forks) may layer additional interactive commands (`info`, `eval`, `play`, match requests, or owner controls) inside `onLobbyChatReceived` / `onGameChatReceived` while delegating `version`, `ping`, `uptime`, `policy`, and `clock` to `OctiBotRunner::tryHandleReadOnlyChatCommand(..., /*includeHelp=*/false)` to guarantee consistent single replies with zero double-reply.
+
+### 4.1 Parsing Owner & Match Spec Text (OctiBotMatchSpec)
+
+Upstream `octibot_sdk` also provides pure, deterministic match-specification primitives in `OctiBotMatchSpec.hxx` so downstream extensions can parse owner or match-directive text without duplicating tokenizer or clock-validation logic:
+
+- **`parseMatchSpecText(const std::string &text)`**: Pure, exception-free, allocation-bounded (`<= 4096` bytes) scan of whitespace- and comma-separated tokens (skipping `@handle`, `#room`, and bare `g-...` room IDs). Recognizes canonical OCTI variant codes (`2P_3B`, `2P_1B`, `4P`, `OFK`, and `_SP` / `_ED` / `_SPED` suffixes) and explicit clock specs (`<M>m+<S>s`, `<M>m+<S>`, `<M>+<S>` within `1 <= M <= 1440` minutes and `0 <= S <= 3600` seconds, optional `timed` keyword before a valid timed token, or `untimed`). Fails closed (`ok == false` with a bounded `<= 160`-byte `error` reason) on malformed `+` tokens, bare duration units (`10m`, `30s`, `10min`, `1h`), conflicting variant/clock tokens, or ambiguous clock prose (`minutes`, `seconds`, `increment`, or `timed` without a valid clock token).
+- **`applyMatchSpecToOverride(const MatchSpecParseResult &spec, BotMatchOverride &ov)`**: Applies only the variant and/or clock fields present in `spec` onto a one-shot `BotMatchOverride` without clearing pre-populated fields (clearing millisecond fields cleanly when `untimed` is specified).
+- **`formatClockLabel(bool timed, std::int64_t initialMs, std::int64_t incrementMs)`**: Formats canonical clock labels (`"10m+0s"`, `"5m+3s"`, `"90s+2s"`, `"500ms+0ms"`, or `"untimed"`), which `OctiBotRunner::applyMatchOverride` also appends (`clock=<label>`) across all hosted and joined override summaries.
+
+Upstream `octibot_sdk` intentionally provides only these pure parsing, override-application, and formatting primitives; interactive chat command authorization and multi-bot dispatch remain strictly downstream inside `onLobbyChatReceived` / `onGameChatReceived`.

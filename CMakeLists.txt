@@ -45,6 +45,7 @@ endif()
 
 add_library(octibot_sdk STATIC
     sdk/src/OctiBotConfig.cxx
+    sdk/src/OctiBotMatchSpec.cxx
     sdk/src/OctiBotPolicy.cxx
     sdk/src/OctiBotRunner.cxx
 )

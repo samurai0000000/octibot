@@ -5,6 +5,7 @@
  */
 
 #include "OctiBotRunner.hxx"
+#include "OctiBotMatchSpec.hxx"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -1430,25 +1431,36 @@ bool matchesExplicitOverrideVariant(const OctiVariantSpec &tSpec,
     return true;
 }
 
-bool matchesExplicitOverrideTable(const TableSummaryInfo &t,
-                                  const OctiVariantSpec &tSpec,
+bool matchesExplicitOverrideClock(bool roomTimed,
+                                  std::int64_t roomInitMs,
+                                  std::int64_t roomIncMs,
                                   const BotMatchOverride &ov) {
-    if (!matchesExplicitOverrideVariant(tSpec, ov)) {
-        return false;
-    }
     if (ov.hasHostTimeControl || ov.hasHostInitialMs || ov.hasHostIncrementMs) {
         const bool wantTimed = ov.hasHostTimeControl ? ov.hostTimeControlEnabled : true;
-        if (t.timeControlEnabled != wantTimed) {
+        if (roomTimed != wantTimed) {
             return false;
         }
-        if (wantTimed && ov.hasHostInitialMs && t.initialMs != ov.hostInitialMs) {
+        if (wantTimed && ov.hasHostInitialMs && roomInitMs != ov.hostInitialMs) {
             return false;
         }
-        if (wantTimed && ov.hasHostIncrementMs && t.incrementMs != ov.hostIncrementMs) {
+        if (wantTimed && ov.hasHostIncrementMs && roomIncMs != ov.hostIncrementMs) {
             return false;
         }
     }
     return true;
+}
+
+bool matchesExplicitOverrideTable(const TableSummaryInfo &t,
+                                  const OctiVariantSpec &tSpec,
+                                  const BotMatchOverride &ov) {
+    return matchesExplicitOverrideVariant(tSpec, ov) &&
+           matchesExplicitOverrideClock(t.timeControlEnabled, t.initialMs, t.incrementMs, ov);
+}
+
+bool matchesExplicitOverrideGameView(const GameViewData &gv,
+                                     const BotMatchOverride &ov) {
+    return matchesExplicitOverrideVariant(OctiVariantSpec::fromGameView(gv), ov) &&
+           matchesExplicitOverrideClock(gv.timeControlEnabled, gv.initialMs, gv.incrementMs, ov);
 }
 
 std::string formatUptimeDuration(std::int64_t ms) {
@@ -3307,7 +3319,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         curPhase = _currentPhase;
     }
 
-    // If a specific targetRoomId is requested and we are connected, validate its variant BEFORE mutating state or leaving curRoom
+    // If a specific targetRoomId is requested and we are connected, validate its variant and explicit clock BEFORE mutating state or leaving curRoom
     if (!ov.targetRoomId.empty() && (_running || _client.isAuthenticated())) {
         auto gvRes = _client.fetchGameView(ov.targetRoomId);
         if (gvRes.ok) {
@@ -3315,6 +3327,18 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
             std::string varErr;
             if (!checkAgentSupportsVariant(roomSpec, varErr)) {
                 return failUnsupported(roomSpec, varErr);
+            }
+            if ((ov.hasHostTimeControl || ov.hasHostInitialMs || ov.hasHostIncrementMs) &&
+                !matchesExplicitOverrideClock(gvRes.data.timeControlEnabled,
+                                              gvRes.data.initialMs,
+                                              gvRes.data.incrementMs,
+                                              ov)) {
+                errorOut = "Requested table #" + ov.targetRoomId + " clock (" +
+                           formatClockLabel(gvRes.data.timeControlEnabled,
+                                            gvRes.data.initialMs,
+                                            gvRes.data.incrementMs) +
+                           ") does not match requested clock";
+                return false;
             }
         } else {
             bool foundRoomInList = false;
@@ -3327,6 +3351,18 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
                         std::string varErr;
                         if (!checkAgentSupportsVariant(roomSpec, varErr)) {
                             return failUnsupported(roomSpec, varErr);
+                        }
+                        if ((ov.hasHostTimeControl || ov.hasHostInitialMs || ov.hasHostIncrementMs) &&
+                            !matchesExplicitOverrideClock(t.timeControlEnabled,
+                                                          t.initialMs,
+                                                          t.incrementMs,
+                                                          ov)) {
+                            errorOut = "Requested table #" + ov.targetRoomId + " clock (" +
+                                       formatClockLabel(t.timeControlEnabled,
+                                                        t.initialMs,
+                                                        t.incrementMs) +
+                                       ") does not match requested clock";
+                            return false;
                         }
                         break;
                     }
@@ -3487,7 +3523,12 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
                         "@" + curTarget +
                         " Joined your table #" + compatibleJoinTable->roomId + " for our match!");
                     outSummary = "Joined @" + curTarget + "'s open table #" +
-                                 compatibleJoinTable->roomId + " (seat " + std::to_string(joinedSeat) + ").";
+                                 compatibleJoinTable->roomId + " (seat " + std::to_string(joinedSeat) +
+                                 ", clock=" +
+                                 formatClockLabel(compatibleJoinTable->timeControlEnabled,
+                                                  compatibleJoinTable->initialMs,
+                                                  compatibleJoinTable->incrementMs) +
+                                 ").";
                     return true;
                 }
                 if (joinMaxed) {
@@ -3543,9 +3584,14 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
             _client.postGameChat(targetWaitingRoomId, "ALL", inviteMsg);
             _client.unobserveTable(targetWaitingRoomId);
         }
-        outSummary = "Hosted table #" + hostedRoomId + " (allow_robots=" +
-                     (hostReq.allowRobots ? "true" : "false") + ") and invited @" +
-                     curTarget + ".";
+        outSummary = "Hosted table #" + hostedRoomId + " (mode=" + hostReq.mode +
+                     ", bases=" + std::to_string(hostReq.bases) +
+                     ", allow_robots=" + (hostReq.allowRobots ? "true" : "false") +
+                     ", clock=" +
+                     formatClockLabel(hostReq.timeControlEnabled,
+                                      hostReq.initialMs,
+                                      hostReq.incrementMs) +
+                     ") and invited @" + curTarget + ".";
         return true;
     }
 
@@ -3582,7 +3628,12 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
     }
     outSummary = "Hosted override table #" + hostedRoomId + " (mode=" + hostReq.mode +
                  ", bases=" + std::to_string(hostReq.bases) +
-                 ", allow_robots=" + (hostReq.allowRobots ? "true" : "false") + ").";
+                 ", allow_robots=" + (hostReq.allowRobots ? "true" : "false") +
+                 ", clock=" +
+                 formatClockLabel(hostReq.timeControlEnabled,
+                                  hostReq.initialMs,
+                                  hostReq.incrementMs) +
+                 ").";
     return true;
 }
 
@@ -4812,7 +4863,11 @@ void OctiBotRunner::loopStep() {
                                         break;
                                     }
                                 }
-                                if (hasTarget && (!targetIsRobot || !_activeGameView.allowRobots || roomId > t.roomId)) {
+                                const bool curRoomCompatibleWithOv =
+                                    matchesExplicitOverrideGameView(_activeGameView, ov) &&
+                                    (ov.targetRoomId.empty() || ov.targetRoomId == roomId);
+                                if (hasTarget && (!targetIsRobot || !_activeGameView.allowRobots ||
+                                                  !curRoomCompatibleWithOv || roomId > t.roomId)) {
                                     OctiVariantSpec hopSpec = OctiVariantSpec::fromTable(t);
                                     if (!matchesExplicitOverrideTable(t, hopSpec, ov)) {
                                         continue;

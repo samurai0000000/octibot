@@ -33,6 +33,7 @@
 #include "OctiBotAgent.hxx"
 #include "OctiBotConfig.hxx"
 #include "OctiBotEngine.hxx"
+#include "OctiBotMatchSpec.hxx"
 #include "OctiBotPolicy.hxx"
 #include "OctiBotRunner.hxx"
 #include "OctiCore.hxx"
@@ -4385,6 +4386,20 @@ protected:
     }
 };
 
+class GraceJoinBotRunner : public OctiBotRunner {
+public:
+    using OctiBotRunner::OctiBotRunner;
+    ~GraceJoinBotRunner() override { stop(); }
+
+    void armOverrideWithGraceAndWake(const BotMatchOverride &ov,
+                                     int graceMs,
+                                     const std::string &requesterHandle,
+                                     bool requesterIsRobot) {
+        armMatchOverrideWithGrace(ov, graceMs, requesterHandle, requesterIsRobot);
+        wakeLoop(true, true);
+    }
+};
+
 }  // namespace
 
 TEST(OctiBotPolicyAndOverrideClockTest,
@@ -4567,6 +4582,825 @@ TEST(OctiBotPolicyAndOverrideClockTest,
 
     runnerC.stop();
     obsClient.leaveTable(roomR4);
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, GeneralOverrideSummaryIncludesClockLabelTimedAndUntimed) {
+    auto owner = loginTestHuman(*env, "sub-gen-sum-owner", "gen_sum_owner");
+    auto r1 = env->store.createRobot(owner.profile.playerId, "gen_sum_bot", "General Summary Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r1.status));
+
+    OctiNetworkClient obsClient;
+    obsClient.setEndpoint("127.0.0.1", env->port);
+    obsClient.setSessionToken(owner.sessionToken);
+
+    OctiBotConfigStore cfg;
+    cfg.set("server_host", "127.0.0.1");
+    cfg.set("server_port", std::to_string(env->port));
+    cfg.set("robot_name", "gen_sum_bot");
+    cfg.set("bot_token", r1.rawToken);
+    cfg.set("table_behavior", "idle");
+    cfg.set("host_time_control_enabled", "false");
+    cfg.set("host_initial_ms", "0");
+    cfg.set("host_increment_ms", "0");
+    cfg.set("verbosity", "0");
+
+    OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string summary, err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+
+    // 1. "2P_3B 10m+0s" -> hosts 600000/0 2P_3B room and summary contains clock=10m+0s
+    {
+        const MatchSpecParseResult specTimed = parseMatchSpecText("2P_3B 10m+0s");
+        CHECK_TRUE(specTimed.ok);
+        BotMatchOverride ovTimed;
+        ovTimed.allowRobots = true;
+        ovTimed.remainingGames = 1;
+        applyMatchSpecToOverride(specTimed, ovTimed);
+
+        CHECK_TRUE_TEXT(runner.applyMatchOverride(ovTimed, summary, err), err.c_str());
+        const std::string timedRoom = runner.currentRoomId();
+        CHECK_FALSE(timedRoom.empty());
+        auto gv = obsClient.fetchGameView(timedRoom);
+        CHECK_TRUE(gv.ok);
+        CHECK_EQUAL("2P", gv.data.mode);
+        CHECK_EQUAL(3, gv.data.bases);
+        CHECK_TRUE(gv.data.timeControlEnabled);
+        CHECK_EQUAL(600000LL, gv.data.initialMs);
+        CHECK_EQUAL(0LL, gv.data.incrementMs);
+        CHECK_TRUE_TEXT(summary.find("clock=10m+0s") != std::string::npos, summary.c_str());
+
+        runner.clearMatchOverride();
+        runner.leaveRoomById(timedRoom, err);
+    }
+
+    // 2. "2P_3B" with host_time_control_enabled=false -> hosts untimed room and summary contains clock=untimed
+    {
+        const MatchSpecParseResult specUntimed = parseMatchSpecText("2P_3B");
+        CHECK_TRUE(specUntimed.ok);
+        BotMatchOverride ovUntimed;
+        ovUntimed.allowRobots = true;
+        ovUntimed.remainingGames = 1;
+        applyMatchSpecToOverride(specUntimed, ovUntimed);
+
+        CHECK_TRUE_TEXT(runner.applyMatchOverride(ovUntimed, summary, err), err.c_str());
+        const std::string untimedRoom = runner.currentRoomId();
+        CHECK_FALSE(untimedRoom.empty());
+        auto gv = obsClient.fetchGameView(untimedRoom);
+        CHECK_TRUE(gv.ok);
+        CHECK_FALSE(gv.data.timeControlEnabled);
+        CHECK_TRUE_TEXT(summary.find("clock=untimed") != std::string::npos, summary.c_str());
+
+        runner.clearMatchOverride();
+        runner.leaveRoomById(untimedRoom, err);
+    }
+
+    runner.stop();
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, TargetedHostAndJoinOverrideSummariesIncludeClockLabel) {
+    auto owner = loginTestHuman(*env, "sub-tgt-sum-owner", "tgt_sum_owner");
+    auto r1 = env->store.createRobot(owner.profile.playerId, "tgt_sum_bot1", "Targeted Summary Bot 1");
+    auto r2 = env->store.createRobot(owner.profile.playerId, "tgt_sum_bot2", "Targeted Summary Bot 2");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r1.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r2.status));
+
+    OctiNetworkClient raw2;
+    raw2.setEndpoint("127.0.0.1", env->port);
+    raw2.setBotToken(r2.rawToken);
+    CHECK_TRUE(raw2.connectRobot(false).ok);
+
+    OctiBotConfigStore cfg1;
+    cfg1.set("server_host", "127.0.0.1");
+    cfg1.set("server_port", std::to_string(env->port));
+    cfg1.set("robot_name", "tgt_sum_bot1");
+    cfg1.set("bot_token", r1.rawToken);
+    cfg1.set("table_behavior", "idle");
+    cfg1.set("host_time_control_enabled", "false");
+    cfg1.set("verbosity", "0");
+    cfg1.set("max_search_depth", "1");
+    cfg1.set("time_budget_ms", "80");
+
+    OctiBotRunner runner1(std::make_unique<StockAlphaBetaAgent>(cfg1), cfg1);
+    std::string err;
+    CHECK_TRUE_TEXT(runner1.connectAndAuthenticate(err), err.c_str());
+    runner1.start();
+
+    const MatchSpecParseResult spec = parseMatchSpecText("2P_3B 10m+0s");
+    CHECK_TRUE(spec.ok);
+
+    // 1. Hosting a new 10m+0s table for peer @tgt_sum_bot2 (OctiBotRunner.cxx:3546 branch)
+    {
+        BotMatchOverride ovHost;
+        ovHost.targetPlayerHandle = "tgt_sum_bot2";
+        ovHost.allowRobots = true;
+        ovHost.remainingGames = 1;
+        applyMatchSpecToOverride(spec, ovHost);
+
+        std::string hostSummary;
+        CHECK_TRUE_TEXT(runner1.applyMatchOverride(ovHost, hostSummary, err), err.c_str());
+        const std::string hostedRoom = runner1.currentRoomId();
+        CHECK_FALSE(hostedRoom.empty());
+        CHECK_TRUE_TEXT(hostSummary.find("mode=2P") != std::string::npos, hostSummary.c_str());
+        CHECK_TRUE_TEXT(hostSummary.find("bases=3") != std::string::npos, hostSummary.c_str());
+        CHECK_TRUE_TEXT(hostSummary.find("allow_robots=true") != std::string::npos, hostSummary.c_str());
+        CHECK_TRUE_TEXT(hostSummary.find("clock=10m+0s") != std::string::npos, hostSummary.c_str());
+
+        runner1.clearMatchOverride();
+        runner1.leaveRoomById(hostedRoom, err);
+    }
+
+    // 2. Joining peer @tgt_sum_bot2's already-open allow_robots=true 10m+0s table (OctiBotRunner.cxx:3489 branch)
+    {
+        CreateTableRequest openReq;
+        openReq.mode = "2P";
+        openReq.bases = 3;
+        openReq.allowRobots = true;
+        openReq.timeControlEnabled = true;
+        openReq.initialMs = 600000;
+        openReq.incrementMs = 0;
+        openReq.seat = 1;
+        auto openRes = raw2.createTable(openReq);
+        CHECK_TRUE(openRes.ok);
+
+        BotMatchOverride ovJoin;
+        ovJoin.targetPlayerHandle = "tgt_sum_bot2";
+        ovJoin.allowRobots = true;
+        ovJoin.remainingGames = 1;
+        applyMatchSpecToOverride(spec, ovJoin);
+
+        std::string joinSummary;
+        CHECK_TRUE_TEXT(runner1.applyMatchOverride(ovJoin, joinSummary, err), err.c_str());
+        CHECK_EQUAL(openRes.data.roomId, runner1.currentRoomId());
+        CHECK_TRUE_TEXT(joinSummary.find("clock=10m+0s") != std::string::npos, joinSummary.c_str());
+
+        raw2.resignGame(openRes.data.roomId);
+        runner1.clearMatchOverride();
+        runner1.leaveRoomById(openRes.data.roomId, err);
+    }
+
+    raw2.disconnectRobot();
+    runner1.stop();
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, ExplicitTargetRoomClockMismatchFailsClosedWithoutMutatingState) {
+    auto owner = loginTestHuman(*env, "sub-room-clk-owner", "room_clk_owner");
+    auto r1 = env->store.createRobot(owner.profile.playerId, "room_clk_bot1", "Room Clock Bot 1");
+    auto r2 = env->store.createRobot(owner.profile.playerId, "room_clk_bot2", "Room Clock Bot 2");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r1.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r2.status));
+
+    OctiNetworkClient obsClient;
+    obsClient.setEndpoint("127.0.0.1", env->port);
+    obsClient.setSessionToken(owner.sessionToken);
+
+    CreateTableRequest untimedReq;
+    untimedReq.mode = "2P";
+    untimedReq.bases = 3;
+    untimedReq.allowRobots = true;
+    untimedReq.timeControlEnabled = false;
+    untimedReq.seat = 1;
+    auto untimedCreated = obsClient.createTable(untimedReq);
+    CHECK_TRUE(untimedCreated.ok);
+    const std::string untimedRoom = untimedCreated.data.roomId;
+
+    OctiNetworkClient raw2;
+    raw2.setEndpoint("127.0.0.1", env->port);
+    raw2.setBotToken(r2.rawToken);
+    CHECK_TRUE(raw2.connectRobot(false).ok);
+
+    CreateTableRequest timed5sReq;
+    timed5sReq.mode = "2P";
+    timed5sReq.bases = 3;
+    timed5sReq.allowRobots = true;
+    timed5sReq.timeControlEnabled = true;
+    timed5sReq.initialMs = 600000;
+    timed5sReq.incrementMs = 5000;
+    timed5sReq.seat = 1;
+    auto timed5sCreated = raw2.createTable(timed5sReq);
+    CHECK_TRUE(timed5sCreated.ok);
+    const std::string timed5sRoom = timed5sCreated.data.roomId;
+
+    OctiBotConfigStore cfg1;
+    cfg1.set("server_host", "127.0.0.1");
+    cfg1.set("server_port", std::to_string(env->port));
+    cfg1.set("robot_name", "room_clk_bot1");
+    cfg1.set("bot_token", r1.rawToken);
+    cfg1.set("table_behavior", "idle");
+    cfg1.set("verbosity", "0");
+    cfg1.set("max_search_depth", "1");
+    cfg1.set("time_budget_ms", "80");
+
+    OctiBotRunner runner1(std::make_unique<StockAlphaBetaAgent>(cfg1), cfg1);
+    std::string summary, err;
+    CHECK_TRUE_TEXT(runner1.connectAndAuthenticate(err), err.c_str());
+    runner1.start();
+
+    // Seat runner1 in its own waiting room first to prove failed override does NOT vacate curRoom
+    CreateTableRequest priorReq;
+    priorReq.mode = "2P";
+    priorReq.bases = 3;
+    priorReq.allowRobots = false;
+    priorReq.timeControlEnabled = false;
+    priorReq.seat = 1;
+    std::string priorRoom;
+    int priorSeat = 0;
+    CHECK_TRUE_TEXT(runner1.hostRoomWithRequest(priorReq, priorRoom, priorSeat, err), err.c_str());
+    CHECK_EQUAL(priorRoom, runner1.currentRoomId());
+
+    // 1. Untimed room targeted with explicit 10m+0s fails closed
+    {
+        BotMatchOverride ovMismatch;
+        ovMismatch.targetRoomId = untimedRoom;
+        ovMismatch.allowRobots = true;
+        ovMismatch.hasHostTimeControl = true;
+        ovMismatch.hostTimeControlEnabled = true;
+        ovMismatch.hasHostInitialMs = true;
+        ovMismatch.hostInitialMs = 600000;
+        ovMismatch.hasHostIncrementMs = true;
+        ovMismatch.hostIncrementMs = 0;
+
+        CHECK_FALSE(runner1.applyMatchOverride(ovMismatch, summary, err));
+        CHECK_TRUE_TEXT(err.find("clock") != std::string::npos, err.c_str());
+        CHECK_FALSE(runner1.matchOverride().active);
+        CHECK_EQUAL(priorRoom, runner1.currentRoomId());
+
+        auto gvUntimed = obsClient.fetchGameView(untimedRoom);
+        CHECK_TRUE(gvUntimed.ok);
+        CHECK_EQUAL("WAITING_FOR_PLAYERS", gvUntimed.data.phase);
+    }
+
+    // 2. 10m+5s room targeted with explicit 10m+0s also fails closed
+    {
+        BotMatchOverride ovIncMismatch;
+        ovIncMismatch.targetRoomId = timed5sRoom;
+        ovIncMismatch.allowRobots = true;
+        applyMatchSpecToOverride(parseMatchSpecText("10m+0s"), ovIncMismatch);
+
+        CHECK_FALSE(runner1.applyMatchOverride(ovIncMismatch, summary, err));
+        CHECK_TRUE_TEXT(err.find("clock") != std::string::npos, err.c_str());
+        CHECK_FALSE(runner1.matchOverride().active);
+        CHECK_EQUAL(priorRoom, runner1.currentRoomId());
+    }
+
+    // 3. Joining targetRoomId when ov sets ONLY mode/bases without explicit clock fields still succeeds
+    {
+        BotMatchOverride ovModeOnly;
+        ovModeOnly.targetRoomId = untimedRoom;
+        ovModeOnly.allowRobots = true;
+        ovModeOnly.hostMode = "2P";
+        ovModeOnly.hostBases = 3;
+
+        CHECK_TRUE_TEXT(runner1.applyMatchOverride(ovModeOnly, summary, err), err.c_str());
+        CHECK_EQUAL(untimedRoom, runner1.currentRoomId());
+        obsClient.resignGame(untimedRoom);
+        runner1.clearMatchOverride();
+        runner1.leaveRoomById(untimedRoom, err);
+    }
+
+    raw2.leaveTable(timed5sRoom);
+    raw2.disconnectRobot();
+    runner1.stop();
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, IncompatibleAllowRobotsWaitingRoomTieBreakerHopsOutOfOlderRoom) {
+    auto owner = loginTestHuman(*env, "sub-tie-owner", "tie_owner");
+    auto rA = env->store.createRobot(owner.profile.playerId, "tie_bot_a", "Tie Bot A");
+    auto rB = env->store.createRobot(owner.profile.playerId, "tie_bot_b", "Tie Bot B");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rA.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rB.status));
+
+    OctiNetworkClient obsClient;
+    obsClient.setEndpoint("127.0.0.1", env->port);
+    obsClient.setSessionToken(owner.sessionToken);
+
+    // botB sits in older allow_robots=true waiting room R_B (10m+5s)
+    OctiBotConfigStore cfgB;
+    cfgB.set("server_host", "127.0.0.1");
+    cfgB.set("server_port", std::to_string(env->port));
+    cfgB.set("robot_name", "tie_bot_b");
+    cfgB.set("bot_token", rB.rawToken);
+    cfgB.set("table_behavior", "host_only");
+    cfgB.set("opponent_filter", "any");
+    cfgB.set("host_mode", "2P");
+    cfgB.set("host_bases", "3");
+    cfgB.set("host_allow_robots", "true");
+    cfgB.set("host_time_control_enabled", "true");
+    cfgB.set("host_initial_ms", "600000");
+    cfgB.set("host_increment_ms", "5000");
+    cfgB.set("verbosity", "0");
+    cfgB.set("max_search_depth", "1");
+    cfgB.set("time_budget_ms", "80");
+    cfgB.set("post_game_linger_sec", "0");
+
+    std::string err;
+    GraceJoinBotRunner botB(std::make_unique<StockAlphaBetaAgent>(cfgB), cfgB);
+    CHECK_TRUE_TEXT(botB.connectAndAuthenticate(err), err.c_str());
+    botB.start();
+
+    std::string roomB;
+    for (int i = 0; i < 120; ++i) {
+        const std::string cur = botB.currentRoomId();
+        const GameViewData gvB = botB.activeGameView();
+        if (!cur.empty() && botB.currentPhase() == "WAITING_FOR_PLAYERS" && gvB.roomId == cur) {
+            roomB = cur;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK_FALSE_TEXT(roomB.empty(), "Expected botB to host older allow_robots=true 10m+5s waiting room R_B");
+    CHECK_TRUE(botB.activeGameView().allowRobots);
+    CHECK_TRUE(botB.activeGameView().timeControlEnabled);
+    CHECK_EQUAL(600000LL, botB.activeGameView().initialMs);
+    CHECK_EQUAL(5000LL, botB.activeGameView().incrementMs);
+
+    // botA hosts newer R_A (10m+0s, R_B < R_A)
+    OctiBotConfigStore cfgA = cfgB;
+    cfgA.set("robot_name", "tie_bot_a");
+    cfgA.set("bot_token", rA.rawToken);
+    cfgA.set("table_behavior", "idle");
+    cfgA.set("host_time_control_enabled", "false");
+    cfgA.set("host_initial_ms", "0");
+    cfgA.set("host_increment_ms", "0");
+
+    OctiBotRunner botA(std::make_unique<StockAlphaBetaAgent>(cfgA), cfgA);
+    CHECK_TRUE_TEXT(botA.connectAndAuthenticate(err), err.c_str());
+    botA.start();
+
+    BotMatchOverride ovA;
+    ovA.targetPlayerHandle = "tie_bot_b";
+    ovA.allowRobots = true;
+    ovA.remainingGames = 1;
+    applyMatchSpecToOverride(parseMatchSpecText("2P_3B 10m+0s"), ovA);
+    std::string sumA;
+    CHECK_TRUE_TEXT(botA.applyMatchOverride(ovA, sumA, err), err.c_str());
+    const std::string roomA = botA.currentRoomId();
+    CHECK_FALSE(roomA.empty());
+    CHECK_TRUE(roomA != roomB);
+    CHECK_TRUE_TEXT(roomB < roomA, ("Expected R_B < R_A, got " + roomB + " vs " + roomA).c_str());
+
+    // botB with armMatchOverrideWithGrace (targetPlayerHandle=tie_bot_a, 10m+0s) must hop out of R_B into R_A
+    BotMatchOverride ovB;
+    ovB.active = true;
+    ovB.targetPlayerHandle = "tie_bot_a";
+    ovB.allowRobots = true;
+    ovB.remainingGames = 1;
+    applyMatchSpecToOverride(parseMatchSpecText("2P_3B 10m+0s"), ovB);
+    botB.armOverrideWithGraceAndWake(ovB, 5000, owner.profile.handle, false);
+
+    bool joinedAndInProgress = false;
+    for (int i = 0; i < 120; ++i) {
+        if (botB.currentRoomId() == roomA) {
+            auto gvA = obsClient.fetchGameView(roomA);
+            if (gvA.ok && gvA.data.phase == "IN_PROGRESS") {
+                CHECK_TRUE(gvA.data.timeControlEnabled);
+                CHECK_EQUAL(600000LL, gvA.data.initialMs);
+                CHECK_EQUAL(0LL, gvA.data.incrementMs);
+                joinedAndInProgress = true;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK_EQUAL(roomA, botB.currentRoomId());
+    CHECK_TRUE_TEXT(joinedAndInProgress, "Expected botB to hop out of R_B (10m+5s) into R_A (10m+0s)");
+
+    botB.stop();
+    botA.stop();
+}
+
+// ============================================================================
+// OctiBotMatchSpec Parser, Override Application & Clock Formatter Tests
+// ============================================================================
+
+TEST_GROUP(OctiBotMatchSpecParseTest) {
+};
+
+TEST(OctiBotMatchSpecParseTest, NominalTimedUntimedAndVariants) {
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("@a play @b 2P_3B 10m+0s");
+        CHECK_TRUE(r.ok);
+        CHECK_TRUE(r.error.empty());
+        CHECK_TRUE(r.hasVariant);
+        CHECK_EQUAL("2P", r.variant.mode);
+        CHECK_EQUAL(3, r.variant.bases);
+        CHECK_FALSE(r.variant.superProngs);
+        CHECK_FALSE(r.variant.edgeless);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(600000LL, r.clock.initialMs);
+        CHECK_EQUAL(0LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("5m+3s");
+        CHECK_TRUE(r.ok);
+        CHECK_FALSE(r.hasVariant);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(300000LL, r.clock.initialMs);
+        CHECK_EQUAL(3000LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("10m+0");
+        CHECK_TRUE(r.ok);
+        CHECK_FALSE(r.hasVariant);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(600000LL, r.clock.initialMs);
+        CHECK_EQUAL(0LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("10+0");
+        CHECK_TRUE(r.ok);
+        CHECK_FALSE(r.hasVariant);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(600000LL, r.clock.initialMs);
+        CHECK_EQUAL(0LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("2P_3B,10m+0s");
+        CHECK_TRUE(r.ok);
+        CHECK_TRUE(r.hasVariant);
+        CHECK_EQUAL("2P", r.variant.mode);
+        CHECK_EQUAL(3, r.variant.bases);
+        CHECK_FALSE(r.variant.superProngs);
+        CHECK_FALSE(r.variant.edgeless);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(600000LL, r.clock.initialMs);
+        CHECK_EQUAL(0LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("(2p_3b_sped, 10M+0S).");
+        CHECK_TRUE(r.ok);
+        CHECK_TRUE(r.hasVariant);
+        CHECK_EQUAL("2P", r.variant.mode);
+        CHECK_EQUAL(3, r.variant.bases);
+        CHECK_TRUE(r.variant.superProngs);
+        CHECK_TRUE(r.variant.edgeless);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(600000LL, r.clock.initialMs);
+        CHECK_EQUAL(0LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("timed 10m+0s");
+        CHECK_TRUE(r.ok);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(600000LL, r.clock.initialMs);
+        CHECK_EQUAL(0LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("@botA play @botB 2P_3B timed 10m+0s");
+        CHECK_TRUE(r.ok);
+        CHECK_TRUE(r.hasVariant);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(600000LL, r.clock.initialMs);
+        CHECK_EQUAL(0LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("untimed");
+        CHECK_TRUE(r.ok);
+        CHECK_FALSE(r.hasVariant);
+        CHECK_TRUE(r.clock.present);
+        CHECK_FALSE(r.clock.timed);
+        CHECK_EQUAL(0LL, r.clock.initialMs);
+        CHECK_EQUAL(0LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("2P_3B 2P_3B");
+        CHECK_TRUE(r.ok);
+        CHECK_TRUE(r.hasVariant);
+        CHECK_EQUAL("2P", r.variant.mode);
+        CHECK_EQUAL(3, r.variant.bases);
+        CHECK_FALSE(r.clock.present);
+    }
+}
+
+TEST(OctiBotMatchSpecParseTest, AbsentAndInertInputs) {
+    const std::vector<std::string> inertInputs = {
+        "",
+        "   \t\r\n\v\f,,,  ",
+        "@octibot-cc-ab1",
+        "#g-20261203-6842",
+        "g-20261203-6842",
+        "(@botA): (#g-20261203-6842), [g-20261203-6842]!",
+        "@botA play a second match with @botB",
+        "2p 1b 3b 1-base 3-base 4-player classic superprongs edgeless"
+    };
+    for (const std::string &in : inertInputs) {
+        const MatchSpecParseResult r = parseMatchSpecText(in);
+        CHECK_TRUE_TEXT(r.ok, ("Expected ok=true for inert input: " + in + " err=" + r.error).c_str());
+        CHECK_TRUE(r.error.empty());
+        CHECK_FALSE_TEXT(r.hasVariant, ("Expected hasVariant=false for: " + in).c_str());
+        CHECK_FALSE_TEXT(r.clock.present, ("Expected clock.present=false for: " + in).c_str());
+    }
+}
+
+TEST(OctiBotMatchSpecParseTest, BoundaryRangesAndLengthCap) {
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("1m+0s");
+        CHECK_TRUE(r.ok);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(60000LL, r.clock.initialMs);
+        CHECK_EQUAL(0LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("1440m+3600s");
+        CHECK_TRUE(r.ok);
+        CHECK_TRUE(r.clock.present);
+        CHECK_TRUE(r.clock.timed);
+        CHECK_EQUAL(86400000LL, r.clock.initialMs);
+        CHECK_EQUAL(3600000LL, r.clock.incrementMs);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("1441m+0s");
+        CHECK_FALSE(r.ok);
+        CHECK_FALSE(r.error.empty());
+        CHECK_TRUE(r.error.size() <= 160);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("0m+0s");
+        CHECK_FALSE(r.ok);
+        CHECK_FALSE(r.error.empty());
+        CHECK_TRUE(r.error.size() <= 160);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("10m+3601s");
+        CHECK_FALSE(r.ok);
+        CHECK_FALSE(r.error.empty());
+        CHECK_TRUE(r.error.size() <= 160);
+    }
+    {
+        const MatchSpecParseResult r = parseMatchSpecText("99999999999999999999m+0s");
+        CHECK_FALSE(r.ok);
+        CHECK_FALSE(r.error.empty());
+        CHECK_TRUE(r.error.size() <= 160);
+    }
+    {
+        const std::string spaces4096(4096, ' ');
+        const MatchSpecParseResult r = parseMatchSpecText(spaces4096);
+        CHECK_TRUE(r.ok);
+        CHECK_TRUE(r.error.empty());
+        CHECK_FALSE(r.hasVariant);
+        CHECK_FALSE(r.clock.present);
+    }
+    {
+        const std::string spaces4097(4097, ' ');
+        const MatchSpecParseResult r = parseMatchSpecText(spaces4097);
+        CHECK_FALSE(r.ok);
+        CHECK_FALSE(r.error.empty());
+        CHECK_TRUE(r.error.size() <= 160);
+    }
+}
+
+TEST(OctiBotMatchSpecParseTest, FaultFailClosedCases) {
+    const std::vector<std::string> malformedPlusCases = {
+        "10m+",
+        "10m+5x",
+        "+5s",
+        "-5m+0s",
+        "-10+0",
+        "10m+-5s",
+        "30s+5s",
+        "10+0s",
+        "(10m+abc)"
+    };
+    for (const std::string &in : malformedPlusCases) {
+        const MatchSpecParseResult r = parseMatchSpecText(in);
+        CHECK_FALSE_TEXT(r.ok, ("Expected ok=false for malformed plus token: " + in).c_str());
+        CHECK_FALSE(r.error.empty());
+        CHECK_TRUE(r.error.size() <= 160);
+        CHECK_TRUE_TEXT(r.error.find("use e.g. 10m+0s") != std::string::npos,
+                        ("Expected 'use e.g. 10m+0s' in error for: " + in + " got: " + r.error).c_str());
+    }
+
+    const std::vector<std::string> spacedPlusAndProseCases = {
+        "10m + 0s",
+        "10 + 0",
+        "timed",
+        "@botA play @botB timed 10",
+        "timed untimed",
+        "10 minutes",
+        "1 minute",
+        "30 seconds",
+        "0 increment",
+        "@octibot-helper set up @octibot-cc-nnue1 vs @octibot-cc-ab1, 2P 3-base classic, timed 10 minutes + 0 increment, 1 game"
+    };
+    for (const std::string &in : spacedPlusAndProseCases) {
+        const MatchSpecParseResult r = parseMatchSpecText(in);
+        CHECK_FALSE_TEXT(r.ok, ("Expected ok=false for prose/spaced clock: " + in).c_str());
+        CHECK_FALSE(r.error.empty());
+        CHECK_TRUE(r.error.size() <= 160);
+    }
+
+    const std::vector<std::string> bareDurationCases = {
+        "10m",
+        "0m",
+        "-5m",
+        "30s",
+        "600s",
+        "10min",
+        "10mins",
+        "10minute",
+        "10minutes",
+        "30sec",
+        "30secs",
+        "30second",
+        "30seconds",
+        "1h",
+        "2hr",
+        "2hrs",
+        "1hour",
+        "2hours",
+        "600000ms"
+    };
+    for (const std::string &in : bareDurationCases) {
+        const MatchSpecParseResult r = parseMatchSpecText(in);
+        CHECK_FALSE_TEXT(r.ok, ("Expected ok=false for bare duration: " + in).c_str());
+        CHECK_FALSE(r.error.empty());
+        CHECK_TRUE(r.error.size() <= 160);
+        CHECK_TRUE_TEXT(r.error.find("use e.g. 10m+0s") != std::string::npos,
+                        ("Expected 'use e.g. 10m+0s' in error for: " + in + " got: " + r.error).c_str());
+    }
+
+    const std::vector<std::string> conflictCases = {
+        "10m+0s 5m+0s",
+        "10m+0s 10m+0s",
+        "untimed 10m+0s",
+        "10m+0s untimed",
+        "untimed untimed",
+        "2P_3B 2P_1B",
+        "2P_3B OFK",
+        "2P_3B 2P_3B_SP"
+    };
+    for (const std::string &in : conflictCases) {
+        const MatchSpecParseResult r = parseMatchSpecText(in);
+        CHECK_FALSE_TEXT(r.ok, ("Expected ok=false for conflict input: " + in).c_str());
+        CHECK_FALSE(r.error.empty());
+        CHECK_TRUE(r.error.size() <= 160);
+    }
+}
+
+TEST(OctiBotMatchSpecParseTest, ApplyMatchSpecToOverrideAndFormatClockLabel) {
+    // 1. Both variant and timed clock present
+    {
+        BotMatchOverride ov;
+        ov.targetPlayerHandle = "peer_bot";
+        const MatchSpecParseResult spec = parseMatchSpecText("2P_1B_SPED 5m+3s");
+        CHECK_TRUE(spec.ok);
+        applyMatchSpecToOverride(spec, ov);
+        CHECK_EQUAL("peer_bot", ov.targetPlayerHandle);
+        CHECK_EQUAL("2P", ov.hostMode);
+        CHECK_EQUAL(1, ov.hostBases);
+        CHECK_TRUE(ov.hasHostSuperProngs);
+        CHECK_TRUE(ov.hostSuperProngs);
+        CHECK_TRUE(ov.hasHostEdgeless);
+        CHECK_TRUE(ov.hostEdgeless);
+        CHECK_TRUE(ov.hasHostTimeControl);
+        CHECK_TRUE(ov.hostTimeControlEnabled);
+        CHECK_TRUE(ov.hasHostInitialMs);
+        CHECK_EQUAL(300000LL, ov.hostInitialMs);
+        CHECK_TRUE(ov.hasHostIncrementMs);
+        CHECK_EQUAL(3000LL, ov.hostIncrementMs);
+    }
+
+    // 2. Pre-set hostMode="OFK" survives when !spec.hasVariant
+    {
+        BotMatchOverride ov;
+        ov.hostMode = "OFK";
+        ov.hostBases = 1;
+        const MatchSpecParseResult spec = parseMatchSpecText("10m+0s");
+        CHECK_TRUE(spec.ok);
+        CHECK_FALSE(spec.hasVariant);
+        applyMatchSpecToOverride(spec, ov);
+        CHECK_EQUAL("OFK", ov.hostMode);
+        CHECK_EQUAL(1, ov.hostBases);
+        CHECK_TRUE(ov.hasHostTimeControl);
+        CHECK_TRUE(ov.hostTimeControlEnabled);
+        CHECK_TRUE(ov.hasHostInitialMs);
+        CHECK_EQUAL(600000LL, ov.hostInitialMs);
+        CHECK_TRUE(ov.hasHostIncrementMs);
+        CHECK_EQUAL(0LL, ov.hostIncrementMs);
+    }
+
+    // 3. untimed clears pre-set hasHostInitialMs/hasHostIncrementMs while setting hasHostTimeControl=true, hostTimeControlEnabled=false
+    {
+        BotMatchOverride ov;
+        ov.hasHostTimeControl = true;
+        ov.hostTimeControlEnabled = true;
+        ov.hasHostInitialMs = true;
+        ov.hostInitialMs = 600000;
+        ov.hasHostIncrementMs = true;
+        ov.hostIncrementMs = 5000;
+        const MatchSpecParseResult spec = parseMatchSpecText("untimed");
+        CHECK_TRUE(spec.ok);
+        applyMatchSpecToOverride(spec, ov);
+        CHECK_TRUE(ov.hasHostTimeControl);
+        CHECK_FALSE(ov.hostTimeControlEnabled);
+        CHECK_FALSE(ov.hasHostInitialMs);
+        CHECK_EQUAL(0LL, ov.hostInitialMs);
+        CHECK_FALSE(ov.hasHostIncrementMs);
+        CHECK_EQUAL(0LL, ov.hostIncrementMs);
+    }
+
+    // 4. formatClockLabel cases
+    CHECK_EQUAL("10m+0s", formatClockLabel(true, 600000, 0));
+    CHECK_EQUAL("5m+3s", formatClockLabel(true, 300000, 3000));
+    CHECK_EQUAL("90s+2s", formatClockLabel(true, 90000, 2000));
+    CHECK_EQUAL("500ms+0ms", formatClockLabel(true, 500, 0));
+    CHECK_EQUAL("1ms+0ms", formatClockLabel(true, 1, 0));
+    CHECK_EQUAL("60000ms+500ms", formatClockLabel(true, 60000, 500));
+    CHECK_EQUAL("0ms+0ms", formatClockLabel(true, INT64_MIN, -5));
+    CHECK_EQUAL("untimed", formatClockLabel(false, 600000, 5000));
+}
+
+TEST(OctiBotMatchSpecParseTest, RapidCheckProperties) {
+    // Property 1: Round trip for all M in [1, 1440], S in [0, 3600]
+    const bool roundTripOk = rc::check(
+        "OctiBotMatchSpec timed M m + S s round trip",
+        []() {
+            const int m = *rc::gen::inRange(1, 1441);
+            const int s = *rc::gen::inRange(0, 3601);
+            const std::string token = std::to_string(m) + "m+" + std::to_string(s) + "s";
+            const MatchSpecParseResult res = parseMatchSpecText(token);
+            RC_ASSERT(res.ok);
+            RC_ASSERT(res.error.empty());
+            RC_ASSERT(res.clock.present);
+            RC_ASSERT(res.clock.timed);
+            RC_ASSERT(res.clock.initialMs == static_cast<std::int64_t>(m) * 60000LL);
+            RC_ASSERT(res.clock.incrementMs == static_cast<std::int64_t>(s) * 1000LL);
+            RC_ASSERT(formatClockLabel(res.clock.timed, res.clock.initialMs, res.clock.incrementMs) == token);
+        });
+    CHECK_TRUE(roundTripOk);
+
+    // Property 2: Total function over arbitrary byte strings (empty, embedded NUL, punctuation, up to 64 KiB)
+    const bool totalFnOk = rc::check(
+        "OctiBotMatchSpec parseMatchSpecText is a total function over arbitrary bytes up to 64 KiB",
+        []() {
+            const int mode = *rc::gen::inRange(0, 4);
+            std::string input;
+            if (mode == 0) {
+                input = *rc::gen::arbitrary<std::string>();
+            } else if (mode == 1) {
+                // Embedded NUL and arbitrary bytes
+                const std::vector<char> bytes = *rc::gen::container<std::vector<char>>(rc::gen::arbitrary<char>());
+                input.assign(bytes.begin(), bytes.end());
+                if (!input.empty()) {
+                    input[input.size() / 2] = '\0';
+                } else {
+                    input.push_back('\0');
+                }
+            } else if (mode == 2) {
+                // Around 4096 boundary
+                const int len = *rc::gen::inRange(4090, 4110);
+                const char fill = *rc::gen::element(' ', 'a', '+', '0', '\0');
+                input.assign(static_cast<std::size_t>(len), fill);
+            } else {
+                // Up to 64 KiB
+                const int len = *rc::gen::inRange(4097, 65537);
+                const char fill = *rc::gen::element(' ', 'x', '9', '+', ',');
+                input.assign(static_cast<std::size_t>(len), fill);
+            }
+            const MatchSpecParseResult res = parseMatchSpecText(input);
+            RC_ASSERT(res.ok == res.error.empty());
+            if (!res.ok) {
+                RC_ASSERT(res.error.size() <= 160);
+            }
+        });
+    CHECK_TRUE(totalFnOk);
+
+    // Property 3: Inert alpha words
+    const bool inertWordsOk = rc::check(
+        "OctiBotMatchSpec inert alpha tokens produce ok && !clock.present && !hasVariant",
+        []() {
+            const int len = *rc::gen::inRange(1, 24);
+            std::string word;
+            word.reserve(static_cast<std::size_t>(len));
+            for (int i = 0; i < len; ++i) {
+                const char c = static_cast<char>(*rc::gen::inRange(static_cast<int>('a'), static_cast<int>('z') + 1));
+                word.push_back(c);
+            }
+            RC_PRE(word != "ofk" &&
+                   word != "untimed" &&
+                   word != "timed" &&
+                   word != "minute" &&
+                   word != "minutes" &&
+                   word != "seconds" &&
+                   word != "increment");
+            RC_PRE(!isValidOctiVariantCode(word));
+
+            const MatchSpecParseResult res = parseMatchSpecText(word);
+            RC_ASSERT(res.ok);
+            RC_ASSERT(res.error.empty());
+            RC_ASSERT(!res.clock.present);
+            RC_ASSERT(!res.hasVariant);
+        });
+    CHECK_TRUE(inertWordsOk);
 }
 
 int main(int argc, char **argv) {
