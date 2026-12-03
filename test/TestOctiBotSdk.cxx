@@ -5084,7 +5084,7 @@ TEST(OctiBotMatchSpecParseTest, AbsentAndInertInputs) {
     const std::vector<std::string> inertInputs = {
         "",
         "   \t\r\n\v\f,,,  ",
-        "@octibot-cc-ab1",
+        "@bot-alpha-1",
         "#g-20261203-6842",
         "g-20261203-6842",
         "(@botA): (#g-20261203-6842), [g-20261203-6842]!",
@@ -5189,7 +5189,7 @@ TEST(OctiBotMatchSpecParseTest, FaultFailClosedCases) {
         "1 minute",
         "30 seconds",
         "0 increment",
-        "@octibot-helper set up @octibot-cc-nnue1 vs @octibot-cc-ab1, 2P 3-base classic, timed 10 minutes + 0 increment, 1 game"
+        "@concierge set up @bot-alpha-1 vs @bot-beta-2, 2P 3-base classic, timed 10 minutes + 0 increment, 1 game"
     };
     for (const std::string &in : spacedPlusAndProseCases) {
         const MatchSpecParseResult r = parseMatchSpecText(in);
