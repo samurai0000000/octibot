@@ -332,6 +332,8 @@ static std::map<std::string, std::string> buildEffectiveConfigMapImpl(
         }
         effectiveDefaults[kv.first] = kv.second;
     }
+    effectiveDefaults["tournament_timed_time_budget_max_ms"] =
+        std::to_string(std::max(0, timedPol.tournamentTimedTimeBudgetMaxMs));
 
     return effectiveDefaults;
 }
@@ -5731,8 +5733,11 @@ bool OctiBotRunner::tryHandleReadOnlyChatCommand(bool isGameChat,
             << " | variant_aware=" << (tcp.timedVariantAware ? "on" : "off")
             << " | soft_stop=" << (tcp.timedSoftStop ? "on" : "off")
             << " | budget=" << tcp.timedTimeBudgetMinMs << ".."
-            << tcp.timedTimeBudgetMaxMs << "ms (untimed=" << untimedBudget << "ms)"
-            << " | safety=" << tcp.clockSafetyMarginMs << "ms"
+            << tcp.timedTimeBudgetMaxMs << "ms (untimed=" << untimedBudget << "ms)";
+        if (tcp.tournamentTimedTimeBudgetMaxMs > 0) {
+            oss << " | tourney_max=" << tcp.tournamentTimedTimeBudgetMaxMs << "ms";
+        }
+        oss << " | safety=" << tcp.clockSafetyMarginMs << "ms"
             << " | open_taper=<" << tcp.timedOpeningTaperMaxPly << "p@"
             << tcp.timedOpeningTaperPct << "%"
             << " | horizon=" << tcp.timedMidgameHorizonMoves << "/"

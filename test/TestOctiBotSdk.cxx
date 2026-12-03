@@ -3126,6 +3126,7 @@ TEST(OctiBotClockAndTournamentTest, PolicyTournamentDefaultsExemptionsAndCasualH
     CHECK_EQUAL("true", effVal("timed_auto_pace"));
     CHECK_EQUAL("250", effVal("timed_time_budget_min_ms"));
     CHECK_EQUAL("60000", effVal("timed_time_budget_max_ms"));
+    CHECK_EQUAL("0", effVal("tournament_timed_time_budget_max_ms"));
     CHECK_EQUAL("1500", effVal("clock_safety_margin_ms"));
 
     // 2. Strict casual filters: humans_only + friends_only + narrow untimed/slow time range
@@ -3503,6 +3504,112 @@ TEST(OctiBotClockAndTournamentTest,
     runner2.stop();
 }
 
+TEST(OctiBotClockAndTournamentTest, FriendlyVsTournamentTimedBudgetMaxSplitAndBoundaries) {
+    OctiBotConfigStore cfg;
+    cfg.set("time_budget_ms", "20000");
+    cfg.set("timed_auto_pace", "true");
+    cfg.set("timed_time_budget_min_ms", "250");
+    cfg.set("timed_time_budget_max_ms", "20000");
+    cfg.set("tournament_timed_time_budget_max_ms", "35000");
+    cfg.set("clock_safety_margin_ms", "1500");
+
+    TimedClockBudgetPolicy pol;
+    CHECK_EQUAL(0, pol.tournamentTimedTimeBudgetMaxMs);
+    CHECK_EQUAL(60000, effectiveTimedTimeBudgetMaxMs(pol, false));
+    CHECK_EQUAL(60000, effectiveTimedTimeBudgetMaxMs(pol, true));
+    applyConfigToTimedClockPolicy(cfg, pol);
+    CHECK_EQUAL(20000, pol.timedTimeBudgetMaxMs);
+    CHECK_EQUAL(35000, pol.tournamentTimedTimeBudgetMaxMs);
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(pol, false));
+    CHECK_EQUAL(35000, effectiveTimedTimeBudgetMaxMs(pol, true));
+
+    std::map<std::string, std::string> serialized;
+    serializeTimedClockPolicyToMap(pol, serialized);
+    CHECK_EQUAL("20000", serialized["timed_time_budget_max_ms"]);
+    CHECK_EQUAL("35000", serialized["tournament_timed_time_budget_max_ms"]);
+
+    GameViewData friendly20m20s;
+    friendly20m20s.mode = "2P";
+    friendly20m20s.bases = 3;
+    friendly20m20s.timeControlEnabled = true;
+    friendly20m20s.initialMs = 1200000;
+    friendly20m20s.incrementMs = 20000;
+    friendly20m20s.isTournamentRoom = false;
+
+    GameViewData tourney20m20s = friendly20m20s;
+    tourney20m20s.isTournamentRoom = true;
+
+    // 1. Nominal: 20m+20s friendly caps at 20000ms (with post-cap quadratic opening ramp < 20 plies),
+    //    while tournament room automatically unlocks 35000ms (with post-cap quadratic opening ramp < 20 plies).
+    auto bdFriendlyOpen0 = computeClockManagedMoveBudget(pol, 20000, friendly20m20s, 1200000, 0, 0);
+    auto bdFriendlyOpen10 = computeClockManagedMoveBudget(pol, 20000, friendly20m20s, 1200000, 10, 0);
+    auto bdFriendlyMid20 = computeClockManagedMoveBudget(pol, 20000, friendly20m20s, 1200000, 20, 0);
+    CHECK_EQUAL(5000, bdFriendlyOpen0.allocatedBudgetMs);
+    CHECK_EQUAL(8600, bdFriendlyOpen10.allocatedBudgetMs);
+    CHECK_EQUAL(20000, bdFriendlyMid20.allocatedBudgetMs);
+    CHECK_TRUE(bdFriendlyMid20.clampedByMax);
+
+    auto bdTourneyOpen0 = computeClockManagedMoveBudget(pol, 20000, tourney20m20s, 1200000, 0, 0);
+    auto bdTourneyOpen10 = computeClockManagedMoveBudget(pol, 20000, tourney20m20s, 1200000, 10, 0);
+    auto bdTourneyMid20 = computeClockManagedMoveBudget(pol, 20000, tourney20m20s, 1200000, 20, 0);
+    CHECK_EQUAL(8750, bdTourneyOpen0.allocatedBudgetMs);
+    CHECK_EQUAL(15050, bdTourneyOpen10.allocatedBudgetMs);
+    CHECK_EQUAL(35000, bdTourneyMid20.allocatedBudgetMs);
+    CHECK_TRUE(bdTourneyMid20.clampedByMax);
+
+    // 2. Boundary: tournament_timed_time_budget_max_ms = 0 inherits timed_time_budget_max_ms (20000ms)
+    OctiBotConfigStore cfgInherit = cfg;
+    cfgInherit.set("tournament_timed_time_budget_max_ms", "0");
+    TimedClockBudgetPolicy polInherit;
+    applyConfigToTimedClockPolicy(cfgInherit, polInherit);
+    auto bdTourneyInherit = computeClockManagedMoveBudget(polInherit, 20000, tourney20m20s, 1200000, 20, 0);
+    CHECK_EQUAL(20000, bdTourneyInherit.allocatedBudgetMs);
+
+    // 3. Fault: negative value (-500) normalizes to 0 and inherits timed_time_budget_max_ms
+    OctiBotConfigStore cfgNeg = cfg;
+    cfgNeg.set("tournament_timed_time_budget_max_ms", "-500");
+    TimedClockBudgetPolicy polNeg;
+    applyConfigToTimedClockPolicy(cfgNeg, polNeg);
+    std::map<std::string, std::string> serNeg;
+    serializeTimedClockPolicyToMap(polNeg, serNeg);
+    CHECK_EQUAL("0", serNeg["tournament_timed_time_budget_max_ms"]);
+    auto bdTourneyNeg = computeClockManagedMoveBudget(polNeg, 20000, tourney20m20s, 1200000, 20, 0);
+    CHECK_EQUAL(20000, bdTourneyNeg.allocatedBudgetMs);
+
+    // 4. Boundary: timed_auto_pace = false still honors configuredUntimedBudgetMs in tournaments
+    TimedClockBudgetPolicy polManual = pol;
+    polManual.timedAutoPace = false;
+    auto bdTourneyManual = computeClockManagedMoveBudget(polManual, 4000, tourney20m20s, 1200000, 20, 0);
+    CHECK_EQUAL(4000, bdTourneyManual.allocatedBudgetMs);
+    CHECK_TRUE(bdTourneyManual.clampedByMax);
+
+    // 5. Boundary: low remaining clock in tournament rooms still obeys hardClockCeilingMs & clock_safety_margin_ms
+    auto bdTourneyLowClock = computeClockManagedMoveBudget(pol, 20000, tourney20m20s, 2500, 20, 0);
+    CHECK_EQUAL(1000, bdTourneyLowClock.usableClockMs);
+    CHECK_EQUAL(400, bdTourneyLowClock.hardClockCeilingMs);
+    CHECK_EQUAL(400, bdTourneyLowClock.allocatedBudgetMs);
+    CHECK_TRUE(bdTourneyLowClock.clampedBySafetyCeiling);
+
+    auto bdTourneyEmergency = computeClockManagedMoveBudget(pol, 20000, tourney20m20s, 1500, 20, 0);
+    CHECK_TRUE(bdTourneyEmergency.inEmergencyTimeTrouble);
+    CHECK_EQUAL(200, bdTourneyEmergency.allocatedBudgetMs);
+
+    // 6. StockAlphaBetaAgent end-to-end friendly vs tournament budget selection
+    cfg.set("max_search_depth", "1");
+    cfg.set("use_opening_book", "false");
+    StockAlphaBetaAgent stockAgent(cfg);
+    OctiBoard board(GAME_MODE_2);
+    board.getGame()->start(PLAYER_A);
+
+    friendly20m20s.plyCount = 20;
+    tourney20m20s.plyCount = 20;
+    BotMoveTelemetry telFriendly, telTourney;
+    CHECK_FALSE(stockAgent.computeMove(board, friendly20m20s, 1, 1200000, &telFriendly).empty());
+    CHECK_EQUAL(20000, stockAgent.engine().tuningProfile().timeBudgetMs);
+    CHECK_FALSE(stockAgent.computeMove(board, tourney20m20s, 1, 1200000, &telTourney).empty());
+    CHECK_EQUAL(35000, stockAgent.engine().tuningProfile().timeBudgetMs);
+}
+
 namespace {
 
 class CountingConfigAgent : public StockAlphaBetaAgent {
@@ -3555,12 +3662,13 @@ TEST(OctiBotPolicyAndOverrideClockTest, ProportionalThirteenVariantAndZeroIncClo
     CHECK_EQUAL(64, pol.timedEndgameMinPly);
     CHECK_EQUAL(135, pol.timedNoIncHorizonScalePct);
 
-    // Serialize & parse round-trip of all 15 keys
+    // Serialize & parse round-trip of all 16 keys
     std::map<std::string, std::string> serialized;
     serializeTimedClockPolicyToMap(pol, serialized);
-    CHECK_EQUAL(15u, serialized.size());
+    CHECK_EQUAL(16u, serialized.size());
     CHECK_EQUAL("true", serialized["timed_variant_aware"]);
     CHECK_EQUAL("true", serialized["timed_soft_stop"]);
+    CHECK_EQUAL("0", serialized["tournament_timed_time_budget_max_ms"]);
     CHECK_EQUAL("135", serialized["timed_no_inc_horizon_scale_pct"]);
 
     OctiBotConfigStore cfg;
@@ -4520,6 +4628,7 @@ TEST(OctiBotPolicyAndOverrideClockTest, PolicyOnlyHotReloadIsolationAndMixedKeyR
     CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("timed_soft_stop"));
     CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("timed_opening_taper_max_ply"));
     CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("timed_no_inc_horizon_scale_pct"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("tournament_timed_time_budget_max_ms"));
     CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("clock_safety_margin_ms"));
     CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("max_search_depth"));
     CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("hw_backend"));
@@ -4557,13 +4666,31 @@ TEST(OctiBotPolicyAndOverrideClockTest, PolicyOnlyHotReloadIsolationAndMixedKeyR
     std::map<std::string, std::string> timedUpdates = {
         {"timed_opening_taper_max_ply", "10"},
         {"timed_no_inc_horizon_scale_pct", "150"},
-        {"timed_soft_stop", "false"}
+        {"timed_soft_stop", "false"},
+        {"timed_time_budget_max_ms", "20000"},
+        {"tournament_timed_time_budget_max_ms", "35000"}
     };
     CHECK_TRUE_TEXT(runner.applyConfigUpdates(timedUpdates, false, err), err.c_str());
     CHECK_EQUAL(baselineCalls + 1, agent->configureCalls.load());
     CHECK_EQUAL(10, agent->timedClockPolicy().timedOpeningTaperMaxPly);
     CHECK_EQUAL(150, agent->timedClockPolicy().timedNoIncHorizonScalePct);
     CHECK_FALSE(agent->timedClockPolicy().timedSoftStop);
+    CHECK_EQUAL("35000", runner.buildEffectiveConfigMap().at("tournament_timed_time_budget_max_ms"));
+
+    std::string clockReply;
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@reload_bot clock", clockReply));
+    CHECK_TRUE_TEXT(clockReply.find(" | tourney_max=35000ms") != std::string::npos, clockReply.c_str());
+
+    // Negative tournament_timed_time_budget_max_ms normalizes to 0 and omits tourney_max from clock reply
+    CHECK_TRUE_TEXT(
+        runner.applyConfigUpdates({{"tournament_timed_time_budget_max_ms", "-500"}}, false, err),
+        err.c_str());
+    CHECK_EQUAL(baselineCalls + 2, agent->configureCalls.load());
+    CHECK_EQUAL(0, agent->timedClockPolicy().tournamentTimedTimeBudgetMaxMs);
+    CHECK_EQUAL(0, runner.policyEngine().timedClockPolicy().tournamentTimedTimeBudgetMaxMs);
+    CHECK_EQUAL("0", runner.buildEffectiveConfigMap().at("tournament_timed_time_budget_max_ms"));
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@reload_bot clock", clockReply));
+    CHECK_TRUE_TEXT(clockReply.find("tourney_max=") == std::string::npos, clockReply.c_str());
 
     // Mixed policy + engine batch MUST invoke _agent->onConfigure()
     std::map<std::string, std::string> mixedUpdates = {
@@ -4571,7 +4698,7 @@ TEST(OctiBotPolicyAndOverrideClockTest, PolicyOnlyHotReloadIsolationAndMixedKeyR
         {"time_budget_ms", "2500"}
     };
     CHECK_TRUE_TEXT(runner.applyConfigUpdates(mixedUpdates, false, err), err.c_str());
-    CHECK_EQUAL(baselineCalls + 2, agent->configureCalls.load());
+    CHECK_EQUAL(baselineCalls + 3, agent->configureCalls.load());
 }
 
 TEST(OctiBotPolicyAndOverrideClockTest, MatchOverrideTimedValidationImmediateQueuedAndExpiryLoopback) {

@@ -15,22 +15,23 @@ This guide explains how the `octibot` SDK paces search budgets across untimed ga
   - `timed_soft_stop` is **never** activated (`BotTuningProfile::timedSoftStop = false`), preserving 100% deterministic behavior for benchmarks, unit tests, and fixed-budget untimed play.
 - **Timed Games (`time_control.enabled = true`)**:
   - `OctiBotRunner` calculates `effectiveRemainingClockMs` via `computeEffectiveRemainingClockMs()`, compensating for local snapshot fetch latency without double-counting server-side `turnElapsedMs`.
-  - `computeClockManagedMoveBudget()` computes a per-move soft target (`allocatedBudgetMs`) and a hard sudden-death ceiling (`hardClockCeilingMs`) using the **15 global `timed_*` / `clock_safety_margin_ms` keys** from `octibot.conf`, applying a **post-cap quadratic opening ramp** across `0 <= currentPly < openingMaxPly` so both sudden-death and Fischer-increment games conserve clock cleanly during routine setup moves.
+  - `computeClockManagedMoveBudget()` computes a per-move soft target (`allocatedBudgetMs`) and a hard sudden-death ceiling (`hardClockCeilingMs`) using the **16 global `timed_*` / `tournament_timed_time_budget_max_ms` / `clock_safety_margin_ms` keys** from `octibot.conf`, applying a **post-cap quadratic opening ramp** across `0 <= currentPly < openingMaxPly` so both sudden-death and Fischer-increment games conserve clock cleanly during routine setup moves.
   - When `timed_soft_stop = true` (default), `StockAlphaBetaAgent` attaches a turn-scoped `OctiBotTurnClockAdvisor` via `OctiBotEngine::chooseMove(..., SearchIterationCallback)`, enabling opening fast-exit (`opening_stable`), empirical-branching-factor (EBF) next-iteration stopping (`ebf_next_iter_unlikely`), and stable-PV easy-move exits (`stable_pv`)—banking unused clock for sharper middlegame and endgame positions while custom agents can also extend live Lazy SMP deadlines in-place (`EXTEND_BUDGET` via `sharedDeadlineMs`).
 
 ---
 
-## 2. Complete `octibot.conf` Timed-Clock Reference (15 Keys)
+## 2. Complete `octibot.conf` Timed-Clock Reference (16 Keys)
 
 Define these keys at **global scope** in `octibot.conf` so all slim `[profile]` sections inherit consistent pacing, and override per profile only when a specific bot intentionally needs a different cap (such as `timed_auto_pace = false` on a fast/test profile).
 
 | Key | Default | Range / Type | Description |
 | :--- | :---: | :---: | :--- |
-| `timed_auto_pace` | `true` | `bool` | When `true`, timed moves scale dynamically up to `timed_time_budget_max_ms`. When `false`, the soft upper cap stays at the profile's `time_budget_ms` (hard safety ceiling still protects against flagging). |
+| `timed_auto_pace` | `true` | `bool` | When `true`, timed moves scale dynamically up to `effectiveTimedTimeBudgetMaxMs(policy, game.isTournamentRoom)`. When `false`, the soft upper cap stays at the profile's `time_budget_ms` (hard safety ceiling still protects against flagging). |
 | `timed_variant_aware` | `true` | `bool` | When `true`, proportionally scales opening ply cutoffs, opening taper %, and midgame/endgame horizons across all 13 OCTI variants from the global `2P_3B` baseline. When `false`, applies literal global keys to every variant. |
 | `timed_soft_stop` | `true` | `bool` | Enables iterative-deepening soft-stop (skipping doomed `d + 1` passes) and stable-PV easy-move early exits during timed games (inactive in untimed games). |
 | `timed_time_budget_min_ms` | `250` | `int` (`>= 10` ms) | Minimum soft move budget (unless the hard safety ceiling forces a smaller emergency budget). |
-| `timed_time_budget_max_ms` | `60000` | `int` (`>= min` ms) | Maximum soft move budget when `timed_auto_pace = true`. |
+| `timed_time_budget_max_ms` | `60000` | `int` (`>= min` ms) | Maximum soft move budget in casual/friendly timed games when `timed_auto_pace = true` (and in tournament rooms when `tournament_timed_time_budget_max_ms = 0`). |
+| `tournament_timed_time_budget_max_ms` | `0` | `int` (`0` or `>= min` ms) | Optional tournament-only maximum soft move budget used automatically when `game.isTournamentRoom == true` and `timed_auto_pace = true`. Set `0` (default) to inherit `timed_time_budget_max_ms`. |
 | `clock_safety_margin_ms` | `1500` | `int` (`>= 50` ms) | Hard reserve subtracted from remaining clock (`usableMs = remMs - safetyMs`) to absorb network RTT and engine stop latency without flagging. |
 | `timed_opening_taper_max_ply` | `20` | `int` (`>= 0` plies) | `2P_3B` baseline opening cutoff (`20` plies = 10 full moves per side). Set `0` to disable the opening ramp. |
 | `timed_opening_taper_pct` | `25` | `int` (`1..200` %) | Starting percentage of the clamped soft move target at `ply = 0`, ramping quadratically (`startPct -> 100%`) while `currentPly < openingMaxPly`. |
@@ -64,6 +65,8 @@ For any timed move:
    ```
 4. **Post-Cap Quadratic Opening Ramp & Safety Clamps**:
    ```text
+   rawMaxMs        = effectiveTimedTimeBudgetMaxMs(policy, game.isTournamentRoom)
+   effMaxMs        = max(timed_time_budget_min_ms, timed_auto_pace ? rawMaxMs : configuredUntimedBudgetMs)
    bankTargetMs    = usableMs / horizon
    incTargetMs     = (incrementMs * timed_increment_weight_pct) / 100
    untaperedSoftMs = clamp(bankTargetMs + incTargetMs, timed_time_budget_min_ms, effMaxMs)
@@ -211,4 +214,19 @@ algorithm = alpha_beta
 time_budget_ms = 500
 max_search_depth = 4
 timed_auto_pace = false
+```
+
+### Human-Friendly Timed Hosting + Automatic Friendly (~20s) vs. Tournament (35s) Split
+To give human opponents unhurried clocks on bot-hosted tables (`2P`: `20m+20s`, `4P`: `15m+20s`, `OFK`: `10m+20s`) while keeping friendly bot moves snappy (`<= 20s`) and automatically unlocking full `35s` base search budgets in official tournament rooms (`game.isTournamentRoom == true`):
+```ini
+host_time_control_enabled = true
+host_initial_ms = 1200000                        # 2P default: 20m+20s (4P override: 900000 = 15m+20s; OFK override: 600000 = 10m+20s)
+host_increment_ms = 20000
+accept_pause = friends_only
+max_initial_time_sec = 2700                      # Tournament rooms are automatically exempt
+
+time_budget_ms = 20000
+timed_auto_pace = true
+timed_time_budget_max_ms = 20000                 # Friendly timed tables cap at ~20s/move
+tournament_timed_time_budget_max_ms = 35000      # Official tournament rooms unlock up to 35s/move
 ```

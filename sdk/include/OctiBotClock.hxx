@@ -23,6 +23,7 @@ struct TimedClockBudgetPolicy {
     bool timedSoftStop = true;
     int timedTimeBudgetMinMs = 250;
     int timedTimeBudgetMaxMs = 60000;
+    int tournamentTimedTimeBudgetMaxMs = 0; // 0 = inherit timedTimeBudgetMaxMs
     int clockSafetyMarginMs = 1500;
     int timedOpeningTaperMaxPly = 20;
     int timedOpeningTaperPct = 25;
@@ -34,6 +35,14 @@ struct TimedClockBudgetPolicy {
     int timedEmergencyFloorMs = 200;
     int timedNoIncHorizonScalePct = 135;
 };
+
+inline int effectiveTimedTimeBudgetMaxMs(const TimedClockBudgetPolicy &policy,
+                                         bool isTournamentRoom) noexcept
+{
+    return (isTournamentRoom && policy.tournamentTimedTimeBudgetMaxMs > 0)
+        ? policy.tournamentTimedTimeBudgetMaxMs
+        : policy.timedTimeBudgetMaxMs;
+}
 
 struct ResolvedVariantClockParams {
     int openingMaxPly = 20;

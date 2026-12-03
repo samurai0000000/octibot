@@ -39,14 +39,15 @@ min_increment_sec = 0
 friends_only = false
 opponent_filter = any            # any, humans_only, robots_only, owner_only
 
-# Timed Clock Pacing & Safety Margins (15 keys; used when time_control.enabled = true;
+# Timed Clock Pacing & Safety Margins (16 keys; used when time_control.enabled = true;
 # untimed club games always use each profile's time_budget_ms unchanged.
 # See doc/TIME_MANAGEMENT.md for worked tables, 13-variant scaling, and presets.)
-timed_auto_pace = true                # Scale move budgets from clock bank + increment up to timed_time_budget_max_ms
+timed_auto_pace = true                # Scale move budgets from clock bank + increment up to effectiveTimedTimeBudgetMaxMs
 timed_variant_aware = true            # Proportionally scale opening/endgame cutoffs & horizons across all 13 OCTI variants
 timed_soft_stop = true                # Bank unused clock in timed games on doomed d+1 passes or stable-PV easy moves
 timed_time_budget_min_ms = 250
-timed_time_budget_max_ms = 60000
+timed_time_budget_max_ms = 60000      # Casual/friendly timed move cap (e.g. 20000 for ~20s friendly play on 20m+20s)
+tournament_timed_time_budget_max_ms = 0 # Tournament-only timed move cap when > 0 (e.g. 35000); 0 inherits timed_time_budget_max_ms
 clock_safety_margin_ms = 1500         # Hard sudden-death reserve kept on clock to prevent network/teardown flags
 # timed_opening_taper_max_ply = 20    # 2P_3B baseline opening cutoff (10 moves/side); 0 disables opening ramp
 # timed_opening_taper_pct = 25        # Starting percentage of soft target at ply 0 (ramps quadratically to 100%)

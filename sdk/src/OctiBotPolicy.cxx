@@ -499,6 +499,10 @@ void applyConfigToTimedClockPolicy(const OctiBotConfigStore &config,
         config.getInt("timed_time_budget_min_ms", policy.timedTimeBudgetMinMs);
     policy.timedTimeBudgetMaxMs =
         config.getInt("timed_time_budget_max_ms", policy.timedTimeBudgetMaxMs);
+    const int rawTourneyMax = config.getInt(
+        "tournament_timed_time_budget_max_ms",
+        policy.tournamentTimedTimeBudgetMaxMs);
+    policy.tournamentTimedTimeBudgetMaxMs = (rawTourneyMax > 0) ? rawTourneyMax : 0;
     policy.clockSafetyMarginMs =
         config.getInt("clock_safety_margin_ms", policy.clockSafetyMarginMs);
     policy.timedOpeningTaperMaxPly =
@@ -528,6 +532,8 @@ void serializeTimedClockPolicyToMap(const TimedClockBudgetPolicy &policy,
     out["timed_soft_stop"] = policy.timedSoftStop ? "true" : "false";
     out["timed_time_budget_min_ms"] = std::to_string(policy.timedTimeBudgetMinMs);
     out["timed_time_budget_max_ms"] = std::to_string(policy.timedTimeBudgetMaxMs);
+    out["tournament_timed_time_budget_max_ms"] =
+        std::to_string(std::max(0, policy.tournamentTimedTimeBudgetMaxMs));
     out["clock_safety_margin_ms"] = std::to_string(policy.clockSafetyMarginMs);
     out["timed_opening_taper_max_ply"] = std::to_string(policy.timedOpeningTaperMaxPly);
     out["timed_opening_taper_pct"] = std::to_string(policy.timedOpeningTaperPct);
@@ -710,7 +716,10 @@ TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
     const std::int64_t effMinMs =
         std::clamp<std::int64_t>(policy.timedTimeBudgetMinMs, 10, 36000000LL);
     const std::int64_t configuredMaxMs = policy.timedAutoPace
-        ? std::clamp<std::int64_t>(policy.timedTimeBudgetMaxMs, 10, 36000000LL)
+        ? std::clamp<std::int64_t>(
+              effectiveTimedTimeBudgetMaxMs(policy, game.isTournamentRoom),
+              10,
+              36000000LL)
         : static_cast<std::int64_t>(safeUntimedMs);
     const std::int64_t effMaxMs = std::max<std::int64_t>(effMinMs, configuredMaxMs);
 
