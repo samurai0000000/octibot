@@ -595,46 +595,57 @@ std::string StockAlphaBetaAgent::computeMove(const OctiBoard &board,
     const TimedMoveBudgetBreakdown budget = computeClockManagedMoveBudget(
         _timedClockPolicy, _profile.timeBudgetMs, game, remainingClockMs, currentPly);
     searchProfile.timeBudgetMs = budget.allocatedBudgetMs;
-    searchProfile.timedSoftStop =
+    const bool useTimedSoftStop =
         game.timeControlEnabled && _timedClockPolicy.timedSoftStop;
+    searchProfile.timedSoftStop = useTimedSoftStop;
     OctiBotEngine &eng = ensureEngine();
     eng.setTuningProfile(searchProfile);
 
-    std::atomic<bool> searching{true};
-    std::thread monitorThread;
     if (_progressCallback) {
         _progressCallback(0, 0, 0);
     }
-    if (_verbosity >= 3 || _progressCallback) {
-        monitorThread = std::thread([this, &eng, &searching]() {
-            int lastDepth = 0;
-            while (searching.load()) {
-                for (int sl = 0; sl < 5 && searching.load(); ++sl) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                }
-                if (!searching.load()) break;
-                int d = eng.liveDepthReached();
-                std::uint64_t n = eng.liveNodesVisited();
-                int s = eng.liveBestScore();
-                if (d > lastDepth && d > 0) {
-                    lastDepth = d;
-                    if (_progressCallback) {
-                        _progressCallback(d, n, s);
-                    } else if (_verbosity >= 3) {
-                        std::lock_guard<std::mutex> lock(s_logMutex);
-                        std::cout << "  [Search progress] depth=" << d << " | nodes=" << n << " | live_score=" << s << std::endl;
-                    }
-                }
+
+    std::unique_ptr<OctiBotTurnClockAdvisor> advisor;
+    if (useTimedSoftStop) {
+        TurnClockAdvisorConfig advCfg;
+        advCfg.policy = _timedClockPolicy;
+        advCfg.game = game;
+        advCfg.remainingClockMs = remainingClockMs;
+        advCfg.currentPly = currentPly;
+        advCfg.baseBudgetMs = budget.allocatedBudgetMs;
+        advCfg.hardClockCeilingMs = budget.hardClockCeilingMs;
+        advCfg.allowSoftStop = true;
+        advCfg.allowInPlaceExtension = false;
+        advisor = std::make_unique<OctiBotTurnClockAdvisor>(std::move(advCfg));
+    }
+
+    SearchIterationCallback iterCb = nullptr;
+    if (advisor || _turnProgressCallback || _progressCallback || _verbosity >= 3) {
+        iterCb = [this, &advisor](const SearchIterationProgress &p) -> SearchClockAction {
+            SearchClockAction runnerAct{SearchClockDecision::CONTINUE, 0, ""};
+            if (_turnProgressCallback) {
+                runnerAct = _turnProgressCallback(p);
             }
-        });
+            if (_progressCallback) {
+                _progressCallback(p.depth, p.nodes, p.bestScore);
+            } else if (!_turnProgressCallback && _verbosity >= 3 && p.depth > 0) {
+                std::lock_guard<std::mutex> lock(s_logMutex);
+                std::cout << "  [Search progress] depth=" << p.depth
+                          << " | nodes=" << p.nodes
+                          << " | live_score=" << p.bestScore << std::endl;
+            }
+            if (runnerAct.decision != SearchClockDecision::CONTINUE) {
+                return runnerAct;
+            }
+            if (advisor) {
+                return advisor->evaluateIteration(p);
+            }
+            return SearchClockAction{SearchClockDecision::CONTINUE, 0, ""};
+        };
     }
 
     BotSearchStats stats;
-    std::string moveNotation = eng.chooseMove(board, &stats);
-    searching.store(false);
-    if (monitorThread.joinable()) {
-        monitorThread.join();
-    }
+    std::string moveNotation = eng.chooseMove(board, &stats, iterCb);
 
     if (outTelemetry) {
         outTelemetry->depthReached = stats.depthReached;
@@ -642,6 +653,10 @@ std::string StockAlphaBetaAgent::computeMove(const OctiBoard &board,
         outTelemetry->evalScore = stats.bestScore;
         outTelemetry->elapsedMs = stats.elapsedMs;
         outTelemetry->present = true;
+        outTelemetry->stoppedBySoftStop = stats.stoppedBySoftStop;
+        if (stats.clockExtensionCount > 0) {
+            outTelemetry->adaptiveExtended = true;
+        }
     }
 
     if (moveNotation.empty() && board.getGame()) {
@@ -5391,24 +5406,27 @@ void OctiBotRunner::playEngineTurn() {
         logMsg(3, "Computing move for seat " + std::to_string(mySeat) + " (budget=" +
                std::to_string(_config.getInt("time_budget_ms", 1500)) + "ms, max_depth=" +
                std::to_string(_config.getInt("max_search_depth", 6)) + ")...");
-        if (auto *stockAgent = dynamic_cast<StockAlphaBetaAgent *>(_agent.get())) {
-            stockAgent->setProgressCallback([this](int depth, std::uint64_t nodes, int score) {
-                updateSearchProgress(true, depth, nodes, score);
-                if (depth > 0) {
-                    std::string line = "  [Search progress] depth=" + std::to_string(depth) +
-                                       " | nodes=" + std::to_string(nodes) +
-                                       " | live_score=" + std::to_string(score);
-                    appendStdoutLine(line, true);
-                }
-            });
-        }
         _lastTelemetry = BotMoveTelemetry{};
         updateSearchProgress(true, 0, 0, 0);
         onSearchTurnBegin(roomId, gameViewSnap, mySeat);
+        _agent->setTurnSearchProgressCallback(
+            [this](const SearchIterationProgress &p) -> SearchClockAction {
+                updateSearchProgress(true, p.depth, p.nodes, p.bestScore);
+                if (_verbosity >= 3 && p.depth > 0) {
+                    std::string line = "  [Search progress] depth=" + std::to_string(p.depth) +
+                                       " | nodes=" + std::to_string(p.nodes) +
+                                       " | live_score=" + std::to_string(p.bestScore);
+                    appendStdoutLine(line, true);
+                }
+                return SearchClockAction{SearchClockDecision::CONTINUE, 0, ""};
+            });
         struct SearchTurnProgressGuard {
             OctiBotRunner &runner;
             explicit SearchTurnProgressGuard(OctiBotRunner &r) : runner(r) {}
             ~SearchTurnProgressGuard() {
+                if (runner._agent) {
+                    runner._agent->setTurnSearchProgressCallback(nullptr);
+                }
                 runner.onSearchTurnEnd(runner._lastTelemetry);
                 runner.updateSearchProgress(
                     false,

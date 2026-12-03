@@ -122,6 +122,7 @@ struct BotMoveTelemetry {
     bool adaptiveExtended = false;
     bool hitAdaptiveMaxBudget = false;
     std::int64_t adaptiveMaxBudgetMs = 0;
+    bool stoppedBySoftStop = false;
 };
 
 struct BotResourceRequirements {
@@ -193,6 +194,9 @@ public:
         (void) slotOffset;
         (void) allowPinning;
     }
+    virtual void setTurnSearchProgressCallback(SearchIterationCallback cb) {
+        (void) cb;
+    }
     virtual std::string versionString() const { return ""; }
 };
 
@@ -210,6 +214,9 @@ public:
                             int mySeat,
                             std::int64_t remainingClockMs,
                             BotMoveTelemetry *outTelemetry = nullptr) override;
+    void setTurnSearchProgressCallback(SearchIterationCallback cb) override {
+        _turnProgressCallback = std::move(cb);
+    }
 
     OctiBotEngine &engine() { return ensureEngine(); }
     const BotTuningProfile &profile() const { return _profile; }
@@ -230,6 +237,7 @@ private:
     TimedClockBudgetPolicy _timedClockPolicy;
     int _verbosity = 2;
     ProgressCallback _progressCallback;
+    SearchIterationCallback _turnProgressCallback;
 };
 
 class OctiBotAgentRegistry {

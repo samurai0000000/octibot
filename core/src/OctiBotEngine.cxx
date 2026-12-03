@@ -69,6 +69,25 @@ long steadyClockMs()
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+inline bool isDeadlineExpired(long &deadlineMs,
+                              const std::atomic<long> *sharedDeadlineMs) noexcept
+{
+    if (deadlineMs == std::numeric_limits<long>::max()) {
+        return false;
+    }
+    const long now = steadyClockMs();
+    if (now < deadlineMs) {
+        return false;
+    }
+    if (sharedDeadlineMs != nullptr) {
+        deadlineMs = sharedDeadlineMs->load(std::memory_order_relaxed);
+        if (deadlineMs == std::numeric_limits<long>::max() || now < deadlineMs) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // 64-bit Zobrist Binary Hashing Tables
 // ---------------------------------------------------------------------------
@@ -2646,6 +2665,7 @@ struct OctiBotEngine::SearchThreadState {
     std::array<std::array<std::uint64_t, 2>, MAX_SEARCH_PLY> killers{};
     std::array<std::array<std::int32_t, HISTORY_SIZE>, 5> history{};
     BotSearchDiagnostics diag{};
+    const std::atomic<long> *sharedDeadlineMs = nullptr;
 };
 
 template <typename ThreadStatePtr>
@@ -4920,7 +4940,7 @@ int OctiBotEngine::quiesce(OctiBoard &scratchBoard,
                            int beta,
                            OctiPlayer currentPerspective,
                            std::uint64_t &nodesVisited,
-                           long deadlineMs,
+                           long &deadlineMs,
                            bool &timedOut,
                            SearchThreadState &state)
 {
@@ -4928,8 +4948,7 @@ int OctiBotEngine::quiesce(OctiBoard &scratchBoard,
     recordBatchNodeVisit(nodesVisited, _liveNodesVisited);
     if ((nodesVisited & 63ULL) == 0ULL) {
         if (_stopSearch.load(std::memory_order_relaxed) ||
-            (deadlineMs < std::numeric_limits<long>::max() &&
-             steadyClockMs() >= deadlineMs)) {
+            isDeadlineExpired(deadlineMs, state.sharedDeadlineMs)) {
             timedOut = true;
             return evaluateLeafOrHeuristic(scratchBoard, currentPerspective, ply);
         }
@@ -5140,7 +5159,7 @@ int OctiBotEngine::negamax(OctiBoard &scratchBoard,
                            int beta,
                            OctiPlayer currentPerspective,
                            std::uint64_t &nodesVisited,
-                           long deadlineMs,
+                           long &deadlineMs,
                            bool &timedOut,
                            SearchThreadState &state,
                            bool allowNullMove)
@@ -5149,8 +5168,7 @@ int OctiBotEngine::negamax(OctiBoard &scratchBoard,
     recordBatchNodeVisit(nodesVisited, _liveNodesVisited);
     if ((nodesVisited & 63ULL) == 0ULL) {
         if (_stopSearch.load(std::memory_order_relaxed) ||
-            (deadlineMs < std::numeric_limits<long>::max() &&
-             steadyClockMs() >= deadlineMs)) {
+            isDeadlineExpired(deadlineMs, state.sharedDeadlineMs)) {
             timedOut = true;
             return evaluateLeafOrHeuristic(scratchBoard, currentPerspective, ply);
         }
@@ -5574,7 +5592,8 @@ int OctiBotEngine::negamax(OctiBoard &scratchBoard,
 // ---------------------------------------------------------------------------
 
 std::string OctiBotEngine::chooseMove(const OctiBoard &board,
-                                      BotSearchStats *outStats)
+                                      BotSearchStats *outStats,
+                                      SearchIterationCallback iterCb)
 {
     ensureTranspositionTableSize();
     _lastDiagnostics = BotSearchDiagnostics();
@@ -5731,7 +5750,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
     int maxTargetDepth = _profile.maxSearchDepth;
     int completedDepth = 0;
 
+    std::atomic<long> sharedDeadlineMs{deadlineMs};
     std::unique_ptr<SearchThreadState> mainState = std::make_unique<SearchThreadState>();
+    mainState->sharedDeadlineMs = &sharedDeadlineMs;
     std::vector<std::unique_ptr<SearchThreadState>> helperStates;
 
     // Lazy SMP: spawn helper threads if budget >= 500ms and lazySmpThreads > 1
@@ -5745,7 +5766,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
         if (numThreads > 1) {
             helperStates.reserve(static_cast<std::size_t>(numThreads - 1));
             for (int t = 1; t < numThreads; ++t) {
-                helperStates.push_back(std::make_unique<SearchThreadState>());
+                auto hs = std::make_unique<SearchThreadState>();
+                hs->sharedDeadlineMs = &sharedDeadlineMs;
+                helperStates.push_back(std::move(hs));
             }
             const std::vector<OctiMove> initialCandidates = rootCandidates;
             const bool diversifyHelpers = _profile.lazySmpDiversifyHelpers;
@@ -5768,18 +5791,19 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                             _leafEvaluator->onSearchRoot(threadBoard);
                         }
                         std::uint64_t tNodes = 0;
+                        long localDeadlineMs = deadlineMs;
 
                         for (int d = 1 + depthOffset;
                              d <= maxTargetDepth && !_stopSearch.load(std::memory_order_relaxed);
                              ++d) {
-                            if (steadyClockMs() >= deadlineMs ||
+                            if (isDeadlineExpired(localDeadlineMs, hState->sharedDeadlineMs) ||
                                 _stopSearch.load(std::memory_order_relaxed)) {
                                 break;
                             }
                             bool tTimedOut = false;
                             negamax(threadBoard, d, 0, -INF_SCORE, INF_SCORE,
-                                    rootTurn, tNodes, deadlineMs, tTimedOut, *hState, true);
-                            if (tTimedOut || steadyClockMs() >= deadlineMs) break;
+                                    rootTurn, tNodes, localDeadlineMs, tTimedOut, *hState, true);
+                            if (tTimedOut || isDeadlineExpired(localDeadlineMs, hState->sharedDeadlineMs)) break;
                         }
                         _liveNodesVisited.fetch_add(unbatchedNodeRemainder(tNodes),
                                                     std::memory_order_relaxed);
@@ -5800,12 +5824,13 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                         }
                         OctiGameSnapshot tRootSnap = tGame->captureSnapshot();
                         std::uint64_t tNodes = 0;
+                        long localDeadlineMs = deadlineMs;
 
                         int startD = std::min(maxTargetDepth, 1 + ((t - 1) % 4));
                         for (int d = startD;
                              d <= maxTargetDepth && !_stopSearch.load(std::memory_order_relaxed);
                              ++d) {
-                            if (steadyClockMs() >= deadlineMs ||
+                            if (isDeadlineExpired(localDeadlineMs, hState->sharedDeadlineMs) ||
                                 _stopSearch.load(std::memory_order_relaxed)) {
                                 break;
                             }
@@ -5816,7 +5841,7 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                                  s < initialCandidates.size() &&
                                  !_stopSearch.load(std::memory_order_relaxed);
                                  ++s) {
-                                if (steadyClockMs() >= deadlineMs) {
+                                if (isDeadlineExpired(localDeadlineMs, hState->sharedDeadlineMs)) {
                                     tTimedOut = true;
                                     break;
                                 }
@@ -5846,17 +5871,17 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                                             tAlpha > -INF_SCORE && tBeta > tAlpha + 1) {
                                             score = negamax(threadBoard, d - 1, 1,
                                                             tAlpha, tAlpha + 1, rootTurn,
-                                                            tNodes, deadlineMs, tTimedOut, *hState, true);
+                                                            tNodes, localDeadlineMs, tTimedOut, *hState, true);
                                             if (!tTimedOut && score > tAlpha) {
                                                 ++hState->diag.pvsReSearches;
                                                 score = negamax(threadBoard, d - 1, 1,
                                                                 tAlpha, tBeta, rootTurn,
-                                                                tNodes, deadlineMs, tTimedOut, *hState, true);
+                                                                tNodes, localDeadlineMs, tTimedOut, *hState, true);
                                             }
                                         } else {
                                             score = negamax(threadBoard, d - 1, 1,
                                                             tAlpha, tBeta, rootTurn,
-                                                            tNodes, deadlineMs, tTimedOut, *hState, true);
+                                                            tNodes, localDeadlineMs, tTimedOut, *hState, true);
                                         }
                                     } else {
                                         OctiPlayer oppPerspective = (nextTurn != PLAYER_UNDEF) ? nextTurn :
@@ -5865,17 +5890,17 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                                             tAlpha > -INF_SCORE && tBeta > tAlpha + 1) {
                                             score = -negamax(threadBoard, d - 1, 1,
                                                              -(tAlpha + 1), -tAlpha, oppPerspective,
-                                                             tNodes, deadlineMs, tTimedOut, *hState, true);
+                                                             tNodes, localDeadlineMs, tTimedOut, *hState, true);
                                             if (!tTimedOut && score > tAlpha) {
                                                 ++hState->diag.pvsReSearches;
                                                 score = -negamax(threadBoard, d - 1, 1,
                                                                  -tBeta, -tAlpha, oppPerspective,
-                                                                 tNodes, deadlineMs, tTimedOut, *hState, true);
+                                                                 tNodes, localDeadlineMs, tTimedOut, *hState, true);
                                             }
                                         } else {
                                             score = -negamax(threadBoard, d - 1, 1,
                                                              -tBeta, -tAlpha, oppPerspective,
-                                                             tNodes, deadlineMs, tTimedOut, *hState, true);
+                                                             tNodes, localDeadlineMs, tTimedOut, *hState, true);
                                         }
                                     }
                                 }
@@ -5886,7 +5911,7 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                                     tAlpha = score;
                                 }
                             }
-                            if (tTimedOut || steadyClockMs() >= deadlineMs) break;
+                            if (tTimedOut || isDeadlineExpired(localDeadlineMs, hState->sharedDeadlineMs)) break;
                         }
                         _liveNodesVisited.fetch_add(unbatchedNodeRemainder(tNodes),
                                                     std::memory_order_relaxed);
@@ -6136,7 +6161,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
             }
 
             if (!timedOut) {
-                if (hadPrevCompleted && bestMoveStr == prevBestMoveStr) {
+                const bool pvChanged =
+                    (hadPrevCompleted && bestMoveStr != prevBestMoveStr);
+                if (hadPrevCompleted && !pvChanged) {
                     ++stableBestDepths;
                 } else {
                     stableBestDepths = 1;
@@ -6144,12 +6171,61 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                 prevBestMoveStr = bestMoveStr;
                 prevBestScore = bestScore;
 
-                if (_profile.timedSoftStop &&
-                    _timeBudgetMs > 0 &&
-                    deadlineMs < std::numeric_limits<long>::max() &&
-                    completedDepth >= 4 &&
-                    bestScore > -WIN_SCORE + 2000 &&
-                    (!hadPrevCompleted || bestScore >= priorCompletedBestScore - 150)) {
+                if (iterCb) {
+                    const long nowAfterIterMs = steadyClockMs();
+                    const std::uint64_t totalNodesNow =
+                        _liveNodesVisited.load(std::memory_order_relaxed) +
+                        unbatchedNodeRemainder(nodesVisited);
+                    SearchIterationProgress progress;
+                    progress.depth = completedDepth;
+                    progress.nodes = totalNodesNow;
+                    progress.bestScore = bestScore;
+                    progress.bestMove = bestMoveStr;
+                    progress.bestMoveKey = bestRootKey;
+                    progress.elapsedMs =
+                        std::max<std::int64_t>(0, nowAfterIterMs - startMs);
+                    progress.iterElapsedMs =
+                        std::max<std::int64_t>(0, nowAfterIterMs - iterStartMs);
+                    progress.currentBudgetMs =
+                        (deadlineMs < std::numeric_limits<long>::max())
+                            ? std::max<std::int64_t>(0, deadlineMs - startMs)
+                            : static_cast<std::int64_t>(_timeBudgetMs);
+                    progress.isMateScore = (std::abs(bestScore) >= WIN_SCORE - 2000);
+                    progress.isLosingMate = (bestScore <= -WIN_SCORE + 2000);
+                    progress.pvChanged = pvChanged;
+                    progress.top2GapRatio = -1.0f;
+
+                    const SearchClockAction action = iterCb(progress);
+                    if (action.decision == SearchClockDecision::STOP_NOW) {
+                        hitTimedSoftStop = true;
+                        if (outStats) {
+                            outStats->stoppedBySoftStop = true;
+                        }
+                    } else if (action.decision == SearchClockDecision::EXTEND_BUDGET) {
+                        const std::int64_t activeBudgetNow =
+                            (deadlineMs < std::numeric_limits<long>::max())
+                                ? std::max<std::int64_t>(0, deadlineMs - startMs)
+                                : static_cast<std::int64_t>(_timeBudgetMs);
+                        if (action.newBudgetMs > activeBudgetNow) {
+                            const std::int64_t maxDelta = static_cast<std::int64_t>(
+                                std::numeric_limits<long>::max() - startMs);
+                            const long newDeadlineMs = startMs + static_cast<long>(
+                                std::min<std::int64_t>(action.newBudgetMs, maxDelta));
+                            deadlineMs = newDeadlineMs;
+                            sharedDeadlineMs.store(newDeadlineMs,
+                                                   std::memory_order_relaxed);
+                            if (outStats) {
+                                ++outStats->clockExtensionCount;
+                                outStats->extendedBudgetMs = action.newBudgetMs;
+                            }
+                        }
+                    }
+                } else if (_profile.timedSoftStop &&
+                           _timeBudgetMs > 0 &&
+                           deadlineMs < std::numeric_limits<long>::max() &&
+                           completedDepth >= 4 &&
+                           bestScore > -WIN_SCORE + 2000 &&
+                           (!hadPrevCompleted || bestScore >= priorCompletedBestScore - 150)) {
                     const long nowAfterIterMs = steadyClockMs();
                     const std::int64_t elapsedMs = std::max<std::int64_t>(0, nowAfterIterMs - startMs);
                     const std::int64_t lastIterElapsedMs = std::max<std::int64_t>(0, nowAfterIterMs - iterStartMs);
@@ -6168,6 +6244,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                         (elapsedMs >= std::max<std::int64_t>(500, (budgetMs64 * 40) / 100));
                     if (nextIterUnlikely || stableEasyMove) {
                         hitTimedSoftStop = true;
+                        if (outStats) {
+                            outStats->stoppedBySoftStop = true;
+                        }
                     }
                 }
             }
@@ -6355,6 +6434,7 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
                     }
                     OctiGameSnapshot tRootSnap = tGame->captureSnapshot();
                     std::uint64_t tNodes = 0;
+                    long localDeadlineMs = deadlineMs;
 
                     int startD = diversifyHelpers
                         ? std::min(maxTargetDepth, 1 + ((t - 1) % 4))
@@ -6367,8 +6447,8 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
                              s < initialCandidates.size() &&
                              !_stopSearch.load(std::memory_order_relaxed);
                              ++s) {
-                            if (deadlineMs < std::numeric_limits<long>::max() &&
-                                steadyClockMs() >= deadlineMs) {
+                            if (localDeadlineMs < std::numeric_limits<long>::max() &&
+                                steadyClockMs() >= localDeadlineMs) {
                                 break;
                             }
                             const OctiMove &mv =
@@ -6395,7 +6475,7 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
                                                   ? PLAYER_B
                                                   : PLAYER_A));
                                 negamax(threadBoard, d - 1, 1, -INF_SCORE, INF_SCORE,
-                                        persp, tNodes, deadlineMs, tTimedOut,
+                                        persp, tNodes, localDeadlineMs, tTimedOut,
                                         *hState, true);
                             }
                             rootPlyHook.pop();

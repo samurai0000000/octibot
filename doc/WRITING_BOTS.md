@@ -71,6 +71,7 @@ struct BotMoveTelemetry {
     bool adaptiveExtended = false;
     bool hitAdaptiveMaxBudget = false;
     std::int64_t adaptiveMaxBudgetMs = 0;
+    bool stoppedBySoftStop = false;
 };
 
 struct BotResourceRequirements {
@@ -135,6 +136,9 @@ public:
 
     // Receive CPU core-slot offset and pinning guidance before search
     virtual void setSearchAffinityPlan(std::size_t slotOffset, bool allowPinning) {}
+
+    // Optional RAII-guarded per-depth/per-wave search progress sink attached by OctiBotRunner
+    virtual void setTurnSearchProgressCallback(SearchIterationCallback cb) { (void) cb; }
 };
 
 } // namespace octi
@@ -510,8 +514,8 @@ int main(int argc, char **argv) {
 `octibot_sdk` provides a shared clock-management engine (`sdk/include/OctiBotClock.hxx`, included automatically by `OctiBotAgent.hxx`) used by `StockAlphaBetaAgent` and available to any custom engine. See **[`doc/TIME_MANAGEMENT.md`](TIME_MANAGEMENT.md)** for the full 15-key configuration reference, 13-variant matrix, worked move-time tables, and profile recipes.
 
 - **Untimed Preservation**: When `!game.timeControlEnabled`, `computeClockManagedMoveBudget(...)` returns `configuredUntimedBudgetMs` unchanged (`usedDynamicClock == false`) and leaves `timedSoftStop` disabled.
-- **Proportional 13-Variant & Zero-Increment Horizon Pacing**: When `game.timeControlEnabled`, usable time (`remainingClockMs - effectiveSafetyMs`) is paced across opening (`ply < 12`, `50%` taper on `2P_3B`), midgame (`24` moves), and endgame (`ply >= 64`, `16` moves) plus weighted Fischer increment (`75%`), softly bounded inside `[timed_time_budget_min_ms, timed_auto_pace ? timed_time_budget_max_ms : time_budget_ms]`. With `timed_variant_aware = true`, all 13 variants (`2P_3B*`, `2P_1B*`, `4P*`, `OFK`, plus `SP`/`ED` modifiers) scale proportionally from the global `2P_3B` baseline; zero-increment (`increment_ms == 0`) games additionally scale horizon by `timed_no_inc_horizon_scale_pct` (default `135%`, i.e., `32`/`21` on `2P_3B`) while increment formats keep `24`/`16`.
-- **Timed Soft-Stop (`timed_soft_stop = true`)**: `StockAlphaBetaAgent` passes `searchProfile.timedSoftStop = game.timeControlEnabled && _timedClockPolicy.timedSoftStop` into `OctiBotEngine`, banking unused time when a doomed `d + 1` pass cannot finish or when the principal variation stabilizes on an easy move (strictly inactive in untimed games or losing-mate defenses).
+- **Proportional 13-Variant & Zero-Increment Horizon Pacing**: When `game.timeControlEnabled`, usable time (`remainingClockMs - effectiveSafetyMs`) is paced across midgame (`24` moves) and endgame (`ply >= 64`, `16` moves) plus weighted Fischer increment (`75%`), clamped to `[timed_time_budget_min_ms, timed_auto_pace ? timed_time_budget_max_ms : time_budget_ms]`, and then ramped smoothly across the opening (`ply < 20`, `25% -> 100%` post-cap quadratic ramp on `2P_3B`). With `timed_variant_aware = true`, all 13 variants (`2P_3B*`, `2P_1B*`, `4P*`, `OFK`, plus `SP`/`ED` modifiers) scale proportionally via `resolveVariantTimedClockParams()`; zero-increment (`increment_ms == 0`) games additionally scale horizon by `timed_no_inc_horizon_scale_pct` (default `135%`, i.e., `32`/`21` on `2P_3B`) while increment formats keep `24`/`16`.
+- **Per-Depth `SearchIterationCallback`, `OctiBotTurnClockAdvisor` & Atomic Lazy SMP Extension (`timed_soft_stop = true`)**: `OctiBotRunner::onMyTurn()` installs a RAII-cleared `setTurnSearchProgressCallback(...)` on every `OctiBotAgent` for deterministic live depth/node/score telemetry. `StockAlphaBetaAgent` composes a turn-scoped `OctiBotTurnClockAdvisor` into `OctiBotEngine::chooseMove(board, &stats, iterCb)`, banking unused clock via opening fast-exit (`opening_stable`), observed-EBF next-iteration guards (`ebf_next_iter_unlikely`), and stable-PV easy-move exits (`stable_pv`) while custom agents can also return `EXTEND_BUDGET` to extend `sharedDeadlineMs` in-place across all Lazy SMP helper threads without pool teardown.
 - **Hard Sudden-Death Safety Margin**: Move allocation never exceeds `remainingClockMs - (clockSafetyMarginMs + extraEngineStopOverheadMs)` when above the margin (and caps single-move spend at `timedMaxBankFractionPct` of usable bank). Batched GPU/MCTS or subprocess engines with non-instant stop latency can pass `extraEngineStopOverheadMs > 0` so worker teardown finishes comfortably before `0ms`.
 - **Tournament Runtime Support**: `OctiBotPolicyEngine` and `OctiBotRunner` automatically exempt `game.isTournamentRoom` matches from casual `opponent_filter = humans_only`, `friends_only`, and casual time-control range filters (when `accept_tournament_matches = true`), preempt idle casual waiting tables upon `MATCH_FOUND`, suppress casual untimed greetings and casual game-chat commands (`tournament_suppress_casual_chat = true`), and vacate finished tournament rooms after `tournament_post_game_linger_sec` (default `2` seconds).
 

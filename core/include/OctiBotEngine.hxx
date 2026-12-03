@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -30,11 +31,44 @@ enum class BotDifficulty {
     GRANDMASTER = 5  // ~60000ms budget, maximum search horizon + deepest quiescence
 };
 
+enum class SearchClockDecision {
+    CONTINUE = 0,
+    STOP_NOW = 1,
+    EXTEND_BUDGET = 2
+};
+
+struct SearchIterationProgress {
+    int depth = 0;                   // Completed ID depth (or MCTS effective depth)
+    std::uint64_t nodes = 0;         // Total nodes (or MCTS simulations)
+    int bestScore = 0;               // Root score in agent-native cp
+    std::string bestMove;            // Canonical best move string
+    std::uint64_t bestMoveKey = 0;   // Fast structural key for PV stability
+    std::int64_t elapsedMs = 0;      // Total move search elapsed ms
+    std::int64_t iterElapsedMs = 0;  // Duration of completed iteration d alone
+    std::int64_t currentBudgetMs = 0;// Active budget ms at time of callback
+    bool isMateScore = false;        // True if |bestScore| is a mate/win score
+    bool isLosingMate = false;       // True if bestScore is a forced loss
+    bool pvChanged = false;          // True if bestMove changed from depth d-1
+    float top2GapRatio = -1.0f;      // Optional [0..1] for MCTS visit gap (<0 unused)
+};
+
+struct SearchClockAction {
+    SearchClockDecision decision = SearchClockDecision::CONTINUE;
+    std::int64_t newBudgetMs = 0;    // Target total move budget when EXTEND_BUDGET
+    const char *reason = "";         // Static diagnostic tag
+};
+
+using SearchIterationCallback =
+    std::function<SearchClockAction(const SearchIterationProgress &)>;
+
 struct BotSearchStats {
     int depthReached = 0;
     std::uint64_t nodesVisited = 0;
     int bestScore = 0;
     long elapsedMs = 0;
+    bool stoppedBySoftStop = false;
+    int clockExtensionCount = 0;
+    std::int64_t extendedBudgetMs = 0;
 };
 
 struct BotSearchDiagnostics {
@@ -325,7 +359,8 @@ public:
     virtual int liveBestScore() const;
 
     virtual std::string chooseMove(const OctiBoard &board,
-                                   BotSearchStats *outStats = nullptr);
+                                   BotSearchStats *outStats = nullptr,
+                                   SearchIterationCallback iterCb = nullptr);
 
     virtual std::vector<BookMoveScore> searchTopMovesForBook(
         const OctiBoard &board,
@@ -592,7 +627,7 @@ private:
                 int beta,
                 OctiPlayer currentPerspective,
                 std::uint64_t &nodesVisited,
-                long deadlineMs,
+                long &deadlineMs,
                 bool &timedOut,
                 SearchThreadState &state);
 
@@ -603,7 +638,7 @@ private:
                 int beta,
                 OctiPlayer currentPerspective,
                 std::uint64_t &nodesVisited,
-                long deadlineMs,
+                long &deadlineMs,
                 bool &timedOut,
                 SearchThreadState &state,
                 bool allowNullMove = true);

@@ -2913,24 +2913,24 @@ TEST(OctiBotClockAndTournamentTest, UntimedPassthroughAndTimedHorizonScaling) {
     blitz.incrementMs = 0;
 
     // Classical with timedAutoPace=true scales beyond small untimed 1500ms
-    auto bdClassMid = computeClockManagedMoveBudget(pol, 1500, classical, 900000, 14, 0);
+    auto bdClassMid = computeClockManagedMoveBudget(pol, 1500, classical, 900000, 24, 0);
     CHECK_TRUE(bdClassMid.usedDynamicClock);
     CHECK_TRUE(bdClassMid.allocatedBudgetMs > 25000);
     CHECK_TRUE(bdClassMid.allocatedBudgetMs <= pol.timedTimeBudgetMaxMs);
 
-    auto bdRapidMid = computeClockManagedMoveBudget(pol, 1500, rapid, 180000, 14, 0);
-    auto bdBlitzMid = computeClockManagedMoveBudget(pol, 1500, blitz, 90000, 14, 0);
+    auto bdRapidMid = computeClockManagedMoveBudget(pol, 1500, rapid, 180000, 24, 0);
+    auto bdBlitzMid = computeClockManagedMoveBudget(pol, 1500, blitz, 90000, 24, 0);
     CHECK_TRUE(bdBlitzMid.allocatedBudgetMs > 2000);
     CHECK_TRUE(bdBlitzMid.allocatedBudgetMs < bdRapidMid.allocatedBudgetMs);
     CHECK_TRUE(bdRapidMid.allocatedBudgetMs < bdClassMid.allocatedBudgetMs);
 
-    // Opening (<12 ply taper) < Midgame (12..63 ply, zero-inc horizon 32) < Endgame (>=64 ply, zero-inc horizon 21)
+    // Opening (<20 ply quadratic ramp) < Midgame (20..63 ply, zero-inc horizon 32) < Endgame (>=64 ply, zero-inc horizon 21)
     GameViewData noIncTimed;
     noIncTimed.timeControlEnabled = true;
     noIncTimed.initialMs = 300000;
     noIncTimed.incrementMs = 0;
     auto bdOpen = computeClockManagedMoveBudget(pol, 1500, noIncTimed, 300000, 2, 0);
-    auto bdMid = computeClockManagedMoveBudget(pol, 1500, noIncTimed, 300000, 16, 0);
+    auto bdMid = computeClockManagedMoveBudget(pol, 1500, noIncTimed, 300000, 24, 0);
     auto bdEnd = computeClockManagedMoveBudget(pol, 1500, noIncTimed, 300000, 68, 0);
     CHECK_EQUAL(32, bdOpen.horizonMoves);
     CHECK_EQUAL(32, bdMid.horizonMoves);
@@ -2938,24 +2938,25 @@ TEST(OctiBotClockAndTournamentTest, UntimedPassthroughAndTimedHorizonScaling) {
     CHECK_TRUE(bdOpen.allocatedBudgetMs < bdMid.allocatedBudgetMs);
     CHECK_TRUE(bdMid.allocatedBudgetMs < bdEnd.allocatedBudgetMs);
 
-    // Increment games (incrementMs > 0) keep 24/16 horizon on 2P_3B
+    // Increment games (incrementMs > 0) keep 24/16 horizon on 2P_3B and taper both bank + increment in opening
     GameViewData incTimed;
     incTimed.timeControlEnabled = true;
     incTimed.initialMs = 180000;
     incTimed.incrementMs = 20000;
     auto bdIncOpen = computeClockManagedMoveBudget(pol, 1500, incTimed, 180000, 2, 0);
-    auto bdIncMid = computeClockManagedMoveBudget(pol, 1500, incTimed, 180000, 16, 0);
+    auto bdIncMid = computeClockManagedMoveBudget(pol, 1500, incTimed, 180000, 24, 0);
     auto bdIncEnd = computeClockManagedMoveBudget(pol, 1500, incTimed, 180000, 68, 0);
     CHECK_EQUAL(24, bdIncOpen.horizonMoves);
     CHECK_EQUAL(24, bdIncMid.horizonMoves);
     CHECK_EQUAL(16, bdIncEnd.horizonMoves);
+    CHECK_TRUE(bdIncOpen.allocatedBudgetMs < 7000);
     CHECK_TRUE(bdIncOpen.allocatedBudgetMs < bdIncMid.allocatedBudgetMs);
     CHECK_TRUE(bdIncMid.allocatedBudgetMs < bdIncEnd.allocatedBudgetMs);
 
     // When timedAutoPace == false, soft upper bound uses configuredUntimedBudgetMs
     TimedClockBudgetPolicy manualPol = pol;
     manualPol.timedAutoPace = false;
-    auto bdManual = computeClockManagedMoveBudget(manualPol, 4000, classical, 900000, 14, 0);
+    auto bdManual = computeClockManagedMoveBudget(manualPol, 4000, classical, 900000, 24, 0);
     CHECK_EQUAL(4000, bdManual.allocatedBudgetMs);
     CHECK_TRUE(bdManual.clampedByMax);
 
@@ -2977,7 +2978,7 @@ TEST(OctiBotClockAndTournamentTest, UntimedPassthroughAndTimedHorizonScaling) {
 
     OctiBoard board(GAME_MODE_2);
     board.getGame()->start(PLAYER_A);
-    classical.plyCount = 12;
+    classical.plyCount = 20;
     BotMoveTelemetry tel;
     std::string mv = stockAgent.computeMove(board, classical, 1, 900000, &tel);
     CHECK_FALSE(mv.empty());
@@ -3547,8 +3548,8 @@ TEST(OctiBotPolicyAndOverrideClockTest, ProportionalThirteenVariantAndZeroIncClo
     CHECK_TRUE(pol.timedAutoPace);
     CHECK_TRUE(pol.timedVariantAware);
     CHECK_TRUE(pol.timedSoftStop);
-    CHECK_EQUAL(12, pol.timedOpeningTaperMaxPly);
-    CHECK_EQUAL(50, pol.timedOpeningTaperPct);
+    CHECK_EQUAL(20, pol.timedOpeningTaperMaxPly);
+    CHECK_EQUAL(25, pol.timedOpeningTaperPct);
     CHECK_EQUAL(24, pol.timedMidgameHorizonMoves);
     CHECK_EQUAL(16, pol.timedEndgameHorizonMoves);
     CHECK_EQUAL(64, pol.timedEndgameMinPly);
@@ -3578,7 +3579,83 @@ TEST(OctiBotPolicyAndOverrideClockTest, ProportionalThirteenVariantAndZeroIncClo
     CHECK_EQUAL(60, parsed.timedOpeningTaperPct);
     CHECK_EQUAL(56, parsed.timedEndgameMinPly);
 
-    // 2P_3B 15m+0s exact pacing verification (usable = 898,500ms)
+    // 13-variant shared resolver exact verification against default 20 / 25% / 24 / 64 / 16 baseline
+    auto makeVariantGame = [](const std::string &variantCode) {
+        GameViewData gv;
+        gv.variant = variantCode;
+        OctiVariantSpec spec = OctiVariantSpec::fromCode(variantCode);
+        gv.mode = spec.mode;
+        gv.bases = spec.bases;
+        gv.superProngs = spec.superProngs;
+        gv.edgeless = spec.edgeless;
+        gv.timeControlEnabled = true;
+        gv.initialMs = 600000;
+        gv.incrementMs = 0;
+        return gv;
+    };
+    struct ExpectedVariantParams {
+        const char *code;
+        int openPly;
+        int openPct;
+        int midH;
+        int endPly;
+        int endH;
+    };
+    const ExpectedVariantParams kExpected13[13] = {
+        {"2P_3B",      20, 25, 24, 64, 16},
+        {"2P_3B_SP",   15, 40, 24, 64, 16},
+        {"2P_3B_ED",   15, 40, 24, 64, 16},
+        {"2P_3B_SPED", 15, 40, 24, 64, 16},
+        {"2P_1B",      13, 28, 20, 40, 14},
+        {"2P_1B_SP",   10, 43, 20, 40, 14},
+        {"2P_1B_ED",   10, 43, 20, 40, 14},
+        {"2P_1B_SPED", 10, 43, 20, 40, 14},
+        {"4P",         27, 30, 22, 96, 16},
+        {"4P_SP",      20, 45, 22, 96, 16},
+        {"4P_ED",      20, 45, 22, 96, 16},
+        {"4P_SPED",    20, 45, 22, 96, 16},
+        {"OFK",         7, 38, 14, 20, 10}
+    };
+    for (const auto &ev : kExpected13) {
+        const auto rv = resolveVariantTimedClockParams(pol, makeVariantGame(ev.code));
+        CHECK_EQUAL_TEXT(ev.openPly, rv.openingMaxPly, ev.code);
+        CHECK_EQUAL_TEXT(ev.openPct, rv.openingPct, ev.code);
+        CHECK_EQUAL_TEXT(ev.midH, rv.midHorizon, ev.code);
+        CHECK_EQUAL_TEXT(ev.endPly, rv.endMinPly, ev.code);
+        CHECK_EQUAL_TEXT(ev.endH, rv.endHorizon, ev.code);
+    }
+
+    // Post-cap quadratic ramp on 25m+0s 2P_3B with effMaxMs = 35000 (moves 4..11 = plies 6..20)
+    TimedClockBudgetPolicy pol35 = pol;
+    pol35.timedTimeBudgetMaxMs = 35000;
+    GameViewData g25m;
+    g25m.mode = "2P";
+    g25m.bases = 3;
+    g25m.timeControlEnabled = true;
+    g25m.initialMs = 1500000;
+    g25m.incrementMs = 0;
+    const int kPlies25m[8] = {6, 8, 10, 12, 14, 16, 18, 20};
+    const int kExpected25m[8] = {10850, 12950, 15050, 18200, 21350, 25550, 29750, 35000};
+    for (int i = 0; i < 8; ++i) {
+        const auto bd25 = computeClockManagedMoveBudget(pol35, 1500, g25m, 1500000, kPlies25m[i], 0);
+        CHECK_EQUAL(kExpected25m[i], bd25.allocatedBudgetMs);
+    }
+
+    // Post-cap quadratic ramp on 3m+20s tapers BOTH bankTargetMs and incTargetMs so opening banks increment
+    GameViewData g3m20s;
+    g3m20s.mode = "2P";
+    g3m20s.bases = 3;
+    g3m20s.timeControlEnabled = true;
+    g3m20s.initialMs = 180000;
+    g3m20s.incrementMs = 20000;
+    auto bd3m0 = computeClockManagedMoveBudget(pol, 1500, g3m20s, 180000, 0, 0);
+    auto bd3m18 = computeClockManagedMoveBudget(pol, 1500, g3m20s, 180000, 18, 0);
+    auto bd3m20 = computeClockManagedMoveBudget(pol, 1500, g3m20s, 180000, 20, 0);
+    CHECK_EQUAL(5609, bd3m0.allocatedBudgetMs);
+    CHECK_EQUAL(19071, bd3m18.allocatedBudgetMs);
+    CHECK_EQUAL(22437, bd3m20.allocatedBudgetMs);
+
+    // 2P_3B 15m+0s exact pacing verification (usable = 898,500ms, untapered = 28,078ms)
     GameViewData g2p3b;
     g2p3b.mode = "2P";
     g2p3b.bases = 3;
@@ -3586,22 +3663,31 @@ TEST(OctiBotPolicyAndOverrideClockTest, ProportionalThirteenVariantAndZeroIncClo
     g2p3b.initialMs = 900000;
     g2p3b.incrementMs = 0;
 
+    auto bdOpen0 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 0, 0);
     auto bdOpen2 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 2, 0);
-    auto bdOpen11 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 11, 0);
-    auto bdMid12 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 12, 0);
+    auto bdOpen10 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 10, 0);
+    auto bdOpen19 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 19, 0);
+    auto bdMid20 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 20, 0);
     auto bdMid780 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 780000, 20, 0);
     auto bdMid63 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 326000, 63, 0);
     auto bdEnd64 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 326000, 64, 0);
     CHECK_EQUAL(32, bdOpen2.horizonMoves);
-    CHECK_EQUAL(14039, bdOpen2.allocatedBudgetMs);
-    CHECK_EQUAL(14039, bdOpen11.allocatedBudgetMs);
-    CHECK_EQUAL(28078, bdMid12.allocatedBudgetMs);
+    CHECK_EQUAL(7019, bdOpen0.allocatedBudgetMs);
+    CHECK_EQUAL(7019, bdOpen2.allocatedBudgetMs);
+    CHECK_EQUAL(12073, bdOpen10.allocatedBudgetMs);
+    CHECK_EQUAL(25831, bdOpen19.allocatedBudgetMs);
+    CHECK_EQUAL(28078, bdMid20.allocatedBudgetMs);
     CHECK_EQUAL(24328, bdMid780.allocatedBudgetMs);
     CHECK_EQUAL(32, bdMid63.horizonMoves);
     CHECK_EQUAL(21, bdEnd64.horizonMoves);
     CHECK_EQUAL(15452, bdEnd64.allocatedBudgetMs);
+    for (int p = 1; p <= 20; ++p) {
+        const auto prevBd = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, p - 1, 0);
+        const auto curBd = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, p, 0);
+        CHECK_TRUE(curBd.allocatedBudgetMs >= prevBd.allocatedBudgetMs);
+    }
 
-    // 4P raw-ply scaling (16 opening / 96 endgame; NO plyScale=2 double-counting!)
+    // 4P raw-ply scaling (27 opening / 96 endgame; NO plyScale=2 double-counting!)
     GameViewData g4p;
     g4p.mode = "4P";
     g4p.bases = 1;
@@ -3609,61 +3695,78 @@ TEST(OctiBotPolicyAndOverrideClockTest, ProportionalThirteenVariantAndZeroIncClo
     g4p.initialMs = 600000;
     g4p.incrementMs = 5000;
 
+    auto bd4pOpen0 = computeClockManagedMoveBudget(pol, 1500, g4p, 600000, 0, 0);
     auto bd4pOpen12 = computeClockManagedMoveBudget(pol, 1500, g4p, 600000, 12, 0);
-    auto bd4pOpen15 = computeClockManagedMoveBudget(pol, 1500, g4p, 600000, 15, 0);
-    auto bd4pMid16 = computeClockManagedMoveBudget(pol, 1500, g4p, 600000, 16, 0);
+    auto bd4pOpen26 = computeClockManagedMoveBudget(pol, 1500, g4p, 600000, 26, 0);
+    auto bd4pMid27 = computeClockManagedMoveBudget(pol, 1500, g4p, 600000, 27, 0);
     auto bd4pMid95 = computeClockManagedMoveBudget(pol, 1500, g4p, 300000, 95, 0);
     auto bd4pEnd96 = computeClockManagedMoveBudget(pol, 1500, g4p, 300000, 96, 0);
     CHECK_EQUAL(22, bd4pOpen12.horizonMoves);
-    CHECK_EQUAL(bd4pOpen12.allocatedBudgetMs, bd4pOpen15.allocatedBudgetMs);
-    CHECK_TRUE(bd4pMid16.allocatedBudgetMs > bd4pOpen15.allocatedBudgetMs);
+    CHECK_TRUE(bd4pOpen12.allocatedBudgetMs > bd4pOpen0.allocatedBudgetMs);
+    CHECK_TRUE(bd4pOpen26.allocatedBudgetMs > bd4pOpen12.allocatedBudgetMs);
+    CHECK_TRUE(bd4pMid27.allocatedBudgetMs > bd4pOpen26.allocatedBudgetMs);
     CHECK_EQUAL(22, bd4pMid95.horizonMoves);
     CHECK_EQUAL(16, bd4pEnd96.horizonMoves);
 
-    // OFK proportional sprint (opening <4, mid 14, endgame >=20, end 10)
+    // OFK proportional sprint (opening <7, mid 14, endgame >=20, end 10)
     GameViewData gOfk;
     gOfk.mode = "OFK";
     gOfk.bases = 1;
     gOfk.timeControlEnabled = true;
     gOfk.initialMs = 300000;
     gOfk.incrementMs = 5000;
-    auto bdOfkOpen3 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 3, 0);
-    auto bdOfkMid4 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 4, 0);
+    auto bdOfkOpen0 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 0, 0);
+    auto bdOfkOpen6 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 6, 0);
+    auto bdOfkMid7 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 7, 0);
     auto bdOfkMid19 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 19, 0);
     auto bdOfkEnd20 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 20, 0);
-    CHECK_EQUAL(14, bdOfkOpen3.horizonMoves);
-    CHECK_TRUE(bdOfkMid4.allocatedBudgetMs > bdOfkOpen3.allocatedBudgetMs);
+    CHECK_EQUAL(14, bdOfkOpen6.horizonMoves);
+    CHECK_TRUE(bdOfkOpen6.allocatedBudgetMs > bdOfkOpen0.allocatedBudgetMs);
+    CHECK_TRUE(bdOfkMid7.allocatedBudgetMs > bdOfkOpen6.allocatedBudgetMs);
     CHECK_EQUAL(14, bdOfkMid19.horizonMoves);
     CHECK_EQUAL(10, bdOfkEnd20.horizonMoves);
 
-    // 2P_1B proportional single-base (opening <8, mid 20, endgame >=40, end 14)
+    // 2P_1B proportional single-base (opening <13, mid 20, endgame >=40, end 14)
     GameViewData g1b;
     g1b.mode = "2P";
     g1b.bases = 1;
     g1b.timeControlEnabled = true;
     g1b.initialMs = 300000;
     g1b.incrementMs = 5000;
-    auto bd1bOpen7 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 7, 0);
-    auto bd1bMid8 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 8, 0);
+    auto bd1bOpen0 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 0, 0);
+    auto bd1bOpen12 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 12, 0);
+    auto bd1bMid13 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 13, 0);
     auto bd1bMid39 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 39, 0);
     auto bd1bEnd40 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 40, 0);
-    CHECK_EQUAL(20, bd1bOpen7.horizonMoves);
-    CHECK_TRUE(bd1bMid8.allocatedBudgetMs > bd1bOpen7.allocatedBudgetMs);
+    CHECK_EQUAL(20, bd1bOpen12.horizonMoves);
+    CHECK_TRUE(bd1bOpen12.allocatedBudgetMs > bd1bOpen0.allocatedBudgetMs);
+    CHECK_TRUE(bd1bMid13.allocatedBudgetMs > bd1bOpen12.allocatedBudgetMs);
     CHECK_EQUAL(20, bd1bMid39.horizonMoves);
     CHECK_EQUAL(14, bd1bEnd40.horizonMoves);
 
-    // SP/ED modifier shortens opening to 9 and raises taper to 65% without reducing basePct > 90%
+    // SP/ED modifier shortens opening to 15 and raises start pct to 40% without reducing basePct >= 100%
     GameViewData gSp = g2p3b;
     gSp.superProngs = true;
-    auto bdSpOpen8 = computeClockManagedMoveBudget(pol, 1500, gSp, 900000, 8, 0);
-    auto bdSpMid9 = computeClockManagedMoveBudget(pol, 1500, gSp, 900000, 9, 0);
-    CHECK_TRUE(bdSpOpen8.allocatedBudgetMs > bdOpen2.allocatedBudgetMs);
-    CHECK_TRUE(bdSpMid9.allocatedBudgetMs > bdSpOpen8.allocatedBudgetMs);
+    auto bdSpOpen14 = computeClockManagedMoveBudget(pol, 1500, gSp, 900000, 14, 0);
+    auto bdSpMid15 = computeClockManagedMoveBudget(pol, 1500, gSp, 900000, 15, 0);
+    CHECK_TRUE(bdSpOpen14.allocatedBudgetMs > bdOpen2.allocatedBudgetMs);
+    CHECK_TRUE(bdSpMid15.allocatedBudgetMs > bdSpOpen14.allocatedBudgetMs);
 
     TimedClockBudgetPolicy highPctPol = pol;
     highPctPol.timedOpeningTaperPct = 100;
     auto bdSpHighPct = computeClockManagedMoveBudget(highPctPol, 1500, gSp, 900000, 2, 0);
-    CHECK_EQUAL(bdMid12.allocatedBudgetMs, bdSpHighPct.allocatedBudgetMs);
+    CHECK_EQUAL(bdMid20.allocatedBudgetMs, bdSpHighPct.allocatedBudgetMs);
+
+    TimedClockBudgetPolicy over100Pol = pol;
+    over100Pol.timedOpeningTaperPct = 140;
+    over100Pol.timedTimeBudgetMaxMs = 35000;
+    auto bdOver100Cap = computeClockManagedMoveBudget(over100Pol, 1500, g25m, 1500000, 0, 0);
+    CHECK_EQUAL(35000, bdOver100Cap.allocatedBudgetMs);
+    CHECK_TRUE(bdOver100Cap.clampedByMax);
+    auto bdOver100Unclamped = computeClockManagedMoveBudget(over100Pol, 1500, g2p3b, 600000, 0, 0);
+    auto bdOver100Mid = computeClockManagedMoveBudget(over100Pol, 1500, g2p3b, 600000, 20, 0);
+    CHECK_TRUE(bdOver100Unclamped.allocatedBudgetMs > bdOver100Mid.allocatedBudgetMs);
+    CHECK_TRUE(bdOver100Unclamped.allocatedBudgetMs <= 35000);
 
     // Boundary: small timedOpeningTaperMaxPly=2 on OFK clamps >=1; 0 stays 0; ordering invariant endMinPly >= openingMaxPly
     TimedClockBudgetPolicy tinyOpenPol = pol;
@@ -3902,7 +4005,500 @@ TEST(OctiBotPolicyAndOverrideClockTest, OctiCoreVersionInfoAndEngineTimedSoftSto
         BotSearchStats stEasy;
         (void)engEasy.chooseMove(board, &stEasy);
         CHECK_EQUAL(7, stEasy.depthReached);
+        CHECK_TRUE(stEasy.stoppedBySoftStop);
         CHECK_TRUE(stEasy.elapsedMs < 1100);
+    }
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, TurnClockAdvisorDecisionsGuardsAndExtensionCaps) {
+    auto makeStep = [](int depth,
+                       const char *mv,
+                       int score,
+                       std::int64_t iterMs,
+                       std::int64_t totalMs,
+                       std::int64_t curBudgetMs = 4000,
+                       bool pvChanged = false,
+                       bool isMate = false,
+                       bool isLosingMate = false) {
+        SearchIterationProgress p;
+        p.depth = depth;
+        p.nodes = static_cast<std::uint64_t>(depth) * 1000ULL;
+        p.bestMove = mv;
+        p.bestScore = score;
+        p.iterElapsedMs = iterMs;
+        p.elapsedMs = totalMs;
+        p.currentBudgetMs = curBudgetMs;
+        p.pvChanged = pvChanged;
+        p.isMateScore = isMate;
+        p.isLosingMate = isLosingMate;
+        return p;
+    };
+
+    // 1. Untimed games & allowSoftStop=false & baseBudgetMs<=0 never soft-stop or extend
+    {
+        TurnClockAdvisorConfig untimedCfg;
+        untimedCfg.game.mode = "2P";
+        untimedCfg.game.bases = 3;
+        untimedCfg.game.timeControlEnabled = false;
+        untimedCfg.remainingClockMs = 600000;
+        untimedCfg.currentPly = 4;
+        untimedCfg.baseBudgetMs = 2000;
+        untimedCfg.hardClockCeilingMs = 10000;
+        untimedCfg.maxExtraBudgetMs = 4000;
+        untimedCfg.allowSoftStop = true;
+        untimedCfg.allowInPlaceExtension = true;
+
+        OctiBotTurnClockAdvisor adv(untimedCfg);
+        for (int d = 1; d <= 8; ++d) {
+            auto act = adv.evaluateIteration(
+                makeStep(d, "33+a", 100, 300, d * 300, 2000, d == 6));
+            CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                        static_cast<int>(act.decision));
+        }
+
+        TurnClockAdvisorConfig zeroBudgetCfg = untimedCfg;
+        zeroBudgetCfg.game.timeControlEnabled = true;
+        zeroBudgetCfg.baseBudgetMs = 0;
+        zeroBudgetCfg.allowInPlaceExtension = false;
+        OctiBotTurnClockAdvisor advZero(zeroBudgetCfg);
+        for (int d = 1; d <= 7; ++d) {
+            auto act = advZero.evaluateIteration(makeStep(d, "33+a", 100, 100, d * 100, 0));
+            CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                        static_cast<int>(act.decision));
+        }
+    }
+
+    // 2. Opening fast-exit ("opening_stable") vs tactical score-jump block (> openingStableMaxDeltaCp)
+    {
+        TurnClockAdvisorConfig openCfg;
+        openCfg.game.mode = "2P";
+        openCfg.game.bases = 3;
+        openCfg.game.timeControlEnabled = true;
+        openCfg.remainingClockMs = 900000;
+        openCfg.currentPly = 6; // < 20 opening taper on 2P_3B
+        openCfg.baseBudgetMs = 4000;
+        openCfg.hardClockCeilingMs = 30000;
+        openCfg.openingStableMaxDeltaCp = 400;
+        openCfg.dropGuardCp = 150;
+
+        OctiBotTurnClockAdvisor advStable(openCfg);
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                    static_cast<int>(advStable.evaluateIteration(makeStep(4, "33+a", 100, 100, 250)).decision));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                    static_cast<int>(advStable.evaluateIteration(makeStep(5, "33+a", 120, 200, 450)).decision));
+        auto act6 = advStable.evaluateIteration(makeStep(6, "33+a", 150, 300, 1300));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::STOP_NOW),
+                    static_cast<int>(act6.decision));
+        STRCMP_EQUAL("opening_stable", act6.reason);
+
+        // Score jump +600 (> 400) blocks opening_stable fast exit at 32.5% elapsed!
+        OctiBotTurnClockAdvisor advJump(openCfg);
+        (void)advJump.evaluateIteration(makeStep(4, "33+a", 100, 100, 250));
+        (void)advJump.evaluateIteration(makeStep(5, "33+a", 120, 200, 450));
+        auto actJump = advJump.evaluateIteration(makeStep(6, "33+a", 720, 300, 1300));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                    static_cast<int>(actJump.decision));
+    }
+
+    // 3. EBF next-iteration guard ("ebf_next_iter_unlikely"), sub-50ms noise guard, and observedEbf clamping
+    {
+        TurnClockAdvisorConfig ebfCfg;
+        ebfCfg.game.mode = "2P";
+        ebfCfg.game.bases = 3;
+        ebfCfg.game.timeControlEnabled = true;
+        ebfCfg.remainingClockMs = 600000;
+        ebfCfg.currentPly = 24; // midgame
+        ebfCfg.baseBudgetMs = 1200;
+        ebfCfg.hardClockCeilingMs = 20000;
+
+        // Sub-50ms iterations do not update EBF from 3.0 or trigger soft-stop
+        OctiBotTurnClockAdvisor advSub50(ebfCfg);
+        auto sub4 = advSub50.evaluateIteration(makeStep(4, "33+a", 80, 30, 60, 1200));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                    static_cast<int>(sub4.decision));
+        DOUBLES_EQUAL(3.0, advSub50.observedEbf(), 1e-6);
+
+        // High branching (60ms -> 300ms => observedEbf = 5.0; predicted d+1 = 1500ms, 65% = 975ms > rem 820ms)
+        OctiBotTurnClockAdvisor advHighEbf(ebfCfg);
+        (void)advHighEbf.evaluateIteration(makeStep(3, "33+a", 80, 60, 80, 1200));
+        auto actHigh = advHighEbf.evaluateIteration(makeStep(4, "33+a", 90, 300, 380, 1200));
+        DOUBLES_EQUAL(5.0, advHighEbf.observedEbf(), 1e-6);
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::STOP_NOW),
+                    static_cast<int>(actHigh.decision));
+        STRCMP_EQUAL("ebf_next_iter_unlikely", actHigh.reason);
+
+        // Low branching (100ms -> 120ms => clamped to 2.0; predicted = 240ms, 65% = 156ms <= rem 950ms; elapsed 250 < 720)
+        OctiBotTurnClockAdvisor advLowEbf(ebfCfg);
+        (void)advLowEbf.evaluateIteration(makeStep(3, "33+a", 80, 100, 130, 1200));
+        auto actLow = advLowEbf.evaluateIteration(makeStep(4, "33+a", 90, 120, 250, 1200));
+        DOUBLES_EQUAL(2.0, advLowEbf.observedEbf(), 1e-6);
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                    static_cast<int>(actLow.decision));
+    }
+
+    // 4. Stable-PV easy-move exit ("stable_pv") in [45%, 60%) window & losing-mate / score-drop guards
+    {
+        TurnClockAdvisorConfig pvCfg;
+        pvCfg.game.mode = "2P";
+        pvCfg.game.bases = 3;
+        pvCfg.game.timeControlEnabled = true;
+        pvCfg.remainingClockMs = 600000;
+        pvCfg.currentPly = 24;
+        pvCfg.baseBudgetMs = 2000;
+        pvCfg.hardClockCeilingMs = 20000;
+        pvCfg.dropGuardCp = 150;
+
+        OctiBotTurnClockAdvisor advPv(pvCfg);
+        (void)advPv.evaluateIteration(makeStep(4, "33+a", 100, 60, 100, 2000));
+        (void)advPv.evaluateIteration(makeStep(5, "33+a", 105, 120, 220, 2000));
+        (void)advPv.evaluateIteration(makeStep(6, "33+a", 110, 240, 460, 2000));
+        auto actPv7 = advPv.evaluateIteration(makeStep(7, "33+a", 115, 300, 950, 2000));
+        CHECK_EQUAL(4, advPv.stableBestDepths());
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::STOP_NOW),
+                    static_cast<int>(actPv7.decision));
+        STRCMP_EQUAL("stable_pv", actPv7.reason);
+
+        // Losing-mate guard blocks soft-stop
+        OctiBotTurnClockAdvisor advLosingMate(pvCfg);
+        (void)advLosingMate.evaluateIteration(makeStep(4, "33+a", -999000, 60, 100, 2000, false, true, true));
+        (void)advLosingMate.evaluateIteration(makeStep(5, "33+a", -999000, 120, 220, 2000, false, true, true));
+        (void)advLosingMate.evaluateIteration(makeStep(6, "33+a", -999000, 240, 460, 2000, false, true, true));
+        auto actMate = advLosingMate.evaluateIteration(
+            makeStep(7, "33+a", -999000, 900, 1500, 2000, false, true, true));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                    static_cast<int>(actMate.decision));
+
+        // Score-drop guard (drop 200 > dropGuardCp 150) blocks soft-stop
+        OctiBotTurnClockAdvisor advDrop(pvCfg);
+        (void)advDrop.evaluateIteration(makeStep(4, "33+a", 250, 100, 200, 2000));
+        auto actDrop = advDrop.evaluateIteration(makeStep(5, "33+a", 50, 800, 1500, 2000));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                    static_cast<int>(actDrop.decision));
+    }
+
+    // 5. In-place extension ("instability_extend"), single-extension cap, soft-stop suppression after extend,
+    //    opening positive-swing immunity, safety-margin block, and rejected tryGrantExtension callback
+    {
+        TurnClockAdvisorConfig extCfg;
+        extCfg.game.mode = "2P";
+        extCfg.game.bases = 3;
+        extCfg.game.timeControlEnabled = true;
+        extCfg.remainingClockMs = 300000;
+        extCfg.currentPly = 24;
+        extCfg.baseBudgetMs = 2000;
+        extCfg.hardClockCeilingMs = 4500;
+        extCfg.maxExtraBudgetMs = 5000; // will clamp to hardClockCeilingMs = 4500
+        extCfg.swingThresholdCp = 2500;
+        extCfg.allowSoftStop = true;
+        extCfg.allowInPlaceExtension = true;
+        extCfg.maxInPlaceExtensions = 1;
+
+        OctiBotTurnClockAdvisor advExt(extCfg);
+        (void)advExt.evaluateIteration(makeStep(4, "33+a", 200, 300, 500, 2000));
+        auto actExt = advExt.evaluateIteration(makeStep(5, "53+a", 150, 600, 1650, 2000, true));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::EXTEND_BUDGET),
+                    static_cast<int>(actExt.decision));
+        CHECK_EQUAL(4500LL, actExt.newBudgetMs);
+        STRCMP_EQUAL("instability_extend", actExt.reason);
+        CHECK_EQUAL(1, advExt.extensionsUsed());
+        CHECK_EQUAL(4500LL, advExt.activeBudgetMs());
+
+        // Subsequent iterations neither extend a 2nd time nor soft-stop (extensionsUsed > 0)
+        auto actAfterExt = advExt.evaluateIteration(makeStep(6, "73+a", -3000, 1200, 4100, 4500, true));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                    static_cast<int>(actAfterExt.decision));
+        auto actStableAfterExt = advExt.evaluateIteration(makeStep(7, "73+a", -3000, 200, 4300, 4500, false));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::CONTINUE),
+                    static_cast<int>(actStableAfterExt.decision));
+
+        // Opening taper: positive score swing (+3000) without PV change does NOT extend, whereas negative drop (-3000) DOES
+        TurnClockAdvisorConfig openExtCfg = extCfg;
+        openExtCfg.currentPly = 6;
+        OctiBotTurnClockAdvisor advOpenRise(openExtCfg);
+        (void)advOpenRise.evaluateIteration(makeStep(4, "33+a", 100, 300, 500, 2000));
+        auto actOpenRise = advOpenRise.evaluateIteration(makeStep(5, "33+a", 3100, 600, 1650, 2000, false));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::STOP_NOW),
+                    static_cast<int>(actOpenRise.decision)); // EBF stops instead of extending!
+
+        OctiBotTurnClockAdvisor advOpenDrop(openExtCfg);
+        (void)advOpenDrop.evaluateIteration(makeStep(4, "33+a", 100, 300, 500, 2000));
+        auto actOpenDrop = advOpenDrop.evaluateIteration(makeStep(5, "33+a", -2900, 600, 1650, 2000, false));
+        CHECK_EQUAL(static_cast<int>(SearchClockDecision::EXTEND_BUDGET),
+                    static_cast<int>(actOpenDrop.decision));
+
+        // remainingClockMs <= clockSafetyMarginMs strictly blocks EXTEND_BUDGET
+        TurnClockAdvisorConfig lowClockCfg = extCfg;
+        lowClockCfg.remainingClockMs = 1500; // == clockSafetyMarginMs
+        OctiBotTurnClockAdvisor advLowClock(lowClockCfg);
+        (void)advLowClock.evaluateIteration(makeStep(4, "33+a", 100, 300, 500, 2000));
+        auto actLowClock = advLowClock.evaluateIteration(makeStep(5, "53+a", -3000, 600, 1650, 2000, true));
+        CHECK_TRUE(actLowClock.decision != SearchClockDecision::EXTEND_BUDGET);
+
+        // tryGrantExtension returning false (e.g. exhausted long-think slots or game cap) blocks EXTEND_BUDGET
+        TurnClockAdvisorConfig slotFullCfg = extCfg;
+        int grantCalls = 0;
+        slotFullCfg.tryGrantExtension = [&grantCalls](std::int64_t, int, int &outExtra) -> bool {
+            ++grantCalls;
+            outExtra = 0;
+            return false;
+        };
+        OctiBotTurnClockAdvisor advSlotFull(slotFullCfg);
+        (void)advSlotFull.evaluateIteration(makeStep(4, "33+a", 100, 300, 500, 2000));
+        auto actSlotFull = advSlotFull.evaluateIteration(makeStep(5, "53+a", -3000, 600, 1650, 2000, true));
+        CHECK_EQUAL(1, grantCalls);
+        CHECK_TRUE(actSlotFull.decision != SearchClockDecision::EXTEND_BUDGET);
+    }
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, OctiBotEngineLazySmpExtendBudgetHelperSurvivalAndRunnerCallbackRaii) {
+    OctiBoard board(GAME_MODE_2);
+    board.getGame()->start(PLAYER_A);
+
+    struct HelperSurvivalEvaluator : public OctiLeafEvaluator {
+        std::thread::id mainThreadId;
+        std::atomic<long> extendedGateStartMs{0};
+        mutable std::mutex mtx;
+        mutable std::set<std::thread::id> helperThreadsAfterOriginalDeadline;
+        mutable std::atomic<int> postDeadlineHelperLeaves{0};
+
+        bool requiresHeuristicScore() const noexcept override { return false; }
+
+        int evaluateLeaf(const OctiBoard &, OctiPlayer, int) const override {
+            return 0;
+        }
+
+        int evaluateLeafAtPly(const OctiBoard &b,
+                              OctiPlayer perspective,
+                              int,
+                              int ply) const override {
+            const long gateMs = extendedGateStartMs.load(std::memory_order_relaxed);
+            const auto tid = std::this_thread::get_id();
+            if (gateMs > 0 && tid != mainThreadId) {
+                const auto nowMs = static_cast<long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                if (nowMs >= gateMs) {
+                    postDeadlineHelperLeaves.fetch_add(1, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(mtx);
+                    helperThreadsAfterOriginalDeadline.insert(tid);
+                }
+            }
+            // Light deterministic work so depth 2 finishes fast while deeper depths span >1s
+            if (ply >= 3) {
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+            }
+            const int sc = (b.getBoardWidth() * 10) + ply;
+            return (perspective == PLAYER_A) ? sc : -sc;
+        }
+    };
+
+    // Test BOTH !lazySmpDiversifyHelpers and lazySmpDiversifyHelpers helper loops
+    for (bool diversify : {false, true}) {
+        HelperSurvivalEvaluator eval;
+        eval.mainThreadId = std::this_thread::get_id();
+
+        BotTuningProfile prof;
+        prof.timeBudgetMs = 500; // >= 500ms spawns Lazy SMP helpers; unextended deadline at +500ms
+        prof.maxSearchDepth = 12;
+        prof.maxQuiesceDepth = 0;
+        prof.rootBranchCap = 10;
+        prof.treeBranchCap = 10;
+        prof.compositeMoveMaxPly = -1;
+        prof.useOpeningBook = false;
+        prof.rootScoreJitter = 0;
+        prof.lazySmpThreads = 4;
+        prof.lazySmpDiversifyHelpers = diversify;
+
+        OctiBotEngine eng;
+        eng.setTuningProfile(prof);
+        eng.setLeafEvaluator(&eval);
+
+        const long callStartMs = static_cast<long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        // Gate starts at +620ms (120ms AFTER the original 500ms deadline would have killed helpers!)
+        eval.extendedGateStartMs.store(callStartMs + 620, std::memory_order_relaxed);
+
+        std::vector<int> seenDepths;
+        BotSearchStats stats;
+        const std::string chosen = eng.chooseMove(
+            board,
+            &stats,
+            [&](const SearchIterationProgress &p) -> SearchClockAction {
+                seenDepths.push_back(p.depth);
+                if (p.depth == 2) {
+                    return SearchClockAction{
+                        SearchClockDecision::EXTEND_BUDGET,
+                        1050,
+                        "instability_extend"
+                    };
+                }
+                return SearchClockAction{SearchClockDecision::CONTINUE, 0, ""};
+            });
+
+        CHECK_FALSE(chosen.empty());
+        CHECK_EQUAL(1, stats.clockExtensionCount);
+        CHECK_EQUAL(1050, static_cast<int>(stats.extendedBudgetMs));
+        CHECK_FALSE(stats.stoppedBySoftStop);
+        CHECK_TRUE(stats.elapsedMs >= 950);
+        CHECK_TRUE(seenDepths.size() >= 2u);
+        CHECK_EQUAL(1, seenDepths[0]);
+        CHECK_EQUAL(2, seenDepths[1]);
+
+        const unsigned int hw = std::thread::hardware_concurrency();
+        if (hw >= 2u) {
+            std::lock_guard<std::mutex> lock(eval.mtx);
+            CHECK_TRUE_TEXT(
+                !eval.helperThreadsAfterOriginalDeadline.empty(),
+                diversify
+                    ? "Diversified Lazy SMP helpers died at unextended deadline"
+                    : "Standard Lazy SMP helpers died at unextended deadline");
+            CHECK_TRUE(eval.postDeadlineHelperLeaves.load() > 0);
+        }
+    }
+
+    // STOP_NOW via callback sets stats.stoppedBySoftStop and halts immediately at depth 2
+    {
+        BotTuningProfile prof;
+        prof.timeBudgetMs = 2000;
+        prof.maxSearchDepth = 6;
+        prof.useOpeningBook = false;
+        prof.rootScoreJitter = 0;
+        prof.lazySmpThreads = 1;
+
+        OctiBotEngine eng;
+        eng.setTuningProfile(prof);
+        BotSearchStats stStop;
+        int cbCount = 0;
+        const std::string mvStop = eng.chooseMove(
+            board,
+            &stStop,
+            [&](const SearchIterationProgress &p) -> SearchClockAction {
+                ++cbCount;
+                if (p.depth == 2) {
+                    return SearchClockAction{SearchClockDecision::STOP_NOW, 0, "test_stop"};
+                }
+                return SearchClockAction{SearchClockDecision::CONTINUE, 0, ""};
+            });
+        CHECK_FALSE(mvStop.empty());
+        CHECK_EQUAL(2, cbCount);
+        CHECK_EQUAL(2, stStop.depthReached);
+        CHECK_TRUE(stStop.stoppedBySoftStop);
+        CHECK_EQUAL(0, stStop.clockExtensionCount);
+    }
+
+    // Runner polymorphic setTurnSearchProgressCallback live atomic updates + RAII nullptr cleanup
+    {
+        struct CustomCallbackProbeAgent : public OctiBotAgent {
+            OctiBotRunner *runnerRef = nullptr;
+            SearchIterationCallback activeTurnCb;
+            std::atomic<int> nonNullInstalls{0};
+            std::atomic<int> nullClears{0};
+            std::atomic<bool> liveAtomicsMatchedMidTurn{false};
+
+            void setTurnSearchProgressCallback(SearchIterationCallback cb) override {
+                if (cb) {
+                    nonNullInstalls.fetch_add(1);
+                } else {
+                    nullClears.fetch_add(1);
+                }
+                activeTurnCb = std::move(cb);
+            }
+
+            std::string computeMove(const OctiBoard &b,
+                                    const GameViewData &,
+                                    int,
+                                    std::int64_t,
+                                    BotMoveTelemetry *outTelemetry) override {
+                if (activeTurnCb && runnerRef) {
+                    SearchIterationProgress p;
+                    p.depth = 5;
+                    p.nodes = 12345ULL;
+                    p.bestScore = 420;
+                    p.bestMove = "33+a";
+                    const SearchClockAction act = activeTurnCb(p);
+                    if (act.decision == SearchClockDecision::CONTINUE &&
+                        runnerRef->isSearching() &&
+                        runnerRef->liveDepth() == 5 &&
+                        runnerRef->liveNodes() == 12345ULL &&
+                        runnerRef->liveScore() == 420) {
+                        liveAtomicsMatchedMidTurn.store(true);
+                    }
+                }
+                const auto legal = b.getGame()->generateLegalMoves();
+                if (outTelemetry) {
+                    outTelemetry->depthReached = 5;
+                    outTelemetry->nodesVisited = 12345;
+                    outTelemetry->evalScore = 420;
+                    outTelemetry->elapsedMs = 12;
+                    outTelemetry->present = true;
+                    outTelemetry->stoppedBySoftStop = true;
+                }
+                return legal.empty() ? "" : legal.front().asString();
+            }
+        };
+
+        auto owner = loginTestHuman(*env, "sub-cb-raii-owner", "cb_raii_owner");
+        auto rob = env->store.createRobot(owner.profile.playerId, "cb_probe_bot", "Callback Probe Bot");
+        CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rob.status));
+
+        OctiBotConfigStore cfg;
+        cfg.set("server_host", "127.0.0.1");
+        cfg.set("server_port", std::to_string(env->port));
+        cfg.set("robot_name", "cb_probe_bot");
+        cfg.set("bot_token", rob.rawToken);
+        cfg.set("table_behavior", "idle");
+        cfg.set("verbosity", "3");
+        cfg.set("announce_move_search_chat", "false");
+        cfg.set("post_game_linger_sec", "0");
+
+        auto probePtr = std::make_unique<CustomCallbackProbeAgent>();
+        CustomCallbackProbeAgent *probe = probePtr.get();
+        OctiBotRunner runner(std::move(probePtr), cfg);
+        probe->runnerRef = &runner;
+
+        std::string err;
+        CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+
+        OctiNetworkClient humanClient;
+        humanClient.setEndpoint("127.0.0.1", env->port);
+        humanClient.setSessionToken(owner.sessionToken);
+        CreateTableRequest req;
+        req.mode = "2P";
+        req.bases = 3;
+        req.allowRobots = true;
+        req.timeControlEnabled = true;
+        req.initialMs = 300000;
+        req.incrementMs = 5000;
+        req.seat = 2; // Human is seat 2, robot joins seat 1 and moves first
+        auto created = humanClient.createTable(req);
+        CHECK_TRUE(created.ok);
+
+        int joinedSeat = 0;
+        CHECK_TRUE_TEXT(runner.joinRoomById(created.data.roomId, 1, joinedSeat, err), err.c_str());
+        CHECK_EQUAL(1, joinedSeat);
+
+        runner.start();
+        bool movePlayed = false;
+        for (int i = 0; i < 120; ++i) {
+            auto gv = humanClient.fetchGameView(created.data.roomId);
+            if (gv.ok && gv.data.plyCount >= 1) {
+                movePlayed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        CHECK_TRUE(movePlayed);
+        CHECK_TRUE(probe->liveAtomicsMatchedMidTurn.load());
+        CHECK_TRUE(probe->nonNullInstalls.load() >= 1);
+        CHECK_EQUAL(probe->nonNullInstalls.load(), probe->nullClears.load());
+        CHECK_FALSE(static_cast<bool>(probe->activeTurnCb));
+        CHECK_TRUE(runner.lastTelemetry().stoppedBySoftStop);
+        CHECK_FALSE(runner.isSearching());
+
+        runner.stop();
+        humanClient.resignGame(created.data.roomId);
+        humanClient.leaveTable(created.data.roomId);
     }
 }
 

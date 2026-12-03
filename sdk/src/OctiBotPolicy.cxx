@@ -8,8 +8,11 @@
 #include "OctiDefs.hxx"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <random>
 #include <sstream>
+#include <utility>
 
 namespace octi {
 
@@ -537,28 +540,21 @@ void serializeTimedClockPolicyToMap(const TimedClockBudgetPolicy &policy,
     out["timed_no_inc_horizon_scale_pct"] = std::to_string(policy.timedNoIncHorizonScalePct);
 }
 
-TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
+ResolvedVariantClockParams resolveVariantTimedClockParams(
     const TimedClockBudgetPolicy &policy,
-    int configuredUntimedBudgetMs,
-    const GameViewData &game,
-    std::int64_t remainingClockMs,
-    int currentPly,
-    int extraEngineStopOverheadMs) {
-    constexpr std::int64_t kMaxSafeMs = 86400000LL * 365;
-    const int safeUntimedMs = static_cast<int>(
-        std::clamp<std::int64_t>(configuredUntimedBudgetMs, 1, 36000000LL));
-
+    const GameViewData &game) {
     const int baseOpen = std::max(0, policy.timedOpeningTaperMaxPly);
     const int basePct = std::clamp(policy.timedOpeningTaperPct, 1, 200);
     const int baseMid = std::clamp(policy.timedMidgameHorizonMoves, 1, 200);
     const int baseEnd = std::max(0, policy.timedEndgameMinPly);
     const int baseEndH = std::clamp(policy.timedEndgameHorizonMoves, 1, 200);
 
-    int openingMaxPly = baseOpen;
-    int openingPctCfg = basePct;
-    int midHorizon = baseMid;
-    int endMinPly = baseEnd;
-    int endHorizon = baseEndH;
+    ResolvedVariantClockParams res;
+    res.openingMaxPly = baseOpen;
+    res.openingPct = basePct;
+    res.midHorizon = baseMid;
+    res.endMinPly = baseEnd;
+    res.endHorizon = baseEndH;
 
     if (policy.timedVariantAware) {
         std::string vMode = game.mode;
@@ -597,39 +593,61 @@ TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
         const int endMaxUpper = std::max(400, baseEnd * 2);
 
         if (vMode == "OFK") {
-            openingMaxPly = scalePosInt(baseOpen, 4, 12, 0, openMaxUpper);
-            openingPctCfg = scalePosInt(basePct, 75, 50, 1, 200);
-            midHorizon = scalePosInt(baseMid, 14, 24, 1, 200);
-            endMinPly = scalePosInt(baseEnd, 20, 64, 0, endMaxUpper);
-            endHorizon = scalePosInt(baseEndH, 10, 16, 1, 200);
+            res.openingMaxPly = scalePosInt(baseOpen, 4, 12, 0, openMaxUpper);
+            res.openingPct = scalePosInt(basePct, 75, 50, 1, 200);
+            res.midHorizon = scalePosInt(baseMid, 14, 24, 1, 200);
+            res.endMinPly = scalePosInt(baseEnd, 20, 64, 0, endMaxUpper);
+            res.endHorizon = scalePosInt(baseEndH, 10, 16, 1, 200);
         } else if (vMode == "2P" && vBases == 1) {
-            openingMaxPly = scalePosInt(baseOpen, 8, 12, 0, openMaxUpper);
-            openingPctCfg = scalePosInt(basePct, 55, 50, 1, 200);
-            midHorizon = scalePosInt(baseMid, 20, 24, 1, 200);
-            endMinPly = scalePosInt(baseEnd, 40, 64, 0, endMaxUpper);
-            endHorizon = scalePosInt(baseEndH, 14, 16, 1, 200);
+            res.openingMaxPly = scalePosInt(baseOpen, 8, 12, 0, openMaxUpper);
+            res.openingPct = scalePosInt(basePct, 55, 50, 1, 200);
+            res.midHorizon = scalePosInt(baseMid, 20, 24, 1, 200);
+            res.endMinPly = scalePosInt(baseEnd, 40, 64, 0, endMaxUpper);
+            res.endHorizon = scalePosInt(baseEndH, 14, 16, 1, 200);
         } else if (vMode == "4P") {
-            openingMaxPly = scalePosInt(baseOpen, 16, 12, 0, openMaxUpper);
-            openingPctCfg = scalePosInt(basePct, 60, 50, 1, 200);
-            midHorizon = scalePosInt(baseMid, 22, 24, 1, 200);
-            endMinPly = scalePosInt(baseEnd, 96, 64, 0, endMaxUpper);
-            endHorizon = scalePosInt(baseEndH, 16, 16, 1, 200);
+            res.openingMaxPly = scalePosInt(baseOpen, 16, 12, 0, openMaxUpper);
+            res.openingPct = scalePosInt(basePct, 60, 50, 1, 200);
+            res.midHorizon = scalePosInt(baseMid, 22, 24, 1, 200);
+            res.endMinPly = scalePosInt(baseEnd, 96, 64, 0, endMaxUpper);
+            res.endHorizon = scalePosInt(baseEndH, 16, 16, 1, 200);
         }
 
         if (vMode != "OFK" && (vSuperProngs || vEdgeless)) {
-            if (openingMaxPly > 0) {
-                openingMaxPly = std::max(1, (openingMaxPly * 3 + 2) / 4);
+            if (res.openingMaxPly > 0) {
+                res.openingMaxPly = std::max(1, (res.openingMaxPly * 3 + 2) / 4);
             }
-            openingPctCfg = std::min(std::max(90, basePct), openingPctCfg + 15);
+            res.openingPct = std::min(std::max(90, basePct), res.openingPct + 15);
         }
 
-        midHorizon = std::clamp(midHorizon, 1, 200);
-        endHorizon = std::clamp(endHorizon, 1, 200);
-        openingPctCfg = std::clamp(openingPctCfg, 1, 200);
+        res.midHorizon = std::clamp(res.midHorizon, 1, 200);
+        res.endHorizon = std::clamp(res.endHorizon, 1, 200);
+        res.openingPct = std::clamp(res.openingPct, 1, 200);
         if (baseEnd > baseOpen) {
-            endMinPly = std::max(endMinPly, openingMaxPly);
+            res.endMinPly = std::max(res.endMinPly, res.openingMaxPly);
         }
     }
+
+    return res;
+}
+
+TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
+    const TimedClockBudgetPolicy &policy,
+    int configuredUntimedBudgetMs,
+    const GameViewData &game,
+    std::int64_t remainingClockMs,
+    int currentPly,
+    int extraEngineStopOverheadMs) {
+    constexpr std::int64_t kMaxSafeMs = 86400000LL * 365;
+    const int safeUntimedMs = static_cast<int>(
+        std::clamp<std::int64_t>(configuredUntimedBudgetMs, 1, 36000000LL));
+
+    const ResolvedVariantClockParams resolved =
+        resolveVariantTimedClockParams(policy, game);
+    const int openingMaxPly = resolved.openingMaxPly;
+    const int openingPctCfg = resolved.openingPct;
+    const int midHorizon = resolved.midHorizon;
+    const int endMinPly = resolved.endMinPly;
+    const int endHorizon = resolved.endHorizon;
 
     const int baseHorizon = (currentPly >= endMinPly) ? endHorizon : midHorizon;
 
@@ -679,19 +697,15 @@ TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
     const std::int64_t usableMs = remMs - effectiveSafetyMs;
     bd.usableClockMs = usableMs;
 
-    const std::int64_t openingPct =
-        (currentPly >= 0 && currentPly < openingMaxPly)
-            ? static_cast<std::int64_t>(openingPctCfg)
-            : 100;
     const std::int64_t incWeightPct =
         std::clamp<std::int64_t>(policy.timedIncrementWeightPct, 0, 100);
     const std::int64_t maxBankPct =
         std::clamp<std::int64_t>(policy.timedMaxBankFractionPct, 1, 100);
 
     const std::int64_t bankTargetMs =
-        (usableMs * openingPct) / (static_cast<std::int64_t>(horizon) * 100);
+        usableMs / static_cast<std::int64_t>(horizon);
     const std::int64_t incTargetMs = (incMs * incWeightPct) / 100;
-    const std::int64_t rawTargetMs = bankTargetMs + incTargetMs;
+    const std::int64_t rawUntaperedMs = bankTargetMs + incTargetMs;
 
     const std::int64_t effMinMs =
         std::clamp<std::int64_t>(policy.timedTimeBudgetMinMs, 10, 36000000LL);
@@ -700,7 +714,7 @@ TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
         : static_cast<std::int64_t>(safeUntimedMs);
     const std::int64_t effMaxMs = std::max<std::int64_t>(effMinMs, configuredMaxMs);
 
-    std::int64_t softTargetMs = rawTargetMs;
+    std::int64_t softTargetMs = rawUntaperedMs;
     if (softTargetMs < effMinMs) {
         softTargetMs = effMinMs;
         bd.clampedByMin = true;
@@ -708,6 +722,23 @@ TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
     if (softTargetMs > effMaxMs) {
         softTargetMs = effMaxMs;
         bd.clampedByMax = true;
+    }
+
+    if (openingMaxPly > 0 && currentPly >= 0 && currentPly < openingMaxPly) {
+        const std::int64_t startPct = static_cast<std::int64_t>(openingPctCfg);
+        const std::int64_t ply64 = static_cast<std::int64_t>(currentPly);
+        const std::int64_t span64 = static_cast<std::int64_t>(openingMaxPly);
+        const std::int64_t effOpenPct =
+            startPct + ((100 - startPct) * ply64 * ply64) / (span64 * span64);
+        softTargetMs = (softTargetMs * effOpenPct) / 100;
+        if (softTargetMs < effMinMs) {
+            softTargetMs = effMinMs;
+            bd.clampedByMin = true;
+        }
+        if (softTargetMs > effMaxMs) {
+            softTargetMs = effMaxMs;
+            bd.clampedByMax = true;
+        }
     }
 
     const std::int64_t bankFractionCapMs = (usableMs * maxBankPct) / 100;
@@ -769,6 +800,146 @@ std::int64_t computeEffectiveRemainingClockMs(
 
     return std::max<std::int64_t>(
         0, rawClockMs - unaccountedServerTurnElapsedMs - localSinceFetchMs);
+}
+
+OctiBotTurnClockAdvisor::OctiBotTurnClockAdvisor(TurnClockAdvisorConfig config)
+    : _cfg(std::move(config))
+    , _resolved(resolveVariantTimedClockParams(_cfg.policy, _cfg.game))
+    , _activeBudgetMs(static_cast<std::int64_t>(_cfg.baseBudgetMs)) {
+}
+
+SearchClockAction OctiBotTurnClockAdvisor::evaluateIteration(
+    const SearchIterationProgress &p) {
+    const bool hasPrev = _hasPrev;
+    const int scoreDelta = hasPrev ? (p.bestScore - _prevBestScore) : 0;
+
+    bool effectivePvChanged = p.pvChanged;
+    if (hasPrev && !effectivePvChanged) {
+        if (!p.bestMove.empty() && !_prevBestMove.empty() &&
+            p.bestMove != _prevBestMove) {
+            effectivePvChanged = true;
+        } else if (p.bestMoveKey != 0ULL && _prevBestMoveKey != 0ULL &&
+                   p.bestMoveKey != _prevBestMoveKey) {
+            effectivePvChanged = true;
+        }
+    }
+
+    if (!hasPrev || effectivePvChanged) {
+        _stableBestDepths = 1;
+    } else {
+        ++_stableBestDepths;
+    }
+
+    if (hasPrev && _prevIterElapsedMs >= 50 && p.iterElapsedMs >= 50) {
+        _observedEbf = std::clamp(
+            static_cast<double>(p.iterElapsedMs) /
+                static_cast<double>(_prevIterElapsedMs),
+            2.0, 6.0);
+    }
+
+    _hasPrev = true;
+    _prevBestScore = p.bestScore;
+    _prevBestMove = p.bestMove;
+    _prevBestMoveKey = p.bestMoveKey;
+    _prevIterElapsedMs = p.iterElapsedMs;
+
+    const bool inOpeningTaper =
+        (_resolved.openingMaxPly > 0 &&
+         _cfg.currentPly >= 0 &&
+         _cfg.currentPly < _resolved.openingMaxPly);
+
+    if (_cfg.game.timeControlEnabled &&
+        _cfg.allowInPlaceExtension &&
+        _extensionsUsed < _cfg.maxInPlaceExtensions &&
+        p.depth >= 5 &&
+        !p.isMateScore &&
+        _activeBudgetMs > 0) {
+        const std::int64_t remActiveMs = _activeBudgetMs - p.elapsedMs;
+        const std::int64_t nearDeadlineThreshMs = std::max<std::int64_t>(
+            p.iterElapsedMs * 2, (_activeBudgetMs * 25) / 100);
+        const int effSwingCp = std::max(1, _cfg.swingThresholdCp);
+        const bool unstable =
+            effectivePvChanged ||
+            (hasPrev && scoreDelta <= -effSwingCp) ||
+            (hasPrev && !inOpeningTaper && std::abs(scoreDelta) >= effSwingCp);
+
+        if (remActiveMs < nearDeadlineThreshMs && unstable) {
+            const std::int64_t safetyMs = std::clamp<std::int64_t>(
+                _cfg.policy.clockSafetyMarginMs, 50, 36000000LL);
+            const std::int64_t clockCeilingFromRemMs =
+                _cfg.remainingClockMs - safetyMs;
+            const std::int64_t effectiveHardCeilingMs = std::min<std::int64_t>(
+                static_cast<std::int64_t>(_cfg.hardClockCeilingMs),
+                clockCeilingFromRemMs);
+
+            if ((_cfg.remainingClockMs - p.elapsedMs) > safetyMs &&
+                effectiveHardCeilingMs >= _activeBudgetMs + 500) {
+                int grantedExtra = _cfg.maxExtraBudgetMs;
+                bool permitted = true;
+                if (_cfg.tryGrantExtension) {
+                    grantedExtra = 0;
+                    permitted = _cfg.tryGrantExtension(
+                        p.elapsedMs, _cfg.baseBudgetMs, grantedExtra);
+                }
+                if (permitted && grantedExtra > 0) {
+                    const std::int64_t newBudgetMs = std::min<std::int64_t>(
+                        effectiveHardCeilingMs,
+                        _activeBudgetMs + static_cast<std::int64_t>(grantedExtra));
+                    if (newBudgetMs >= _activeBudgetMs + 500) {
+                        _activeBudgetMs = newBudgetMs;
+                        ++_extensionsUsed;
+                        return SearchClockAction{
+                            SearchClockDecision::EXTEND_BUDGET,
+                            newBudgetMs,
+                            "instability_extend"
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    const int effDropGuardCp = std::max(0, _cfg.dropGuardCp);
+    if (!_cfg.game.timeControlEnabled ||
+        !_cfg.allowSoftStop ||
+        _activeBudgetMs <= 0 ||
+        _extensionsUsed > 0 ||
+        p.isLosingMate ||
+        (hasPrev && scoreDelta < -effDropGuardCp)) {
+        return SearchClockAction{SearchClockDecision::CONTINUE, 0, ""};
+    }
+
+    if (inOpeningTaper &&
+        p.depth >= 6 &&
+        _stableBestDepths >= 3 &&
+        !effectivePvChanged &&
+        std::abs(scoreDelta) <= std::max(0, _cfg.openingStableMaxDeltaCp) &&
+        p.elapsedMs >= std::max<std::int64_t>(400, (_activeBudgetMs * 30) / 100)) {
+        return SearchClockAction{
+            SearchClockDecision::STOP_NOW, 0, "opening_stable"};
+    }
+
+    if (p.depth >= 4 && !effectivePvChanged && p.iterElapsedMs >= 50) {
+        const std::int64_t predictedNextMs =
+            static_cast<std::int64_t>(static_cast<double>(p.iterElapsedMs) * _observedEbf);
+        const std::int64_t remBudgetMs =
+            std::max<std::int64_t>(0, _activeBudgetMs - p.elapsedMs);
+        if (remBudgetMs < (predictedNextMs * 65) / 100 ||
+            (p.elapsedMs >= (_activeBudgetMs * 60) / 100 && _stableBestDepths >= 2)) {
+            return SearchClockAction{
+                SearchClockDecision::STOP_NOW, 0, "ebf_next_iter_unlikely"};
+        }
+    }
+
+    if (p.depth >= 7 &&
+        _stableBestDepths >= 4 &&
+        !effectivePvChanged &&
+        p.elapsedMs >= std::max<std::int64_t>(500, (_activeBudgetMs * 45) / 100)) {
+        return SearchClockAction{
+            SearchClockDecision::STOP_NOW, 0, "stable_pv"};
+    }
+
+    return SearchClockAction{SearchClockDecision::CONTINUE, 0, ""};
 }
 
 } // namespace octi
