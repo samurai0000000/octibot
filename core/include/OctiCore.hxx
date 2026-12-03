@@ -18,6 +18,7 @@ public:
 
     static const char *versionString();
     static std::string buildBanner(const char *componentName);
+    static std::string buildVersionInfo(const char *programName = nullptr);
 };
 
 } // namespace octi

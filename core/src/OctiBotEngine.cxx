@@ -5973,7 +5973,12 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
         _leafEvaluator->onSearchRoot(scratchBoard);
     }
 
+    std::string prevBestMoveStr;
+    int prevBestScore = -INF_SCORE;
+    int stableBestDepths = 0;
+
     for (int d = 1; d <= maxTargetDepth; ++d) {
+        const long iterStartMs = steadyClockMs();
         bool timedOut = false;
         std::string iterBestMove = bestMoveStr;
         int iterBestScore = -INF_SCORE;
@@ -6104,7 +6109,10 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
             }
         }
 
+        bool hitTimedSoftStop = false;
         if (!timedOut || d == 1) {
+            const bool hadPrevCompleted = (completedDepth >= 1 && !prevBestMoveStr.empty());
+            const int priorCompletedBestScore = prevBestScore;
             bestMoveStr = iterBestMove;
             bestScore = iterBestScore;
             completedDepth = d;
@@ -6126,9 +6134,47 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
             if (it != rootCandidates.end() && it != rootCandidates.begin()) {
                 std::rotate(rootCandidates.begin(), it, it + 1);
             }
+
+            if (!timedOut) {
+                if (hadPrevCompleted && bestMoveStr == prevBestMoveStr) {
+                    ++stableBestDepths;
+                } else {
+                    stableBestDepths = 1;
+                }
+                prevBestMoveStr = bestMoveStr;
+                prevBestScore = bestScore;
+
+                if (_profile.timedSoftStop &&
+                    _timeBudgetMs > 0 &&
+                    deadlineMs < std::numeric_limits<long>::max() &&
+                    completedDepth >= 4 &&
+                    bestScore > -WIN_SCORE + 2000 &&
+                    (!hadPrevCompleted || bestScore >= priorCompletedBestScore - 150)) {
+                    const long nowAfterIterMs = steadyClockMs();
+                    const std::int64_t elapsedMs = std::max<std::int64_t>(0, nowAfterIterMs - startMs);
+                    const std::int64_t lastIterElapsedMs = std::max<std::int64_t>(0, nowAfterIterMs - iterStartMs);
+                    const std::int64_t remainingMs =
+                        (deadlineMs < std::numeric_limits<long>::max())
+                            ? std::max<std::int64_t>(0, deadlineMs - nowAfterIterMs)
+                            : std::numeric_limits<std::int64_t>::max();
+                    const std::int64_t budgetMs64 = std::max<std::int64_t>(1, _timeBudgetMs);
+                    const bool nextIterUnlikely =
+                        (lastIterElapsedMs >= 50) &&
+                        (remainingMs < lastIterElapsedMs * 2 ||
+                         (elapsedMs >= (budgetMs64 * 60) / 100 && stableBestDepths >= 2));
+                    const bool stableEasyMove =
+                        (completedDepth >= 7) &&
+                        (stableBestDepths >= 4) &&
+                        (elapsedMs >= std::max<std::int64_t>(500, (budgetMs64 * 40) / 100));
+                    if (nextIterUnlikely || stableEasyMove) {
+                        hitTimedSoftStop = true;
+                    }
+                }
+            }
         }
 
         if (timedOut ||
+            hitTimedSoftStop ||
             (deadlineMs < std::numeric_limits<long>::max() &&
              steadyClockMs() >= deadlineMs) ||
             std::abs(bestScore) >= WIN_SCORE - 100) {

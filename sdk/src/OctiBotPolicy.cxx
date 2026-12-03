@@ -5,6 +5,7 @@
  */
 
 #include "OctiBotPolicy.hxx"
+#include "OctiDefs.hxx"
 #include <algorithm>
 #include <cctype>
 #include <random>
@@ -487,6 +488,10 @@ void applyConfigToTimedClockPolicy(const OctiBotConfigStore &config,
                                    TimedClockBudgetPolicy &policy) {
     policy.timedAutoPace =
         config.getBool("timed_auto_pace", policy.timedAutoPace);
+    policy.timedVariantAware =
+        config.getBool("timed_variant_aware", policy.timedVariantAware);
+    policy.timedSoftStop =
+        config.getBool("timed_soft_stop", policy.timedSoftStop);
     policy.timedTimeBudgetMinMs =
         config.getInt("timed_time_budget_min_ms", policy.timedTimeBudgetMinMs);
     policy.timedTimeBudgetMaxMs =
@@ -509,11 +514,15 @@ void applyConfigToTimedClockPolicy(const OctiBotConfigStore &config,
         config.getInt("timed_max_bank_fraction_pct", policy.timedMaxBankFractionPct);
     policy.timedEmergencyFloorMs =
         config.getInt("timed_emergency_floor_ms", policy.timedEmergencyFloorMs);
+    policy.timedNoIncHorizonScalePct =
+        config.getInt("timed_no_inc_horizon_scale_pct", policy.timedNoIncHorizonScalePct);
 }
 
 void serializeTimedClockPolicyToMap(const TimedClockBudgetPolicy &policy,
                                     std::map<std::string, std::string> &out) {
     out["timed_auto_pace"] = policy.timedAutoPace ? "true" : "false";
+    out["timed_variant_aware"] = policy.timedVariantAware ? "true" : "false";
+    out["timed_soft_stop"] = policy.timedSoftStop ? "true" : "false";
     out["timed_time_budget_min_ms"] = std::to_string(policy.timedTimeBudgetMinMs);
     out["timed_time_budget_max_ms"] = std::to_string(policy.timedTimeBudgetMaxMs);
     out["clock_safety_margin_ms"] = std::to_string(policy.clockSafetyMarginMs);
@@ -525,6 +534,7 @@ void serializeTimedClockPolicyToMap(const TimedClockBudgetPolicy &policy,
     out["timed_increment_weight_pct"] = std::to_string(policy.timedIncrementWeightPct);
     out["timed_max_bank_fraction_pct"] = std::to_string(policy.timedMaxBankFractionPct);
     out["timed_emergency_floor_ms"] = std::to_string(policy.timedEmergencyFloorMs);
+    out["timed_no_inc_horizon_scale_pct"] = std::to_string(policy.timedNoIncHorizonScalePct);
 }
 
 TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
@@ -537,16 +547,97 @@ TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
     constexpr std::int64_t kMaxSafeMs = 86400000LL * 365;
     const int safeUntimedMs = static_cast<int>(
         std::clamp<std::int64_t>(configuredUntimedBudgetMs, 1, 36000000LL));
-    const int midHorizon = std::clamp(policy.timedMidgameHorizonMoves, 1, 200);
-    const int endHorizon = std::clamp(policy.timedEndgameHorizonMoves, 1, 200);
-    const int endMinPly = std::max(0, policy.timedEndgameMinPly);
-    const int horizon = (currentPly >= endMinPly) ? endHorizon : midHorizon;
+
+    const int baseOpen = std::max(0, policy.timedOpeningTaperMaxPly);
+    const int basePct = std::clamp(policy.timedOpeningTaperPct, 1, 200);
+    const int baseMid = std::clamp(policy.timedMidgameHorizonMoves, 1, 200);
+    const int baseEnd = std::max(0, policy.timedEndgameMinPly);
+    const int baseEndH = std::clamp(policy.timedEndgameHorizonMoves, 1, 200);
+
+    int openingMaxPly = baseOpen;
+    int openingPctCfg = basePct;
+    int midHorizon = baseMid;
+    int endMinPly = baseEnd;
+    int endHorizon = baseEndH;
+
+    if (policy.timedVariantAware) {
+        std::string vMode = game.mode;
+        int vBases = game.bases;
+        bool vSuperProngs = game.superProngs;
+        bool vEdgeless = game.edgeless;
+        if (!game.variant.empty() && isValidOctiVariantCode(game.variant)) {
+            OctiGameMode pm = GAME_MODE_2;
+            int pb = 3;
+            bool psp = false;
+            bool ped = false;
+            if (parseOctiVariantCode(game.variant, pm, pb, psp, ped)) {
+                vMode = (pm == GAME_MODE_4) ? "4P"
+                                            : ((pm == GAME_MODE_OFK) ? "OFK" : "2P");
+                vBases = pb;
+                vSuperProngs = psp;
+                vEdgeless = ped;
+            }
+        } else {
+            for (char &c : vMode) {
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            }
+        }
+
+        auto scalePosInt = [](int base, int num, int den, int minVal, int maxVal) -> int {
+            if (base <= 0 && minVal == 0) {
+                return 0;
+            }
+            const std::int64_t scaled =
+                (static_cast<std::int64_t>(base) * num + den / 2) / den;
+            return static_cast<int>(
+                std::clamp<std::int64_t>(scaled, std::max(1, minVal), maxVal));
+        };
+
+        const int openMaxUpper = std::max(200, baseOpen * 2);
+        const int endMaxUpper = std::max(400, baseEnd * 2);
+
+        if (vMode == "OFK") {
+            openingMaxPly = scalePosInt(baseOpen, 4, 12, 0, openMaxUpper);
+            openingPctCfg = scalePosInt(basePct, 75, 50, 1, 200);
+            midHorizon = scalePosInt(baseMid, 14, 24, 1, 200);
+            endMinPly = scalePosInt(baseEnd, 20, 64, 0, endMaxUpper);
+            endHorizon = scalePosInt(baseEndH, 10, 16, 1, 200);
+        } else if (vMode == "2P" && vBases == 1) {
+            openingMaxPly = scalePosInt(baseOpen, 8, 12, 0, openMaxUpper);
+            openingPctCfg = scalePosInt(basePct, 55, 50, 1, 200);
+            midHorizon = scalePosInt(baseMid, 20, 24, 1, 200);
+            endMinPly = scalePosInt(baseEnd, 40, 64, 0, endMaxUpper);
+            endHorizon = scalePosInt(baseEndH, 14, 16, 1, 200);
+        } else if (vMode == "4P") {
+            openingMaxPly = scalePosInt(baseOpen, 16, 12, 0, openMaxUpper);
+            openingPctCfg = scalePosInt(basePct, 60, 50, 1, 200);
+            midHorizon = scalePosInt(baseMid, 22, 24, 1, 200);
+            endMinPly = scalePosInt(baseEnd, 96, 64, 0, endMaxUpper);
+            endHorizon = scalePosInt(baseEndH, 16, 16, 1, 200);
+        }
+
+        if (vMode != "OFK" && (vSuperProngs || vEdgeless)) {
+            if (openingMaxPly > 0) {
+                openingMaxPly = std::max(1, (openingMaxPly * 3 + 2) / 4);
+            }
+            openingPctCfg = std::min(std::max(90, basePct), openingPctCfg + 15);
+        }
+
+        midHorizon = std::clamp(midHorizon, 1, 200);
+        endHorizon = std::clamp(endHorizon, 1, 200);
+        openingPctCfg = std::clamp(openingPctCfg, 1, 200);
+        if (baseEnd > baseOpen) {
+            endMinPly = std::max(endMinPly, openingMaxPly);
+        }
+    }
+
+    const int baseHorizon = (currentPly >= endMinPly) ? endHorizon : midHorizon;
 
     TimedMoveBudgetBreakdown bd;
     bd.allocatedBudgetMs = safeUntimedMs;
     bd.hardClockCeilingMs = safeUntimedMs;
     bd.usableClockMs = 0;
-    bd.horizonMoves = horizon;
+    bd.horizonMoves = baseHorizon;
     bd.usedDynamicClock = false;
 
     if (!game.timeControlEnabled) {
@@ -558,6 +649,13 @@ TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
         std::clamp<std::int64_t>(remainingClockMs, -kMaxSafeMs, kMaxSafeMs);
     const std::int64_t incMs =
         std::clamp<std::int64_t>(game.incrementMs, 0, kMaxSafeMs);
+    const int noIncScalePct =
+        (incMs == 0)
+            ? std::clamp(policy.timedNoIncHorizonScalePct, 100, 300)
+            : 100;
+    const int horizon = std::clamp((baseHorizon * noIncScalePct) / 100, 1, 600);
+    bd.horizonMoves = horizon;
+
     const std::int64_t baseSafetyMs =
         std::clamp<std::int64_t>(policy.clockSafetyMarginMs, 50, 36000000LL);
     const std::int64_t extraStopMs =
@@ -582,8 +680,8 @@ TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
     bd.usableClockMs = usableMs;
 
     const std::int64_t openingPct =
-        (currentPly >= 0 && currentPly < policy.timedOpeningTaperMaxPly)
-            ? std::clamp<std::int64_t>(policy.timedOpeningTaperPct, 1, 200)
+        (currentPly >= 0 && currentPly < openingMaxPly)
+            ? static_cast<std::int64_t>(openingPctCfg)
             : 100;
     const std::int64_t incWeightPct =
         std::clamp<std::int64_t>(policy.timedIncrementWeightPct, 0, 100);

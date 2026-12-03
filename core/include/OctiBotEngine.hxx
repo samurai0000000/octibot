@@ -97,6 +97,7 @@ struct BotTuningProfile {
     bool qsearchUseTt                = false; // Probe & store transposition table in quiescence search
     int ttSizeLog2                   = 18;    // Transposition table size = 1 << ttSizeLog2 (clamped 12..26)
     bool lazySmpDiversifyHelpers     = false; // Rotate helper root moves by t and stagger depth 1+((t-1)%4)
+    bool timedSoftStop               = false; // Timed-game soft-stop & stable-PV early exit (false = deterministic untimed)
 
     // --- 2. Base Occupation & Distance Weights ---
     int capturedEnemyBaseBonus       = 28000; // Bonus per captured enemy home square (3-base / 4P)

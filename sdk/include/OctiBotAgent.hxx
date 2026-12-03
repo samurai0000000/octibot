@@ -193,6 +193,7 @@ public:
         (void) slotOffset;
         (void) allowPinning;
     }
+    virtual std::string versionString() const { return ""; }
 };
 
 class StockAlphaBetaAgent : public OctiBotAgent {

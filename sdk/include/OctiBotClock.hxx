@@ -17,17 +17,20 @@ namespace octi {
 
 struct TimedClockBudgetPolicy {
     bool timedAutoPace = true;
+    bool timedVariantAware = true;
+    bool timedSoftStop = true;
     int timedTimeBudgetMinMs = 250;
     int timedTimeBudgetMaxMs = 60000;
     int clockSafetyMarginMs = 1500;
-    int timedOpeningTaperMaxPly = 6;
-    int timedOpeningTaperPct = 75;
+    int timedOpeningTaperMaxPly = 12;
+    int timedOpeningTaperPct = 50;
     int timedMidgameHorizonMoves = 24;
     int timedEndgameHorizonMoves = 16;
-    int timedEndgameMinPly = 40;
+    int timedEndgameMinPly = 64;
     int timedIncrementWeightPct = 75;
     int timedMaxBankFractionPct = 40;
     int timedEmergencyFloorMs = 200;
+    int timedNoIncHorizonScalePct = 135;
 };
 
 struct TimedMoveBudgetBreakdown {

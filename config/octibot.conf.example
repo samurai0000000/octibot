@@ -39,20 +39,24 @@ min_increment_sec = 0
 friends_only = false
 opponent_filter = any            # any, humans_only, robots_only, owner_only
 
-# Timed Clock Pacing & Safety Margins (used when time_control.enabled = true;
-# untimed club games always use each profile's time_budget_ms unchanged)
-timed_auto_pace = true           # Scale move budgets from clock bank + increment up to timed_time_budget_max_ms
+# Timed Clock Pacing & Safety Margins (15 keys; used when time_control.enabled = true;
+# untimed club games always use each profile's time_budget_ms unchanged.
+# See doc/TIME_MANAGEMENT.md for worked tables, 13-variant scaling, and presets.)
+timed_auto_pace = true                # Scale move budgets from clock bank + increment up to timed_time_budget_max_ms
+timed_variant_aware = true            # Proportionally scale opening/endgame cutoffs & horizons across all 13 OCTI variants
+timed_soft_stop = true                # Bank unused clock in timed games on doomed d+1 passes or stable-PV easy moves
 timed_time_budget_min_ms = 250
 timed_time_budget_max_ms = 60000
-clock_safety_margin_ms = 1500    # Hard sudden-death reserve kept on clock to prevent network/teardown flags
-# timed_opening_taper_max_ply = 6
-# timed_opening_taper_pct = 75
-# timed_midgame_horizon_moves = 24
-# timed_endgame_horizon_moves = 16
-# timed_endgame_min_ply = 40
-# timed_increment_weight_pct = 75
-# timed_max_bank_fraction_pct = 40
-# timed_emergency_floor_ms = 200
+clock_safety_margin_ms = 1500         # Hard sudden-death reserve kept on clock to prevent network/teardown flags
+# timed_opening_taper_max_ply = 12    # 2P_3B baseline opening cutoff (6 moves/side); 0 disables opening taper
+# timed_opening_taper_pct = 50        # Percentage of bank target spent during opening taper
+# timed_midgame_horizon_moves = 24    # 2P_3B baseline midgame horizon (increment games)
+# timed_endgame_horizon_moves = 16    # 2P_3B baseline endgame horizon (increment games)
+# timed_endgame_min_ply = 64          # 2P_3B baseline endgame onset (move 33)
+# timed_increment_weight_pct = 75     # Percentage of Fischer increment added to per-move target
+# timed_max_bank_fraction_pct = 40    # Hard single-move fraction cap of usable bank
+# timed_emergency_floor_ms = 200      # Floor when remaining clock <= safety margin
+# timed_no_inc_horizon_scale_pct = 135 # Horizon multiplier (%) for zero-increment (sudden-death) games
 
 # Tournament Lifecycle Policies
 accept_tournament_matches = true        # Exempt TD-paired tournament rooms from casual humans_only/friends_only/clock filters

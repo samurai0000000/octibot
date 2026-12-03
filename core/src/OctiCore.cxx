@@ -34,6 +34,45 @@ std::string OctiCore::buildBanner(const char *componentName)
     return oss.str();
 }
 
+std::string OctiCore::buildVersionInfo(const char *programName)
+{
+    const char *name = (programName != nullptr && programName[0] != '\0')
+        ? programName : "octibot";
+    const std::string ver(OCTI_VERSION_STRING);
+    const std::string date(OCTI_DATE);
+    const std::string whoami(OCTI_WHOAMI);
+    const std::string host(OCTI_HOSTNAME);
+
+    std::ostringstream oss;
+    oss << name << " " << ver;
+
+    std::ostringstream meta;
+    if (!date.empty()) {
+        meta << "compiled " << date;
+    }
+    if (!whoami.empty()) {
+        if (meta.tellp() > 0) {
+            meta << " ";
+        } else {
+            meta << "compiled ";
+        }
+        meta << "by " << whoami;
+    }
+    if (!host.empty()) {
+        if (meta.tellp() > 0) {
+            meta << " ";
+        } else {
+            meta << "compiled ";
+        }
+        meta << "on " << host;
+    }
+    const std::string metaStr = meta.str();
+    if (!metaStr.empty()) {
+        oss << " (" << metaStr << ")";
+    }
+    return oss.str();
+}
+
 } // namespace octi
 
 /*

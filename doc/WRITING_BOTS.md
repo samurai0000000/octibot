@@ -277,11 +277,17 @@ if (outTelemetry) {
    ```
    This metadata is stored permanently in the server's `.octi` v3.0 game transcript (`aiDepthReached`, `aiNodesVisited`, `aiBestScore`, `elapsedMs`) so anyone reviewing the archived match can analyze your bot's evaluation curve ply by ply.
 
-### 4.2 Custom Interactive Diagnostics via `onGameChat`
+### 4.2 Built-In Read-Only Commands, Compiled-In Version & Custom Diagnostics via `onGameChat`
 
-If your algorithm computes rich internal metrics—such as MCTS win probabilities, top-3 principal variation (PV) lines, neural network value head predictions, or transposition table hit rates—you can expose custom chat commands by overriding `onGameChat`:
+Every bot running under `OctiBotRunner` automatically answers built-in read-only chat commands (`version`, `ping`, `uptime`, `policy`, `clock`, `help`) in lobby chat (`@<bot> <cmd>`) and game chat (`@<bot> <cmd>` or bare `<cmd>`), reporting its compiled-in version (`<program> <major>.<minor>.<patch> (compiled <date> by <user> on <hostname>)`). See **[`doc/CHAT_COMMANDS.md`](CHAT_COMMANDS.md)** for full addressing, mute, tournament-suppression, and customization rules.
+
+You can customize the reported version string by overriding `OctiBotAgent::versionString()` (or calling `OctiBotRunner::setProgramName(...)`), and you can expose custom diagnostic commands (such as MCTS win probabilities, top-3 principal variation lines, or transposition table hit rates) by overriding `onGameChat` / `onLobbyChat`—agent replies take precedence over the built-in fallback:
 
 ```cpp
+std::string versionString() const override {
+    return OctiCore::buildVersionInfo("my_custom_bot") + " [custom-eval]";
+}
+
 void onGameChat(const std::string &senderHandle,
                 const std::string &text,
                 std::string &outReply) override {
@@ -501,12 +507,13 @@ int main(int argc, char **argv) {
 
 ### 5.1 Clock Management & Tournament Awareness (`OctiBotClock.hxx`)
 
-`octibot_sdk` provides a shared clock-management engine (`sdk/include/OctiBotClock.hxx`, included automatically by `OctiBotAgent.hxx`) used by `StockAlphaBetaAgent` and available to any custom engine:
+`octibot_sdk` provides a shared clock-management engine (`sdk/include/OctiBotClock.hxx`, included automatically by `OctiBotAgent.hxx`) used by `StockAlphaBetaAgent` and available to any custom engine. See **[`doc/TIME_MANAGEMENT.md`](TIME_MANAGEMENT.md)** for the full 15-key configuration reference, 13-variant matrix, worked move-time tables, and profile recipes.
 
-- **Untimed Preservation**: When `!game.timeControlEnabled`, `computeClockManagedMoveBudget(...)` returns `configuredUntimedBudgetMs` unchanged (`usedDynamicClock == false`).
-- **Horizon & Increment Pacing**: When `game.timeControlEnabled`, usable time (`remainingClockMs - effectiveSafetyMs`) is paced across opening (`ply < timedOpeningTaperMaxPly`, `75%` bank taper), midgame (`24` moves), and endgame (`ply >= 40`, `16` moves) plus weighted Fischer increment (`75%`), softly bounded inside `[timed_time_budget_min_ms, timed_auto_pace ? timed_time_budget_max_ms : time_budget_ms]`.
+- **Untimed Preservation**: When `!game.timeControlEnabled`, `computeClockManagedMoveBudget(...)` returns `configuredUntimedBudgetMs` unchanged (`usedDynamicClock == false`) and leaves `timedSoftStop` disabled.
+- **Proportional 13-Variant & Zero-Increment Horizon Pacing**: When `game.timeControlEnabled`, usable time (`remainingClockMs - effectiveSafetyMs`) is paced across opening (`ply < 12`, `50%` taper on `2P_3B`), midgame (`24` moves), and endgame (`ply >= 64`, `16` moves) plus weighted Fischer increment (`75%`), softly bounded inside `[timed_time_budget_min_ms, timed_auto_pace ? timed_time_budget_max_ms : time_budget_ms]`. With `timed_variant_aware = true`, all 13 variants (`2P_3B*`, `2P_1B*`, `4P*`, `OFK`, plus `SP`/`ED` modifiers) scale proportionally from the global `2P_3B` baseline; zero-increment (`increment_ms == 0`) games additionally scale horizon by `timed_no_inc_horizon_scale_pct` (default `135%`, i.e., `32`/`21` on `2P_3B`) while increment formats keep `24`/`16`.
+- **Timed Soft-Stop (`timed_soft_stop = true`)**: `StockAlphaBetaAgent` passes `searchProfile.timedSoftStop = game.timeControlEnabled && _timedClockPolicy.timedSoftStop` into `OctiBotEngine`, banking unused time when a doomed `d + 1` pass cannot finish or when the principal variation stabilizes on an easy move (strictly inactive in untimed games or losing-mate defenses).
 - **Hard Sudden-Death Safety Margin**: Move allocation never exceeds `remainingClockMs - (clockSafetyMarginMs + extraEngineStopOverheadMs)` when above the margin (and caps single-move spend at `timedMaxBankFractionPct` of usable bank). Batched GPU/MCTS or subprocess engines with non-instant stop latency can pass `extraEngineStopOverheadMs > 0` so worker teardown finishes comfortably before `0ms`.
-- **Tournament Runtime Support**: `OctiBotPolicyEngine` and `OctiBotRunner` automatically exempt `game.isTournamentRoom` matches from casual `opponent_filter = humans_only`, `friends_only`, and casual time-control range filters (when `accept_tournament_matches = true`), preempt idle casual waiting tables upon `MATCH_FOUND`, suppress casual untimed greetings (`tournament_suppress_casual_chat = true`), and vacate finished tournament rooms after `tournament_post_game_linger_sec` (default `2` seconds).
+- **Tournament Runtime Support**: `OctiBotPolicyEngine` and `OctiBotRunner` automatically exempt `game.isTournamentRoom` matches from casual `opponent_filter = humans_only`, `friends_only`, and casual time-control range filters (when `accept_tournament_matches = true`), preempt idle casual waiting tables upon `MATCH_FOUND`, suppress casual untimed greetings and casual game-chat commands (`tournament_suppress_casual_chat = true`), and vacate finished tournament rooms after `tournament_post_game_linger_sec` (default `2` seconds).
 
 ---
 

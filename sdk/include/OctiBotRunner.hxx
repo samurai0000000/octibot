@@ -55,6 +55,12 @@ struct BotMatchOverride {
     bool hostSuperProngs = false;
     bool hasHostEdgeless = false;
     bool hostEdgeless = false;
+    bool hasHostTimeControl = false;
+    bool hostTimeControlEnabled = false;
+    bool hasHostInitialMs = false;
+    std::int64_t hostInitialMs = 0;
+    bool hasHostIncrementMs = false;
+    std::int64_t hostIncrementMs = 0;
     int preferredSeat = 0;
     int remainingGames = 1;
 };
@@ -204,12 +210,29 @@ public:
     void updateSearchProgress(bool searching, int depth = 0, std::uint64_t nodes = 0, int score = 0);
 
     // Dynamic config hot-reload & disk persistence
+    static bool isPolicyOnlyConfigKey(const std::string &key);
+    static bool configKeysRequireAgentReconfigure(
+        const std::map<std::string, std::string> &updates);
     void setConfigFilePath(const std::string &path) { _configFilePath = path; }
     const std::string &configFilePath() const { return _configFilePath; }
     virtual std::map<std::string, std::string> buildEffectiveConfigMap() const;
     virtual bool applyConfigUpdates(const std::map<std::string, std::string> &updates,
                                     bool saveToDisk,
                                     std::string &errorOut);
+
+    // Compiled-in version string, uptime & baseline read-only chat commands
+    std::int64_t uptimeMs() const;
+    void setProgramName(const std::string &name);
+    std::string programName() const;
+    std::string compiledVersionString() const;
+    static bool isVersionChatQuery(const std::string &text);
+    bool tryHandleReadOnlyChatCommand(bool isGameChat,
+                                      const std::string &roomId,
+                                      const std::string &senderHandle,
+                                      bool senderIsRobot,
+                                      const std::string &text,
+                                      std::string &outReply,
+                                      bool includeHelp = true) const;
 
     bool executeGameAction(const std::string &action, const std::string &arg, std::string &errorOut);
     bool joinRoomById(const std::string &roomId, int &outSeat, std::string &errorOut);
@@ -360,6 +383,8 @@ private:
                                  int &outSeat,
                                  std::string &errorOut,
                                  bool *outResourceMaxedOut);
+    CreateTableRequest buildOverrideHostRequest(const BotMatchOverride &ov,
+                                                const std::string &curTarget) const;
     bool applyMatchOverrideImpl(const BotMatchOverride &ov,
                                 std::string &outSummary,
                                 std::string &errorOut,
@@ -387,6 +412,8 @@ private:
     std::atomic<bool> _stopping{false};
     std::atomic<bool> _superseded{false};
     std::atomic<std::int64_t> _supersededAtMs{0};
+    std::atomic<std::int64_t> _startedAtMs{0};
+    std::string _programName = "octibot";
     std::unique_ptr<std::thread> _workerThread;
 
     bool _publishMoveTelemetry = false;
@@ -422,6 +449,7 @@ private:
     std::unique_ptr<OctiBoard> _activeBoard;
     BotMoveTelemetry _lastTelemetry;
     BotMatchOverride _matchOverride;
+    std::string _matchOverrideDeferredRoomId;
     std::string _matchOverrideRequesterHandle;
     bool _matchOverrideRequesterIsRobot = false;
     std::string _excludedRoomId;

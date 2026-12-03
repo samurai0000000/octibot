@@ -18,6 +18,7 @@
 #include <sstream>
 #include <thread>
 #include <nlohmann/json.hpp>
+#include "OctiCore.hxx"
 #include "OctiDefs.hxx"
 
 namespace octi {
@@ -184,9 +185,13 @@ static bool isBooleanConfigKey(const std::string &key) {
         "host_super_prongs",
         "host_edgeless",
         "host_time_control_enabled",
+        "host_allow_robots",
         "publish_move_telemetry",
         "announce_move_search_chat",
+        "allow_public_eval_chat",
         "timed_auto_pace",
+        "timed_variant_aware",
+        "timed_soft_stop",
         "accept_tournament_matches",
         "tournament_suppress_casual_chat",
         "server_use_ssl",
@@ -339,6 +344,50 @@ std::map<std::string, std::string> OctiBotRunner::buildEffectiveConfigMap() cons
         _verbosity);
 }
 
+bool OctiBotRunner::isPolicyOnlyConfigKey(const std::string &key) {
+    static const std::set<std::string> kExactPolicyOnlyKeys = {
+        "table_behavior",
+        "opponent_filter",
+        "friends_only",
+        "friend_list",
+        "ban_list",
+        "move_control",
+        "verbosity",
+        "publish_move_telemetry",
+        "announce_move_search_chat",
+        "allow_public_eval_chat",
+        "post_game_linger_sec",
+        "claim_forfeit_delay_sec",
+        "max_consecutive_rematches",
+        "min_move_think_ms",
+        "min_initial_time_sec",
+        "max_initial_time_sec",
+        "min_increment_sec",
+        "tournament_post_game_linger_sec",
+        "tournament_suppress_casual_chat"
+    };
+    if (kExactPolicyOnlyKeys.count(key) > 0) {
+        return true;
+    }
+    if (key.rfind("host_", 0) == 0 ||
+        key.rfind("accept_", 0) == 0 ||
+        key.rfind("greeting_", 0) == 0 ||
+        key.rfind("chat_", 0) == 0) {
+        return true;
+    }
+    return false;
+}
+
+bool OctiBotRunner::configKeysRequireAgentReconfigure(
+    const std::map<std::string, std::string> &updates) {
+    for (const auto &kv : updates) {
+        if (!isPolicyOnlyConfigKey(kv.first)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool OctiBotRunner::applyConfigUpdates(const std::map<std::string, std::string> &updates,
                                       bool saveToDisk,
                                       std::string &errorOut) {
@@ -407,7 +456,7 @@ bool OctiBotRunner::applyConfigUpdates(const std::map<std::string, std::string> 
 
     _policy.configure(_config);
 
-    if (_agent) {
+    if (_agent && configKeysRequireAgentReconfigure(updates)) {
         _agent->onConfigure(_config);
     }
 
@@ -545,6 +594,8 @@ std::string StockAlphaBetaAgent::computeMove(const OctiBoard &board,
     const TimedMoveBudgetBreakdown budget = computeClockManagedMoveBudget(
         _timedClockPolicy, _profile.timeBudgetMs, game, remainingClockMs, currentPly);
     searchProfile.timeBudgetMs = budget.allocatedBudgetMs;
+    searchProfile.timedSoftStop =
+        game.timeControlEnabled && _timedClockPolicy.timedSoftStop;
     OctiBotEngine &eng = ensureEngine();
     eng.setTuningProfile(searchProfile);
 
@@ -692,6 +743,7 @@ OctiBotRunner::OctiBotRunner(std::unique_ptr<OctiBotAgent> agent,
     _publishMoveTelemetry = _config.getBool("publish_move_telemetry", false);
     _announceMoveSearchChat = _config.getBool("announce_move_search_chat", true);
     _verbosity = _config.getVerbosityLevel(3);
+    _startedAtMs.store(nowMs());
 
     if (_agent) {
         _agent->onConfigure(_config);
@@ -1003,6 +1055,7 @@ void OctiBotRunner::start() {
     onRunnerStarting();
     _superseded = false;
     _supersededAtMs.store(0);
+    _startedAtMs.store(nowMs());
     _running = true;
     _workerThread = std::make_unique<std::thread>(&OctiBotRunner::run, this);
 }
@@ -1375,6 +1428,134 @@ bool matchesExplicitOverrideVariant(const OctiVariantSpec &tSpec,
         return false;
     }
     return true;
+}
+
+bool matchesExplicitOverrideTable(const TableSummaryInfo &t,
+                                  const OctiVariantSpec &tSpec,
+                                  const BotMatchOverride &ov) {
+    if (!matchesExplicitOverrideVariant(tSpec, ov)) {
+        return false;
+    }
+    if (ov.hasHostTimeControl || ov.hasHostInitialMs || ov.hasHostIncrementMs) {
+        const bool wantTimed = ov.hasHostTimeControl ? ov.hostTimeControlEnabled : true;
+        if (t.timeControlEnabled != wantTimed) {
+            return false;
+        }
+        if (wantTimed && ov.hasHostInitialMs && t.initialMs != ov.hostInitialMs) {
+            return false;
+        }
+        if (wantTimed && ov.hasHostIncrementMs && t.incrementMs != ov.hostIncrementMs) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string formatUptimeDuration(std::int64_t ms) {
+    const std::int64_t totalSec = std::max<std::int64_t>(0, ms / 1000);
+    const std::int64_t hours = totalSec / 3600;
+    const std::int64_t mins = (totalSec % 3600) / 60;
+    const std::int64_t secs = totalSec % 60;
+    std::ostringstream oss;
+    oss << hours << "h " << mins << "m " << secs << "s";
+    return oss.str();
+}
+
+std::string normalizeChatQueryText(const std::string &raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool inSpace = true;
+    for (unsigned char ch : raw) {
+        if (std::isspace(ch)) {
+            if (!inSpace) {
+                out.push_back(' ');
+                inSpace = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(std::tolower(ch)));
+            inSpace = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    while (!out.empty() &&
+           (out.back() == '?' || out.back() == '!' || out.back() == '.' ||
+            out.back() == ',' || out.back() == ';' || out.back() == ':')) {
+        out.pop_back();
+        while (!out.empty() && out.back() == ' ') {
+            out.pop_back();
+        }
+    }
+    return out;
+}
+
+bool isHandleChar(unsigned char c) {
+    return std::isalnum(c) != 0 || c == '_' || c == '-';
+}
+
+bool stripMentionForHandle(const std::string &text,
+                           const std::string &myHandle,
+                           std::string &outBody,
+                           bool &outAddressedToOther) {
+    outBody = text;
+    outAddressedToOther = false;
+
+    std::size_t lead = 0;
+    while (lead < text.size() && std::isspace(static_cast<unsigned char>(text[lead]))) {
+        ++lead;
+    }
+    if (lead >= text.size()) {
+        outBody.clear();
+        return false;
+    }
+
+    bool sawOtherMention = false;
+    for (std::size_t i = lead; i < text.size(); ++i) {
+        if (text[i] != '@') {
+            continue;
+        }
+        if (i > lead && isHandleChar(static_cast<unsigned char>(text[i - 1]))) {
+            continue;
+        }
+        std::size_t j = i + 1;
+        while (j < text.size() && isHandleChar(static_cast<unsigned char>(text[j]))) {
+            ++j;
+        }
+        if (j > i + 1) {
+            const std::string tok = text.substr(i + 1, j - (i + 1));
+            if (!myHandle.empty() && iequalsStr(tok, myHandle)) {
+                std::size_t after = j;
+                while (after < text.size() &&
+                       (text[after] == ':' || text[after] == ',' ||
+                        text[after] == '-' ||
+                        std::isspace(static_cast<unsigned char>(text[after])))) {
+                    ++after;
+                }
+                std::string before = text.substr(lead, i - lead);
+                while (!before.empty() &&
+                       std::isspace(static_cast<unsigned char>(before.back()))) {
+                    before.pop_back();
+                }
+                std::string rest = text.substr(after);
+                if (!before.empty() && !rest.empty()) {
+                    outBody = before + " " + rest;
+                } else if (!before.empty()) {
+                    outBody = before;
+                } else {
+                    outBody = rest;
+                }
+                return true;
+            }
+            sawOtherMention = true;
+        }
+    }
+
+    if (sawOtherMention || text[lead] == '@') {
+        outAddressedToOther = true;
+    }
+    outBody = text.substr(lead);
+    return false;
 }
 
 bool normalizeStrictVariantSpec(const OctiVariantSpec &in,
@@ -1858,6 +2039,11 @@ void OctiBotRunner::armMatchOverrideWithGrace(const BotMatchOverride &ov,
     const std::string normTargetRoom = normalizeHandleOrId(ov.targetRoomId, '#');
     std::lock_guard<std::mutex> lock(_stateMutex);
     _matchOverride = ov;
+    _matchOverrideDeferredRoomId =
+        (_currentPhase == "IN_PROGRESS" && !_currentRoomId.empty() &&
+         _currentRoomId != normTargetRoom)
+            ? _currentRoomId
+            : std::string();
     _matchOverride.targetPlayerHandle = normalizeHandleOrId(ov.targetPlayerHandle, '@');
     _matchOverride.targetRoomId = normTargetRoom;
     _matchOverrideJoinGraceUntilMs = nowMs() + std::max(0, graceMs);
@@ -2793,6 +2979,7 @@ void OctiBotRunner::clearMatchOverride() {
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _matchOverride = BotMatchOverride();
+        _matchOverrideDeferredRoomId.clear();
         _matchOverrideRequesterHandle.clear();
         _matchOverrideRequesterIsRobot = false;
         _matchOverrideJoinGraceUntilMs = 0;
@@ -2898,6 +3085,44 @@ bool OctiBotRunner::checkPolicyAndAgentSupportsVariant(const OctiVariantSpec &sp
     return checkAgentSupportsVariant(normSpec, outReason);
 }
 
+CreateTableRequest OctiBotRunner::buildOverrideHostRequest(
+    const BotMatchOverride &ov,
+    const std::string &curTarget) const {
+    auto hostReq = _policy.buildHostTableRequest();
+    hostReq.allowRobots = ov.allowRobots;
+    if (!ov.hostMode.empty()) {
+        hostReq.mode = ov.hostMode;
+        if ((ov.hostMode == "4P" || ov.hostMode == "OFK") && ov.hostBases <= 0) {
+            hostReq.bases = 1;
+        }
+    }
+    if (ov.hostBases > 0) hostReq.bases = ov.hostBases;
+    if (ov.hasHostSuperProngs) hostReq.superProngs = ov.hostSuperProngs;
+    if (ov.hasHostEdgeless) hostReq.edgeless = ov.hostEdgeless;
+    if (hostReq.mode == "OFK") {
+        hostReq.bases = 1;
+        hostReq.superProngs = false;
+        hostReq.edgeless = false;
+    }
+    if (ov.hasHostTimeControl) {
+        hostReq.timeControlEnabled = ov.hostTimeControlEnabled;
+    } else if (ov.hasHostInitialMs || ov.hasHostIncrementMs) {
+        hostReq.timeControlEnabled = true;
+    }
+    if (ov.hasHostInitialMs) {
+        hostReq.initialMs = ov.hostInitialMs;
+    }
+    if (ov.hasHostIncrementMs) {
+        hostReq.incrementMs = ov.hostIncrementMs;
+    }
+    if (ov.preferredSeat > 0) {
+        hostReq.seat = ov.preferredSeat;
+    } else if (ov.allowRobots && (hostReq.seat == 0 || !curTarget.empty())) {
+        hostReq.seat = 1;
+    }
+    return hostReq;
+}
+
 bool OctiBotRunner::applyMatchOverride(const BotMatchOverride &rawOv,
                                        std::string &outSummary,
                                        std::string &errorOut) {
@@ -2945,6 +3170,23 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         ov.remainingGames = numTargets;
     }
     std::string curTarget = firstTargetHandle(ov.targetPlayerHandle);
+
+    // Pre-validate explicit override time-control bounds BEFORE queueing, offline arming, or leaving curRoom
+    if (ov.hasHostInitialMs && ov.hostInitialMs < 0) {
+        errorOut = "initial_ms must be >= 0";
+        return false;
+    }
+    if (ov.hasHostIncrementMs && ov.hostIncrementMs < 0) {
+        errorOut = "increment_ms must be >= 0";
+        return false;
+    }
+    if (ov.targetRoomId.empty()) {
+        const CreateTableRequest resolvedHostReq = buildOverrideHostRequest(ov, curTarget);
+        if (resolvedHostReq.timeControlEnabled && resolvedHostReq.initialMs <= 0) {
+            errorOut = "initial_ms must be > 0 when time_control_enabled is true";
+            return false;
+        }
+    }
 
     auto failUnsupported = [&](const OctiVariantSpec &badSpec, const std::string &reason) -> bool {
         errorOut = reason;
@@ -3056,9 +3298,10 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         }
     }
 
-    auto armOverrideState = [&]() {
+    auto armOverrideState = [&](const std::string &deferredRoomId = std::string()) {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _matchOverride = ov;
+        _matchOverrideDeferredRoomId = deferredRoomId;
         _matchOverrideJoinGraceUntilMs = 0;
         if (!ov.targetRoomId.empty() && _excludedRoomId == ov.targetRoomId) {
             _excludedRoomId.clear();
@@ -3080,7 +3323,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
     }
 
     if (curPhase == "IN_PROGRESS") {
-        armOverrideState();
+        armOverrideState(curRoom);
         logMsg(2, "[MatchOverride] Queued override during active game in #" + curRoom);
         wakeLoop(true, true);
         outSummary = "Match override queued for after current game in #" + curRoom + ".";
@@ -3099,31 +3342,6 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
                      ", target_room=" + (ov.targetRoomId.empty() ? "(any)" : ("#" + ov.targetRoomId));
         return true;
     }
-
-    auto buildOverrideHostRequest = [&]() -> CreateTableRequest {
-        auto hostReq = _policy.buildHostTableRequest();
-        hostReq.allowRobots = ov.allowRobots;
-        if (!ov.hostMode.empty()) {
-            hostReq.mode = ov.hostMode;
-            if ((ov.hostMode == "4P" || ov.hostMode == "OFK") && ov.hostBases <= 0) {
-                hostReq.bases = 1;
-            }
-        }
-        if (ov.hostBases > 0) hostReq.bases = ov.hostBases;
-        if (ov.hasHostSuperProngs) hostReq.superProngs = ov.hostSuperProngs;
-        if (ov.hasHostEdgeless) hostReq.edgeless = ov.hostEdgeless;
-        if (hostReq.mode == "OFK") {
-            hostReq.bases = 1;
-            hostReq.superProngs = false;
-            hostReq.edgeless = false;
-        }
-        if (ov.preferredSeat > 0) {
-            hostReq.seat = ov.preferredSeat;
-        } else if (ov.allowRobots && (hostReq.seat == 0 || !curTarget.empty())) {
-            hostReq.seat = 1;
-        }
-        return hostReq;
-    };
 
     // 1. Specific target room requested
     if (!ov.targetRoomId.empty()) {
@@ -3184,7 +3402,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
                 }
                 if (t.phase == "WAITING_FOR_PLAYERS") {
                     OctiVariantSpec tSpec = OctiVariantSpec::fromTable(t);
-                    if (!matchesExplicitOverrideVariant(tSpec, ov)) {
+                    if (!matchesExplicitOverrideTable(t, tSpec, ov)) {
                         if (targetWaitingRoomId.empty() && t.roomId != curRoom) {
                             targetWaitingRoomId = t.roomId;
                         }
@@ -3244,7 +3462,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
             return failUnsupported(unsupportedTargetSpec, unsupportedTargetReason);
         }
 
-        auto hostReq = buildOverrideHostRequest();
+        auto hostReq = buildOverrideHostRequest(ov, curTarget);
         OctiVariantSpec hostSpec = OctiVariantSpec::fromHostRequest(hostReq);
         std::string hostVarErr;
         if (!checkAgentSupportsVariant(hostSpec, hostVarErr)) {
@@ -3290,7 +3508,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
     }
 
     // 3. General rule/robot override without a specific target player or room
-    auto hostReq = buildOverrideHostRequest();
+    auto hostReq = buildOverrideHostRequest(ov, curTarget);
     OctiVariantSpec hostSpec = OctiVariantSpec::fromHostRequest(hostReq);
     std::string hostVarErr;
     if (!checkAgentSupportsVariant(hostSpec, hostVarErr)) {
@@ -3429,6 +3647,16 @@ void OctiBotRunner::drainPendingSseActions() {
             }
 
             if (act.proposal.type == "REMATCH_REQUEST") {
+                bool hasDeferredOverrideForRoom = false;
+                {
+                    std::lock_guard<std::mutex> lock(_stateMutex);
+                    hasDeferredOverrideForRoom =
+                        _matchOverride.active && _matchOverrideDeferredRoomId == curRoom;
+                }
+                if (hasDeferredOverrideForRoom) {
+                    _client.submitGameAction(curRoom, "decline_rematch");
+                    break;
+                }
                 OctiVariantSpec remSpec = OctiVariantSpec::fromGameView(gvSnap);
                 std::string remReason;
                 if (!checkAgentSupportsVariant(remSpec, remReason)) {
@@ -3703,7 +3931,7 @@ void OctiBotRunner::loopStep() {
                         continue;
                     }
                     OctiVariantSpec tSpec = OctiVariantSpec::fromTable(t);
-                    if (!matchesExplicitOverrideVariant(tSpec, ov)) {
+                    if (!matchesExplicitOverrideTable(t, tSpec, ov)) {
                         if (targetWaitingRoomId.empty()) {
                             targetWaitingRoomId = t.roomId;
                         }
@@ -3808,27 +4036,7 @@ void OctiBotRunner::loopStep() {
                 _matchOverrideJoinGraceUntilMs = 0;
             }
 
-            auto hostReq = _policy.buildHostTableRequest();
-            hostReq.allowRobots = ov.allowRobots;
-            if (!ov.hostMode.empty()) {
-                hostReq.mode = ov.hostMode;
-                if ((ov.hostMode == "4P" || ov.hostMode == "OFK") && ov.hostBases <= 0) {
-                    hostReq.bases = 1;
-                }
-            }
-            if (ov.hostBases > 0) hostReq.bases = ov.hostBases;
-            if (ov.hasHostSuperProngs) hostReq.superProngs = ov.hostSuperProngs;
-            if (ov.hasHostEdgeless) hostReq.edgeless = ov.hostEdgeless;
-            if (hostReq.mode == "OFK") {
-                hostReq.bases = 1;
-                hostReq.superProngs = false;
-                hostReq.edgeless = false;
-            }
-            if (ov.preferredSeat > 0) {
-                hostReq.seat = ov.preferredSeat;
-            } else if (ov.allowRobots && hostReq.seat == 0) {
-                hostReq.seat = 1;
-            }
+            auto hostReq = buildOverrideHostRequest(ov, curTarget);
             OctiVariantSpec hostSpec = OctiVariantSpec::fromHostRequest(hostReq);
             std::string hostVarReason;
             if (!checkAgentSupportsVariant(hostSpec, hostVarReason)) {
@@ -4549,7 +4757,7 @@ void OctiBotRunner::loopStep() {
                                 }
                                 if (hasTarget && (!targetIsRobot || !_activeGameView.allowRobots || roomId > t.roomId)) {
                                     OctiVariantSpec hopSpec = OctiVariantSpec::fromTable(t);
-                                    if (!matchesExplicitOverrideVariant(hopSpec, ov)) {
+                                    if (!matchesExplicitOverrideTable(t, hopSpec, ov)) {
                                         continue;
                                     }
                                     std::string hopReason;
@@ -4727,17 +4935,25 @@ void OctiBotRunner::loopStep() {
                 notifyEvent("GAME_OVER");
 
                 bool overrideExpired = false;
+                bool deferredOverrideReady = false;
                 {
                     std::lock_guard<std::mutex> lock(_stateMutex);
                     if (_matchOverride.active) {
-                        _matchOverride.remainingGames--;
-                        if (_matchOverride.remainingGames <= 0) {
-                            _matchOverride = BotMatchOverride();
-                            _matchOverrideJoinGraceUntilMs = 0;
-                            overrideExpired = true;
-                        } else if (_matchOverride.targetPlayerHandle.find(',') != std::string::npos) {
-                            _matchOverride.targetPlayerHandle =
-                                popFirstTargetHandle(_matchOverride.targetPlayerHandle);
+                        if (!_matchOverrideDeferredRoomId.empty() &&
+                            _matchOverrideDeferredRoomId == roomId) {
+                            _matchOverrideDeferredRoomId.clear();
+                            deferredOverrideReady = true;
+                        } else {
+                            _matchOverride.remainingGames--;
+                            if (_matchOverride.remainingGames <= 0) {
+                                _matchOverride = BotMatchOverride();
+                                _matchOverrideDeferredRoomId.clear();
+                                _matchOverrideJoinGraceUntilMs = 0;
+                                overrideExpired = true;
+                            } else if (_matchOverride.targetPlayerHandle.find(',') != std::string::npos) {
+                                _matchOverride.targetPlayerHandle =
+                                    popFirstTargetHandle(_matchOverride.targetPlayerHandle);
+                            }
                         }
                     }
                 }
@@ -4766,9 +4982,11 @@ void OctiBotRunner::loopStep() {
                 onGameOverHandled(roomId, _activeGameView, _currentSeat,
                                   result, hasConnectedOpponent, oppHandle);
 
-                if (overrideExpired && oppIsRobot && _policy.opponentFilter() == "humans_only") {
+                if (deferredOverrideReady ||
+                    (overrideExpired && oppIsRobot && _policy.opponentFilter() == "humans_only")) {
                     std::string leaveErr;
                     leaveRoomById(roomId, leaveErr);
+                    wakeLoop(true, true);
                     return;
                 }
 
@@ -5207,6 +5425,186 @@ bool OctiBotRunner::emitResourceMaxedDeclineMessage(const std::string &channel,
     return posted;
 }
 
+std::int64_t OctiBotRunner::uptimeMs() const {
+    const std::int64_t started = _startedAtMs.load();
+    if (started <= 0) {
+        return 0;
+    }
+    const std::int64_t now = nowMs();
+    return (now > started) ? (now - started) : 0;
+}
+
+void OctiBotRunner::setProgramName(const std::string &name) {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    _programName = name.empty() ? "octibot" : name;
+}
+
+std::string OctiBotRunner::programName() const {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return _programName;
+}
+
+std::string OctiBotRunner::compiledVersionString() const {
+    if (_agent) {
+        const std::string custom = _agent->versionString();
+        if (!custom.empty()) {
+            return custom;
+        }
+    }
+    const std::string prog = programName();
+    return OctiCore::buildVersionInfo(prog.c_str());
+}
+
+bool OctiBotRunner::isVersionChatQuery(const std::string &text) {
+    const std::string norm = normalizeChatQueryText(text);
+    if (norm.empty()) {
+        return false;
+    }
+    if (norm == "version" || norm == "--version" || norm == "-v" ||
+        norm == "ver" || norm == "!version" || norm == "/version" ||
+        norm == "!ver" || norm == "/ver") {
+        return true;
+    }
+    if (norm.find("what version") != std::string::npos ||
+        norm.find("which version") != std::string::npos ||
+        norm.find("your version") != std::string::npos ||
+        norm.find("bot version") != std::string::npos ||
+        norm.find("build version") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+bool OctiBotRunner::tryHandleReadOnlyChatCommand(bool isGameChat,
+                                                 const std::string &roomId,
+                                                 const std::string &senderHandle,
+                                                 bool senderIsRobot,
+                                                 const std::string &text,
+                                                 std::string &outReply,
+                                                 bool includeHelp) const {
+    outReply.clear();
+    if (senderIsRobot) {
+        return false;
+    }
+    std::string myHandle = normalizeHandleOrId(_identity.handle, '@');
+    if (myHandle.empty()) {
+        myHandle = normalizeHandleOrId(_config.getString("robot_name", ""), '@');
+    }
+    if (!myHandle.empty() && !senderHandle.empty() &&
+        iequalsStr(normalizeHandleOrId(senderHandle, '@'), myHandle)) {
+        return false;
+    }
+    if (isGameChat) {
+        const GameViewData gv = activeGameView();
+        if (gv.isTournamentRoom && _policy.tournamentSuppressCasualChat()) {
+            return false;
+        }
+    }
+
+    std::string body;
+    bool addressedToOther = false;
+    const bool explicitlyAddressed = stripMentionForHandle(
+        text, myHandle, body, addressedToOther);
+    if (addressedToOther) {
+        return false;
+    }
+    if (!isGameChat && !explicitlyAddressed) {
+        return false;
+    }
+    if (isGameChat && isRoomChatMuted(roomId) && !explicitlyAddressed) {
+        return false;
+    }
+
+    const std::string norm = normalizeChatQueryText(body);
+    if (norm.empty()) {
+        return false;
+    }
+
+    if (isVersionChatQuery(norm)) {
+        outReply = compiledVersionString();
+        return true;
+    }
+
+    std::string cmd = norm;
+    if (!cmd.empty() && (cmd[0] == '!' || cmd[0] == '/')) {
+        cmd.erase(cmd.begin());
+    }
+
+    const std::string curRoom = currentRoomId();
+    const std::string curPhase = currentPhase();
+    const std::string locSummary = curRoom.empty()
+        ? "lobby"
+        : ("room #" + curRoom + " " + curPhase);
+
+    if (cmd == "ping") {
+        outReply = "pong (uptime " + formatUptimeDuration(uptimeMs()) +
+                   ", " + locSummary + ")";
+        return true;
+    }
+
+    if (cmd == "uptime") {
+        std::ostringstream oss;
+        oss << "uptime " << formatUptimeDuration(uptimeMs())
+            << " | " << locSummary
+            << " | record=" << _identity.wins << "W/"
+            << _identity.losses << "L/" << _identity.draws << "D";
+        outReply = oss.str();
+        return true;
+    }
+
+    if (cmd == "policy") {
+        const CreateTableRequest hostReq = _policy.buildHostTableRequest();
+        const std::string hostVar =
+            formatVariantLabel(OctiVariantSpec::fromHostRequest(hostReq));
+        std::ostringstream oss;
+        oss << "policy: behavior=" << _policy.tableBehavior()
+            << " | modes=" << _config.getString("accept_modes", "2P, 4P, OFK")
+            << " | bases=" << _config.getString("accept_bases", "any")
+            << " | tc=" << _config.getString("accept_time_control", "any")
+            << " | filter=" << _policy.opponentFilter();
+        if (_policy.friendsOnly()) {
+            oss << " (friends_only)";
+        }
+        oss << " | host=" << hostVar << " ";
+        if (hostReq.timeControlEnabled) {
+            oss << (hostReq.initialMs / 1000) << "s+"
+                << (hostReq.incrementMs / 1000) << "s";
+        } else {
+            oss << "untimed";
+        }
+        outReply = oss.str();
+        return true;
+    }
+
+    if (cmd == "clock") {
+        const TimedClockBudgetPolicy tcp = _policy.timedClockPolicy();
+        const int untimedBudget = _config.getInt("time_budget_ms", 10000);
+        std::ostringstream oss;
+        oss << "clock: auto_pace=" << (tcp.timedAutoPace ? "on" : "off")
+            << " | variant_aware=" << (tcp.timedVariantAware ? "on" : "off")
+            << " | soft_stop=" << (tcp.timedSoftStop ? "on" : "off")
+            << " | budget=" << tcp.timedTimeBudgetMinMs << ".."
+            << tcp.timedTimeBudgetMaxMs << "ms (untimed=" << untimedBudget << "ms)"
+            << " | safety=" << tcp.clockSafetyMarginMs << "ms"
+            << " | open_taper=<" << tcp.timedOpeningTaperMaxPly << "p@"
+            << tcp.timedOpeningTaperPct << "%"
+            << " | horizon=" << tcp.timedMidgameHorizonMoves << "/"
+            << tcp.timedEndgameHorizonMoves << " (end>=" << tcp.timedEndgameMinPly << "p)"
+            << " | no_inc_scale=" << tcp.timedNoIncHorizonScalePct << "%";
+        outReply = oss.str();
+        return true;
+    }
+
+    if (includeHelp && (cmd == "help" || cmd == "commands")) {
+        const std::string tag = myHandle.empty() ? "bot" : myHandle;
+        outReply = "Commands: version, ping, uptime, policy, clock, help (use @" +
+                   tag + " <cmd> in lobby chat, or bare <cmd> in game chat)";
+        return true;
+    }
+
+    return false;
+}
+
 bool OctiBotRunner::onLobbyChatReceived(const LobbyChatEntry &msg,
                                         bool isOwner,
                                         const std::string &senderOwnerUuid,
@@ -5333,11 +5731,21 @@ void OctiBotRunner::handleLobbySseEvent(const std::string &eventType, const std:
                 return;
             }
 
+            bool replied = false;
             if (_agent) {
                 std::string reply;
                 _agent->onLobbyChat(msg, reply);
                 if (!reply.empty()) {
                     _client.postLobbyChat(reply);
+                    replied = true;
+                }
+            }
+            if (!replied) {
+                std::string roReply;
+                if (tryHandleReadOnlyChatCommand(false, "", msg.handle, msg.isRobot,
+                                                 msg.text, roReply, true) &&
+                    !roReply.empty()) {
+                    _client.postLobbyChat(roReply);
                 }
             }
             notifyEvent("CHAT_MENTION");
@@ -5416,11 +5824,23 @@ void OctiBotRunner::handleGameSseEvent(const std::string &eventType, const std::
                 return;
             }
 
+            bool replied = false;
             if (_agent) {
                 std::string reply;
                 _agent->onGameChat(senderHandle, text, reply);
-                if (!reply.empty() && !curRoom.empty() && !isRoomChatMuted(curRoom)) {
-                    _client.postGameChat(curRoom, "ALL", reply);
+                if (!reply.empty()) {
+                    replied = true;
+                    if (!curRoom.empty() && !isRoomChatMuted(curRoom)) {
+                        _client.postGameChat(curRoom, "ALL", reply);
+                    }
+                }
+            }
+            if (!replied && !curRoom.empty()) {
+                std::string roReply;
+                if (tryHandleReadOnlyChatCommand(true, curRoom, senderHandle, isRobot,
+                                                 text, roReply, true) &&
+                    !roReply.empty()) {
+                    _client.postGameChat(curRoom, "ALL", roReply);
                 }
             }
             notifyEvent("CHAT_MENTION");

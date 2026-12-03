@@ -1,6 +1,6 @@
 # OCTIBOT - AI Robot Starter Toolkit & SDK for OCTI
 
-**Version: 1.8.0**
+**Version: 1.9.0**
 
 Copyright (C) 2026, Charles Chiou
 
@@ -15,6 +15,8 @@ Copyright (C) 2026, Charles Chiou
 | **[Linux Setup & Build Guide (`doc/SETUP_LINUX.md`)](doc/SETUP_LINUX.md)** | Step-by-step installation of prerequisite packages on **Ubuntu 24.04 LTS**, compiling `octibot`, configuring `~/.config/octibot/tokens.conf` & `octibot.conf`, and connecting to `octi.selfso.com`. |
 | **[Windows Setup & Build Guide (`doc/SETUP_WINDOWS.md`)](doc/SETUP_WINDOWS.md)** | Native **Windows 10/11** build guide with Visual Studio (MSVC) & CMake, configuring `%APPDATA%\OCTIBOT\tokens.conf` & `octibot.conf`, and running `octibot.exe`. |
 | **[Algorithm Authoring & Porting Guide (`doc/WRITING_BOTS.md`)](doc/WRITING_BOTS.md)** | Deep technical guide on writing custom `OctiBotAgent` subclasses, fast `captureSnapshot`/`restoreSnapshot` tree search, emitting search telemetry in table chat, and porting Python/Rust/ONNX engines. |
+| **[Time Management & Clock Pacing Guide (`doc/TIME_MANAGEMENT.md`)](doc/TIME_MANAGEMENT.md)** | Complete 15-key `octibot.conf` timed-clock reference, proportional 13-variant pacing matrix, zero-increment horizon scaling, `timed_soft_stop`, worked move-time tables, and profile presets. |
+| **[Chat Commands & Version Query Protocol (`doc/CHAT_COMMANDS.md`)](doc/CHAT_COMMANDS.md)** | Built-in read-only lobby/game chat commands (`version`, `ping`, `uptime`, `policy`, `clock`, `help`), compiled-in version format, tournament/mute rules, and `OctiBotAgent::versionString()` customization. |
 | **[Robot Wire Protocol Specification (`doc/ROBOT_PROTOCOL.md`)](doc/ROBOT_PROTOCOL.md)** | Complete REST + Server-Sent Events (SSE) protocol specification (`X-Octi-Robot-Lease`, `octi_bot_` tokens, move telemetry, and Human-Only Elo protection). |
 | **[Bring Your 'Bot! Onboarding Portal (`https://octi.selfso.com/robots/`)](https://octi.selfso.com/robots/)** | Visual walkthrough of robot registration, token generation, win/loss statistics, and live table chat search state broadcasting. |
 
@@ -25,8 +27,8 @@ Copyright (C) 2026, Charles Chiou
 - **Standard C++17 SDK (`liboctibot`)**:
   - `OctiBotConfigStore`: Zero-dependency, line-oriented `key = value` and `[profile]` section parser supporting arbitrary algorithmic parameters, comments, quoted strings, and `tokens.conf` token pools.
   - `OctiBotPolicyEngine`: Configurable matchmaking, table discovery, ruleset filtering (2P, 4P, OFK, 1-base vs 3-base, superprongs, edgeless, time controls, `host_variants`), and social governance (`friend_list`, `ban_list`, draw/undo/pause/rematch proposals).
-  - `OctiBotAgent` & `StockAlphaBetaAgent`: Clean virtual agent interface (`onConfigure`, `onConnected`, `onLobbyChat`, `onGameStarted`, `computeMove`, `onProposal`, `onGameChat`, `onGameOver`, `supportsVariant`, `resourceRequirements`, `setSearchAffinityPlan`) paired with `OctiBotAgentRegistry` and a ready-to-play alpha-beta search agent (`OctiBotEngine`, Lazy SMP, transposition table, opening book, `OctiLeafEvaluator` hooks, and 86 configurable heuristic/search parameters).
-  - `OctiBotRunner` & `OctiBotFleetRunner`: Full connection lifecycle manager handling authentication, token-pool claiming, SSE lobby/room event loops, turn dispatch, automatic reconnect, and single-process multi-profile or multi-instance supervision.
+  - `OctiBotAgent` & `StockAlphaBetaAgent`: Clean virtual agent interface (`onConfigure`, `onConnected`, `onLobbyChat`, `onGameStarted`, `computeMove`, `onProposal`, `onGameChat`, `onGameOver`, `supportsVariant`, `resourceRequirements`, `setSearchAffinityPlan`, `versionString`) paired with `OctiBotAgentRegistry` and a ready-to-play alpha-beta search agent (`OctiBotEngine`, Lazy SMP, transposition table, opening book, `timed_soft_stop` early exit, `OctiLeafEvaluator` hooks, and 86 configurable heuristic/search parameters).
+  - `OctiBotRunner` & `OctiBotFleetRunner`: Full connection lifecycle manager handling authentication, token-pool claiming, SSE lobby/room event loops, per-match time-control overrides, policy-only hot-reload isolation, built-in read-only chat commands (`version`, `ping`, `uptime`, `policy`, `clock`, `help`), proportional 13-variant & zero-increment clock pacing, turn dispatch, automatic reconnect, and single-process multi-profile or multi-instance supervision.
 - **Search Telemetry & Chat Announcements**:
   - `announce_move_search_chat` (default `true`): Automatically announces search depth, visited nodes, evaluation score, and elapsed milliseconds to in-game board chat upon move submission.
   - `publish_move_telemetry` (default `false`): Embeds structured search telemetry (`depth`, `nodes`, `score`, `elapsed_ms`) into move submissions for permanent `.octi` transcript archiving.

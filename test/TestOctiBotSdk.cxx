@@ -35,9 +35,11 @@
 #include "OctiBotEngine.hxx"
 #include "OctiBotPolicy.hxx"
 #include "OctiBotRunner.hxx"
+#include "OctiCore.hxx"
 #include "OctiDefs.hxx"
 #include "OctiHttpServer.hxx"
 #include "OidcVerifier.hxx"
+#include "Version.hxx"
 
 using namespace octi;
 
@@ -860,6 +862,7 @@ TEST(OctiBotIntegrationLoopbackTest, FullGameAndHumanEloInvariant) {
     auto loginRes = env->store.loginWithSso(claims, "test-agent");
     int64_t ownerId = loginRes.profile.playerId;
     CHECK_TRUE(ownerId > 0);
+    env->store.setPlayerMaxRobots(ownerId, kMaxRobotsPerPlayer);
 
     auto r1 = env->store.createRobot(ownerId, "stock", "Stock Bot");
     auto r2 = env->store.createRobot(ownerId, "bot_fast", "Fast Bot");
@@ -1328,6 +1331,7 @@ TEST(OctiBotIntegrationLoopbackTest, SeatedWaitingBotZeroIdleRestPollingAndInsta
     auto loginRes = env->store.loginWithSso(claims, "test-agent");
     int64_t humanId = loginRes.profile.playerId;
     CHECK_TRUE(humanId > 0);
+    env->store.setPlayerMaxRobots(humanId, kMaxRobotsPerPlayer);
 
     auto rBot = env->store.createRobot(humanId, "idle_zero_bot", "Idle Zero Poll Bot");
     CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rBot.status));
@@ -2536,7 +2540,11 @@ static LoginResult loginTestHuman(TestServerEnv &env,
     claims.sub = sub;
     claims.name = handle;
     claims.email = handle + "@selfso.com";
-    return env.store.loginWithSso(claims, "test-agent");
+    auto res = env.store.loginWithSso(claims, "test-agent");
+    if (res.profile.playerId > 0) {
+        env.store.setPlayerMaxRobots(res.profile.playerId, kMaxRobotsPerPlayer);
+    }
+    return res;
 }
 
 static bool waitForGameChatMatching(OctiNetworkClient &client,
@@ -2915,19 +2923,33 @@ TEST(OctiBotClockAndTournamentTest, UntimedPassthroughAndTimedHorizonScaling) {
     CHECK_TRUE(bdBlitzMid.allocatedBudgetMs < bdRapidMid.allocatedBudgetMs);
     CHECK_TRUE(bdRapidMid.allocatedBudgetMs < bdClassMid.allocatedBudgetMs);
 
-    // Opening (<6 ply taper) < Midgame (6..39 ply, horizon 24) < Endgame (>=40 ply, horizon 16)
+    // Opening (<12 ply taper) < Midgame (12..63 ply, zero-inc horizon 32) < Endgame (>=64 ply, zero-inc horizon 21)
     GameViewData noIncTimed;
     noIncTimed.timeControlEnabled = true;
     noIncTimed.initialMs = 300000;
     noIncTimed.incrementMs = 0;
     auto bdOpen = computeClockManagedMoveBudget(pol, 1500, noIncTimed, 300000, 2, 0);
     auto bdMid = computeClockManagedMoveBudget(pol, 1500, noIncTimed, 300000, 16, 0);
-    auto bdEnd = computeClockManagedMoveBudget(pol, 1500, noIncTimed, 300000, 44, 0);
-    CHECK_EQUAL(24, bdOpen.horizonMoves);
-    CHECK_EQUAL(24, bdMid.horizonMoves);
-    CHECK_EQUAL(16, bdEnd.horizonMoves);
+    auto bdEnd = computeClockManagedMoveBudget(pol, 1500, noIncTimed, 300000, 68, 0);
+    CHECK_EQUAL(32, bdOpen.horizonMoves);
+    CHECK_EQUAL(32, bdMid.horizonMoves);
+    CHECK_EQUAL(21, bdEnd.horizonMoves);
     CHECK_TRUE(bdOpen.allocatedBudgetMs < bdMid.allocatedBudgetMs);
     CHECK_TRUE(bdMid.allocatedBudgetMs < bdEnd.allocatedBudgetMs);
+
+    // Increment games (incrementMs > 0) keep 24/16 horizon on 2P_3B
+    GameViewData incTimed;
+    incTimed.timeControlEnabled = true;
+    incTimed.initialMs = 180000;
+    incTimed.incrementMs = 20000;
+    auto bdIncOpen = computeClockManagedMoveBudget(pol, 1500, incTimed, 180000, 2, 0);
+    auto bdIncMid = computeClockManagedMoveBudget(pol, 1500, incTimed, 180000, 16, 0);
+    auto bdIncEnd = computeClockManagedMoveBudget(pol, 1500, incTimed, 180000, 68, 0);
+    CHECK_EQUAL(24, bdIncOpen.horizonMoves);
+    CHECK_EQUAL(24, bdIncMid.horizonMoves);
+    CHECK_EQUAL(16, bdIncEnd.horizonMoves);
+    CHECK_TRUE(bdIncOpen.allocatedBudgetMs < bdIncMid.allocatedBudgetMs);
+    CHECK_TRUE(bdIncMid.allocatedBudgetMs < bdIncEnd.allocatedBudgetMs);
 
     // When timedAutoPace == false, soft upper bound uses configuredUntimedBudgetMs
     TimedClockBudgetPolicy manualPol = pol;
@@ -3477,6 +3499,816 @@ TEST(OctiBotClockAndTournamentTest,
 
     runner1.stop();
     runner2.stop();
+}
+
+namespace {
+
+class CountingConfigAgent : public StockAlphaBetaAgent {
+public:
+    explicit CountingConfigAgent(const OctiBotConfigStore &cfg)
+        : StockAlphaBetaAgent(cfg) {}
+
+    void onConfigure(const OctiBotConfigStore &cfg) override {
+        ++configureCalls;
+        StockAlphaBetaAgent::onConfigure(cfg);
+    }
+
+    std::string versionString() const override {
+        return customVersion;
+    }
+
+    std::atomic<int> configureCalls{0};
+    std::string customVersion;
+};
+
+} // namespace
+
+TEST_GROUP(OctiBotPolicyAndOverrideClockTest) {
+    std::unique_ptr<TestServerEnv> env;
+
+    void setup() {
+        env = std::make_unique<TestServerEnv>();
+        if (env && env->rooms) {
+            RoomLimits lim;
+            lim.lobbyChatBurst = 200;
+            lim.boardChatBurst = 200;
+            env->rooms->setLimits(lim);
+        }
+    }
+
+    void teardown() {
+        env.reset();
+    }
+};
+
+TEST(OctiBotPolicyAndOverrideClockTest, ProportionalThirteenVariantAndZeroIncClockPacing) {
+    TimedClockBudgetPolicy pol;
+    CHECK_TRUE(pol.timedAutoPace);
+    CHECK_TRUE(pol.timedVariantAware);
+    CHECK_TRUE(pol.timedSoftStop);
+    CHECK_EQUAL(12, pol.timedOpeningTaperMaxPly);
+    CHECK_EQUAL(50, pol.timedOpeningTaperPct);
+    CHECK_EQUAL(24, pol.timedMidgameHorizonMoves);
+    CHECK_EQUAL(16, pol.timedEndgameHorizonMoves);
+    CHECK_EQUAL(64, pol.timedEndgameMinPly);
+    CHECK_EQUAL(135, pol.timedNoIncHorizonScalePct);
+
+    // Serialize & parse round-trip of all 15 keys
+    std::map<std::string, std::string> serialized;
+    serializeTimedClockPolicyToMap(pol, serialized);
+    CHECK_EQUAL(15u, serialized.size());
+    CHECK_EQUAL("true", serialized["timed_variant_aware"]);
+    CHECK_EQUAL("true", serialized["timed_soft_stop"]);
+    CHECK_EQUAL("135", serialized["timed_no_inc_horizon_scale_pct"]);
+
+    OctiBotConfigStore cfg;
+    cfg.set("timed_variant_aware", "false");
+    cfg.set("timed_soft_stop", "false");
+    cfg.set("timed_no_inc_horizon_scale_pct", "150");
+    cfg.set("timed_opening_taper_max_ply", "10");
+    cfg.set("timed_opening_taper_pct", "60");
+    cfg.set("timed_endgame_min_ply", "56");
+    TimedClockBudgetPolicy parsed;
+    applyConfigToTimedClockPolicy(cfg, parsed);
+    CHECK_FALSE(parsed.timedVariantAware);
+    CHECK_FALSE(parsed.timedSoftStop);
+    CHECK_EQUAL(150, parsed.timedNoIncHorizonScalePct);
+    CHECK_EQUAL(10, parsed.timedOpeningTaperMaxPly);
+    CHECK_EQUAL(60, parsed.timedOpeningTaperPct);
+    CHECK_EQUAL(56, parsed.timedEndgameMinPly);
+
+    // 2P_3B 15m+0s exact pacing verification (usable = 898,500ms)
+    GameViewData g2p3b;
+    g2p3b.mode = "2P";
+    g2p3b.bases = 3;
+    g2p3b.timeControlEnabled = true;
+    g2p3b.initialMs = 900000;
+    g2p3b.incrementMs = 0;
+
+    auto bdOpen2 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 2, 0);
+    auto bdOpen11 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 11, 0);
+    auto bdMid12 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 900000, 12, 0);
+    auto bdMid780 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 780000, 20, 0);
+    auto bdMid63 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 326000, 63, 0);
+    auto bdEnd64 = computeClockManagedMoveBudget(pol, 1500, g2p3b, 326000, 64, 0);
+    CHECK_EQUAL(32, bdOpen2.horizonMoves);
+    CHECK_EQUAL(14039, bdOpen2.allocatedBudgetMs);
+    CHECK_EQUAL(14039, bdOpen11.allocatedBudgetMs);
+    CHECK_EQUAL(28078, bdMid12.allocatedBudgetMs);
+    CHECK_EQUAL(24328, bdMid780.allocatedBudgetMs);
+    CHECK_EQUAL(32, bdMid63.horizonMoves);
+    CHECK_EQUAL(21, bdEnd64.horizonMoves);
+    CHECK_EQUAL(15452, bdEnd64.allocatedBudgetMs);
+
+    // 4P raw-ply scaling (16 opening / 96 endgame; NO plyScale=2 double-counting!)
+    GameViewData g4p;
+    g4p.mode = "4P";
+    g4p.bases = 1;
+    g4p.timeControlEnabled = true;
+    g4p.initialMs = 600000;
+    g4p.incrementMs = 5000;
+
+    auto bd4pOpen12 = computeClockManagedMoveBudget(pol, 1500, g4p, 600000, 12, 0);
+    auto bd4pOpen15 = computeClockManagedMoveBudget(pol, 1500, g4p, 600000, 15, 0);
+    auto bd4pMid16 = computeClockManagedMoveBudget(pol, 1500, g4p, 600000, 16, 0);
+    auto bd4pMid95 = computeClockManagedMoveBudget(pol, 1500, g4p, 300000, 95, 0);
+    auto bd4pEnd96 = computeClockManagedMoveBudget(pol, 1500, g4p, 300000, 96, 0);
+    CHECK_EQUAL(22, bd4pOpen12.horizonMoves);
+    CHECK_EQUAL(bd4pOpen12.allocatedBudgetMs, bd4pOpen15.allocatedBudgetMs);
+    CHECK_TRUE(bd4pMid16.allocatedBudgetMs > bd4pOpen15.allocatedBudgetMs);
+    CHECK_EQUAL(22, bd4pMid95.horizonMoves);
+    CHECK_EQUAL(16, bd4pEnd96.horizonMoves);
+
+    // OFK proportional sprint (opening <4, mid 14, endgame >=20, end 10)
+    GameViewData gOfk;
+    gOfk.mode = "OFK";
+    gOfk.bases = 1;
+    gOfk.timeControlEnabled = true;
+    gOfk.initialMs = 300000;
+    gOfk.incrementMs = 5000;
+    auto bdOfkOpen3 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 3, 0);
+    auto bdOfkMid4 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 4, 0);
+    auto bdOfkMid19 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 19, 0);
+    auto bdOfkEnd20 = computeClockManagedMoveBudget(pol, 1500, gOfk, 300000, 20, 0);
+    CHECK_EQUAL(14, bdOfkOpen3.horizonMoves);
+    CHECK_TRUE(bdOfkMid4.allocatedBudgetMs > bdOfkOpen3.allocatedBudgetMs);
+    CHECK_EQUAL(14, bdOfkMid19.horizonMoves);
+    CHECK_EQUAL(10, bdOfkEnd20.horizonMoves);
+
+    // 2P_1B proportional single-base (opening <8, mid 20, endgame >=40, end 14)
+    GameViewData g1b;
+    g1b.mode = "2P";
+    g1b.bases = 1;
+    g1b.timeControlEnabled = true;
+    g1b.initialMs = 300000;
+    g1b.incrementMs = 5000;
+    auto bd1bOpen7 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 7, 0);
+    auto bd1bMid8 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 8, 0);
+    auto bd1bMid39 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 39, 0);
+    auto bd1bEnd40 = computeClockManagedMoveBudget(pol, 1500, g1b, 300000, 40, 0);
+    CHECK_EQUAL(20, bd1bOpen7.horizonMoves);
+    CHECK_TRUE(bd1bMid8.allocatedBudgetMs > bd1bOpen7.allocatedBudgetMs);
+    CHECK_EQUAL(20, bd1bMid39.horizonMoves);
+    CHECK_EQUAL(14, bd1bEnd40.horizonMoves);
+
+    // SP/ED modifier shortens opening to 9 and raises taper to 65% without reducing basePct > 90%
+    GameViewData gSp = g2p3b;
+    gSp.superProngs = true;
+    auto bdSpOpen8 = computeClockManagedMoveBudget(pol, 1500, gSp, 900000, 8, 0);
+    auto bdSpMid9 = computeClockManagedMoveBudget(pol, 1500, gSp, 900000, 9, 0);
+    CHECK_TRUE(bdSpOpen8.allocatedBudgetMs > bdOpen2.allocatedBudgetMs);
+    CHECK_TRUE(bdSpMid9.allocatedBudgetMs > bdSpOpen8.allocatedBudgetMs);
+
+    TimedClockBudgetPolicy highPctPol = pol;
+    highPctPol.timedOpeningTaperPct = 100;
+    auto bdSpHighPct = computeClockManagedMoveBudget(highPctPol, 1500, gSp, 900000, 2, 0);
+    CHECK_EQUAL(bdMid12.allocatedBudgetMs, bdSpHighPct.allocatedBudgetMs);
+
+    // Boundary: small timedOpeningTaperMaxPly=2 on OFK clamps >=1; 0 stays 0; ordering invariant endMinPly >= openingMaxPly
+    TimedClockBudgetPolicy tinyOpenPol = pol;
+    tinyOpenPol.timedOpeningTaperMaxPly = 2;
+    auto bdOfkTiny0 = computeClockManagedMoveBudget(tinyOpenPol, 1500, gOfk, 300000, 0, 0);
+    auto bdOfkTiny1 = computeClockManagedMoveBudget(tinyOpenPol, 1500, gOfk, 300000, 1, 0);
+    CHECK_TRUE(bdOfkTiny0.allocatedBudgetMs < bdOfkTiny1.allocatedBudgetMs);
+
+    TimedClockBudgetPolicy zeroOpenPol = pol;
+    zeroOpenPol.timedOpeningTaperMaxPly = 0;
+    auto bdOfkZero0 = computeClockManagedMoveBudget(zeroOpenPol, 1500, gOfk, 300000, 0, 0);
+    auto bdOfkZero5 = computeClockManagedMoveBudget(zeroOpenPol, 1500, gOfk, 300000, 5, 0);
+    CHECK_EQUAL(bdOfkZero0.allocatedBudgetMs, bdOfkZero5.allocatedBudgetMs);
+
+    TimedClockBudgetPolicy narrowGapPol = pol;
+    narrowGapPol.timedOpeningTaperMaxPly = 12;
+    narrowGapPol.timedEndgameMinPly = 13;
+    auto bdOfkOrder = computeClockManagedMoveBudget(narrowGapPol, 1500, gOfk, 300000, 3, 0);
+    CHECK_EQUAL(14, bdOfkOrder.horizonMoves);
+
+    // Boundary: timedVariantAware=false & timedNoIncHorizonScalePct=100 & empty/unknown mode fallback
+    TimedClockBudgetPolicy flatPol = pol;
+    flatPol.timedVariantAware = false;
+    flatPol.timedNoIncHorizonScalePct = 100;
+    auto bdOfkFlat = computeClockManagedMoveBudget(flatPol, 1500, gOfk, 300000, 16, 0);
+    CHECK_EQUAL(24, bdOfkFlat.horizonMoves);
+    GameViewData gUnknown = g2p3b;
+    gUnknown.mode = "UNKNOWN_MODE";
+    auto bdUnknown = computeClockManagedMoveBudget(pol, 1500, gUnknown, 900000, 2, 0);
+    CHECK_EQUAL(bdOpen2.allocatedBudgetMs, bdUnknown.allocatedBudgetMs);
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, OctiCoreVersionInfoAndEngineTimedSoftStop) {
+    const std::string defVer = OctiCore::buildVersionInfo();
+    CHECK_TRUE(defVer.rfind("octibot ", 0) == 0);
+    CHECK_TRUE(defVer.find(OCTI_VERSION_STRING) != std::string::npos);
+    CHECK_TRUE(defVer.find("compiled ") != std::string::npos);
+    if (std::string(OCTI_DATE).size() > 0) {
+        CHECK_TRUE(defVer.find(OCTI_DATE) != std::string::npos);
+    }
+    if (std::string(OCTI_WHOAMI).size() > 0) {
+        CHECK_TRUE(defVer.find(std::string("by ") + OCTI_WHOAMI) != std::string::npos);
+    }
+    if (std::string(OCTI_HOSTNAME).size() > 0) {
+        CHECK_TRUE(defVer.find(std::string("on ") + OCTI_HOSTNAME) != std::string::npos);
+    }
+    const std::string customProgVer = OctiCore::buildVersionInfo("mybot");
+    CHECK_TRUE(customProgVer.rfind("mybot ", 0) == 0);
+    CHECK_EQUAL(std::string("1.9.0"), std::string(OCTI_VERSION_STRING));
+
+    // Engine determinism when timedSoftStop == false vs clean early exit & safety guards when timedSoftStop == true
+    OctiBoard board(GAME_MODE_2);
+    board.getGame()->start(PLAYER_A);
+
+    BotTuningProfile detProf;
+    detProf.timeBudgetMs = 2000;
+    detProf.maxSearchDepth = 3;
+    detProf.useOpeningBook = false;
+    detProf.rootScoreJitter = 0;
+    detProf.lazySmpThreads = 1;
+    detProf.timedSoftStop = false;
+
+    OctiBotEngine eng1;
+    eng1.setTuningProfile(detProf);
+    BotSearchStats st1;
+    const std::string mv1 = eng1.chooseMove(board, &st1);
+
+    OctiBotEngine eng2;
+    eng2.setTuningProfile(detProf);
+    BotSearchStats st2;
+    const std::string mv2 = eng2.chooseMove(board, &st2);
+    CHECK_FALSE(mv1.empty());
+    CHECK_EQUAL(mv1, mv2);
+    CHECK_EQUAL(st1.depthReached, st2.depthReached);
+    CHECK_EQUAL(st1.bestScore, st2.bestScore);
+    CHECK_EQUAL(st1.nodesVisited, st2.nodesVisited);
+
+    struct PacedSoftStopEvaluator : public OctiLeafEvaluator {
+        int shallowScoreA = 50;
+        int deepScoreA = 50;
+        int sleepTargetPly = 4;
+        int depth4SleepMs = 180;
+        mutable std::atomic<bool> sleptAtTargetPly{false};
+        mutable std::atomic<int> depth5Leaves{0};
+
+        void reset() {
+            sleptAtTargetPly.store(false);
+            depth5Leaves.store(0);
+        }
+
+        bool requiresHeuristicScore() const noexcept override { return false; }
+
+        int evaluateLeaf(const OctiBoard &, OctiPlayer, int) const override {
+            return 0;
+        }
+
+        int evaluateLeafAtPly(const OctiBoard &,
+                              OctiPlayer perspective,
+                              int,
+                              int ply) const override {
+            if (ply == sleepTargetPly && !sleptAtTargetPly.exchange(true)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(depth4SleepMs));
+            }
+            if (ply >= 5) {
+                depth5Leaves.fetch_add(1);
+            }
+            const int scA = (ply >= 4) ? deepScoreA : shallowScoreA;
+            return (perspective == PLAYER_A) ? scA : -scA;
+        }
+    };
+
+    BotTuningProfile pacedProf;
+    pacedProf.timeBudgetMs = 450;
+    pacedProf.maxSearchDepth = 6;
+    pacedProf.maxQuiesceDepth = 0;
+    pacedProf.rootBranchCap = 2;
+    pacedProf.treeBranchCap = 2;
+    pacedProf.compositeMoveMaxPly = -1;
+    pacedProf.useOpeningBook = false;
+    pacedProf.rootScoreJitter = 0;
+    pacedProf.lazySmpThreads = 1;
+    pacedProf.aspirationWindowCp = 0;
+    pacedProf.nullMoveMinDepth = 0;
+    pacedProf.lmrMinDepth = 0;
+
+    PacedSoftStopEvaluator eval;
+
+    // 1) timedSoftStop == true banks remaining time cleanly at depth 4 without entering depth 5
+    {
+        eval.reset();
+        BotTuningProfile profOn = pacedProf;
+        profOn.timedSoftStop = true;
+        OctiBotEngine engOn;
+        engOn.setTuningProfile(profOn);
+        engOn.setLeafEvaluator(&eval);
+        BotSearchStats stOn;
+        const std::string mvOn = engOn.chooseMove(board, &stOn);
+        CHECK_FALSE(mvOn.empty());
+        CHECK_EQUAL(4, stOn.depthReached);
+        CHECK_EQUAL(0, eval.depth5Leaves.load());
+        CHECK_TRUE(stOn.elapsedMs < 380);
+    }
+
+    // 2) timedSoftStop == false continues past depth 4 into depth 5
+    {
+        eval.reset();
+        BotTuningProfile profOff = pacedProf;
+        profOff.timedSoftStop = false;
+        OctiBotEngine engOff;
+        engOff.setTuningProfile(profOff);
+        engOff.setLeafEvaluator(&eval);
+        BotSearchStats stOff;
+        const std::string mvOff = engOff.chooseMove(board, &stOff);
+        CHECK_FALSE(mvOff.empty());
+        CHECK_TRUE(eval.depth5Leaves.load() > 0);
+    }
+
+    // 3) Losing-mate guard (bestScore <= -WIN_SCORE + 2000) suppresses soft-stop
+    {
+        eval.reset();
+        eval.shallowScoreA = -998500;
+        eval.deepScoreA = -998500;
+        BotTuningProfile profMate = pacedProf;
+        profMate.timedSoftStop = true;
+        OctiBotEngine engMate;
+        engMate.setTuningProfile(profMate);
+        engMate.setLeafEvaluator(&eval);
+        BotSearchStats stMate;
+        (void)engMate.chooseMove(board, &stMate);
+        CHECK_TRUE(eval.depth5Leaves.load() > 0);
+        eval.shallowScoreA = 50;
+        eval.deepScoreA = 50;
+    }
+
+    // 4) Eval-drop guard (drop > 150 cp at depth 4) suppresses soft-stop
+    {
+        eval.reset();
+        eval.shallowScoreA = 100;
+        eval.deepScoreA = -100;
+        BotTuningProfile profDrop = pacedProf;
+        profDrop.timedSoftStop = true;
+        OctiBotEngine engDrop;
+        engDrop.setTuningProfile(profDrop);
+        engDrop.setLeafEvaluator(&eval);
+        BotSearchStats stDrop;
+        (void)engDrop.chooseMove(board, &stDrop);
+        CHECK_TRUE(eval.depth5Leaves.load() > 0);
+        eval.shallowScoreA = 50;
+        eval.deepScoreA = 50;
+    }
+
+    // 5) searchTopMovesForBook ignores timedSoftStop completely
+    {
+        eval.reset();
+        BotTuningProfile profBook = pacedProf;
+        profBook.timedSoftStop = true;
+        OctiBotEngine engBook;
+        engBook.setTuningProfile(profBook);
+        engBook.setLeafEvaluator(&eval);
+        BotSearchStats stBook;
+        const auto topBook = engBook.searchTopMovesForBook(board, 5, 450, 2, &stBook);
+        CHECK_FALSE(topBook.empty());
+        CHECK_TRUE(eval.depth5Leaves.load() > 0);
+    }
+
+    // 6) Sub-50ms noise guard (lastIterElapsedMs < 50) does NOT cut short at depth 4
+    {
+        eval.reset();
+        eval.depth4SleepMs = 5;
+        BotTuningProfile profSub50 = pacedProf;
+        profSub50.timedSoftStop = true;
+        OctiBotEngine engSub50;
+        engSub50.setTuningProfile(profSub50);
+        engSub50.setLeafEvaluator(&eval);
+        BotSearchStats stSub50;
+        (void)engSub50.chooseMove(board, &stSub50);
+        CHECK_TRUE(eval.depth5Leaves.load() > 0);
+    }
+
+    // 7) Stable-PV easy-move exit (completedDepth >= 7 && stableBestDepths >= 4 && elapsedMs >= 40%)
+    {
+        eval.reset();
+        eval.sleepTargetPly = 3;
+        eval.depth4SleepMs = 550;
+        BotTuningProfile profEasy = pacedProf;
+        profEasy.timeBudgetMs = 1300;
+        profEasy.maxSearchDepth = 8;
+        profEasy.timedSoftStop = true;
+        OctiBotEngine engEasy;
+        engEasy.setTuningProfile(profEasy);
+        engEasy.setLeafEvaluator(&eval);
+        BotSearchStats stEasy;
+        (void)engEasy.chooseMove(board, &stEasy);
+        CHECK_EQUAL(7, stEasy.depthReached);
+        CHECK_TRUE(stEasy.elapsedMs < 1100);
+    }
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, PolicyOnlyHotReloadIsolationAndMixedKeyReconfigure) {
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("host_time_control_enabled"));
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("host_initial_ms"));
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("host_increment_ms"));
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("accept_modes"));
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("opponent_filter"));
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("table_behavior"));
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("greeting_lobby"));
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("chat_goodbye"));
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("tournament_suppress_casual_chat"));
+
+    // Timing & engine keys must NOT be policy-only
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("time_budget_ms"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("timed_auto_pace"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("timed_variant_aware"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("timed_soft_stop"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("timed_opening_taper_max_ply"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("timed_no_inc_horizon_scale_pct"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("clock_safety_margin_ms"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("max_search_depth"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("hw_backend"));
+
+    std::map<std::string, std::string> emptyUpdates;
+    CHECK_FALSE(OctiBotRunner::configKeysRequireAgentReconfigure(emptyUpdates));
+
+    OctiBotConfigStore cfg;
+    cfg.set("robot_name", "reload_bot");
+    auto agentPtr = std::make_unique<CountingConfigAgent>(cfg);
+    CountingConfigAgent *agent = agentPtr.get();
+    OctiBotRunner runner(std::move(agentPtr), cfg);
+
+    const int baselineCalls = agent->configureCalls.load();
+    CHECK_TRUE(baselineCalls >= 1);
+
+    // Policy-only updates must NOT invoke _agent->onConfigure(), while updating _policy!
+    std::string err;
+    std::map<std::string, std::string> policyUpdates = {
+        {"host_time_control_enabled", "true"},
+        {"host_initial_ms", "900000"},
+        {"host_increment_ms", "0"},
+        {"opponent_filter", "humans_only"},
+        {"table_behavior", "host_only"}
+    };
+    CHECK_TRUE_TEXT(runner.applyConfigUpdates(policyUpdates, false, err), err.c_str());
+    CHECK_EQUAL(baselineCalls, agent->configureCalls.load());
+    auto hostReq = runner.policyEngine().buildHostTableRequest();
+    CHECK_TRUE(hostReq.timeControlEnabled);
+    CHECK_EQUAL(900000LL, hostReq.initialMs);
+    CHECK_EQUAL(0LL, hostReq.incrementMs);
+    CHECK_EQUAL("humans_only", runner.policyEngine().opponentFilter());
+
+    // Timed-clock updates MUST invoke _agent->onConfigure()
+    std::map<std::string, std::string> timedUpdates = {
+        {"timed_opening_taper_max_ply", "10"},
+        {"timed_no_inc_horizon_scale_pct", "150"},
+        {"timed_soft_stop", "false"}
+    };
+    CHECK_TRUE_TEXT(runner.applyConfigUpdates(timedUpdates, false, err), err.c_str());
+    CHECK_EQUAL(baselineCalls + 1, agent->configureCalls.load());
+    CHECK_EQUAL(10, agent->timedClockPolicy().timedOpeningTaperMaxPly);
+    CHECK_EQUAL(150, agent->timedClockPolicy().timedNoIncHorizonScalePct);
+    CHECK_FALSE(agent->timedClockPolicy().timedSoftStop);
+
+    // Mixed policy + engine batch MUST invoke _agent->onConfigure()
+    std::map<std::string, std::string> mixedUpdates = {
+        {"host_bases", "1"},
+        {"time_budget_ms", "2500"}
+    };
+    CHECK_TRUE_TEXT(runner.applyConfigUpdates(mixedUpdates, false, err), err.c_str());
+    CHECK_EQUAL(baselineCalls + 2, agent->configureCalls.load());
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, MatchOverrideTimedValidationImmediateQueuedAndExpiryLoopback) {
+    auto owner = loginTestHuman(*env, "sub-ov-clock-owner", "ov_clock_owner");
+    auto r1 = env->store.createRobot(owner.profile.playerId, "ov_timed_bot1", "Override Timed Bot 1");
+    auto r2 = env->store.createRobot(owner.profile.playerId, "ov_timed_bot2", "Override Timed Bot 2");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r1.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r2.status));
+
+    OctiNetworkClient obsClient;
+    obsClient.setEndpoint("127.0.0.1", env->port);
+    obsClient.setSessionToken(owner.sessionToken);
+
+    OctiBotConfigStore cfg1;
+    cfg1.set("server_host", "127.0.0.1");
+    cfg1.set("server_port", std::to_string(env->port));
+    cfg1.set("robot_name", "ov_timed_bot1");
+    cfg1.set("bot_token", r1.rawToken);
+    cfg1.set("table_behavior", "idle");
+    cfg1.set("host_time_control_enabled", "false");
+    cfg1.set("host_initial_ms", "0");
+    cfg1.set("host_increment_ms", "0");
+    cfg1.set("verbosity", "0");
+    cfg1.set("max_search_depth", "1");
+    cfg1.set("time_budget_ms", "120");
+    cfg1.set("announce_move_search_chat", "false");
+    cfg1.set("post_game_linger_sec", "0");
+
+    OctiBotRunner runner1(std::make_unique<StockAlphaBetaAgent>(cfg1), cfg1);
+    std::string summary, err;
+
+    // 1. Offline fault validation BEFORE arming
+    {
+        BotMatchOverride negInit;
+        negInit.hasHostInitialMs = true;
+        negInit.hostInitialMs = -100;
+        CHECK_FALSE(runner1.applyMatchOverride(negInit, summary, err));
+        CHECK_TRUE(err.find("initial_ms") != std::string::npos);
+        CHECK_FALSE(runner1.matchOverride().active);
+
+        BotMatchOverride negInc;
+        negInc.hasHostIncrementMs = true;
+        negInc.hostIncrementMs = -1;
+        CHECK_FALSE(runner1.applyMatchOverride(negInc, summary, err));
+        CHECK_TRUE(err.find("increment_ms") != std::string::npos);
+        CHECK_FALSE(runner1.matchOverride().active);
+
+        BotMatchOverride zeroInitTimed;
+        zeroInitTimed.hasHostTimeControl = true;
+        zeroInitTimed.hostTimeControlEnabled = true;
+        zeroInitTimed.hasHostInitialMs = true;
+        zeroInitTimed.hostInitialMs = 0;
+        CHECK_FALSE(runner1.applyMatchOverride(zeroInitTimed, summary, err));
+        CHECK_TRUE(err.find("initial_ms") != std::string::npos);
+        CHECK_FALSE(runner1.matchOverride().active);
+
+        // Minimum positive boundary initial_ms = 1, increment_ms = 0 succeeds offline
+        BotMatchOverride minPos;
+        minPos.hasHostTimeControl = true;
+        minPos.hostTimeControlEnabled = true;
+        minPos.hasHostInitialMs = true;
+        minPos.hostInitialMs = 1;
+        minPos.hasHostIncrementMs = true;
+        minPos.hostIncrementMs = 0;
+        CHECK_TRUE_TEXT(runner1.applyMatchOverride(minPos, summary, err), err.c_str());
+        CHECK_TRUE(runner1.matchOverride().active);
+        runner1.clearMatchOverride();
+    }
+
+    CHECK_TRUE_TEXT(runner1.connectAndAuthenticate(err), err.c_str());
+    runner1.start();
+
+    // 2. Immediate timed override hosts 15m+0s room without mutating standing host_time_control_enabled=false
+    {
+        BotMatchOverride timedOv;
+        timedOv.allowRobots = true;
+        timedOv.hasHostTimeControl = true;
+        timedOv.hostTimeControlEnabled = true;
+        timedOv.hasHostInitialMs = true;
+        timedOv.hostInitialMs = 900000;
+        timedOv.hasHostIncrementMs = true;
+        timedOv.hostIncrementMs = 0;
+        timedOv.remainingGames = 1;
+        CHECK_TRUE_TEXT(runner1.applyMatchOverride(timedOv, summary, err), err.c_str());
+        const std::string roomId = runner1.currentRoomId();
+        CHECK_FALSE(roomId.empty());
+
+        auto gv = obsClient.fetchGameView(roomId);
+        CHECK_TRUE(gv.ok);
+        CHECK_TRUE(gv.data.timeControlEnabled);
+        CHECK_EQUAL(900000LL, gv.data.initialMs);
+        CHECK_EQUAL(0LL, gv.data.incrementMs);
+
+        // Standing policy must remain untimed!
+        CHECK_FALSE(runner1.policyEngine().buildHostTableRequest().timeControlEnabled);
+        runner1.clearMatchOverride();
+        runner1.leaveRoomById(roomId, err);
+    }
+
+    // 3. initial_ms-only override implies time_control_enabled=true
+    {
+        BotMatchOverride impliedTimed;
+        impliedTimed.allowRobots = true;
+        impliedTimed.hasHostInitialMs = true;
+        impliedTimed.hostInitialMs = 180000;
+        CHECK_TRUE_TEXT(runner1.applyMatchOverride(impliedTimed, summary, err), err.c_str());
+        const std::string roomId = runner1.currentRoomId();
+        CHECK_FALSE(roomId.empty());
+        auto gv = obsClient.fetchGameView(roomId);
+        CHECK_TRUE(gv.ok);
+        CHECK_TRUE(gv.data.timeControlEnabled);
+        CHECK_EQUAL(180000LL, gv.data.initialMs);
+        runner1.clearMatchOverride();
+        runner1.leaveRoomById(roomId, err);
+    }
+
+    // 4. Untimed override (time_control_enabled=false) filters out target's waiting timed table
+    {
+        CreateTableRequest humanTimedReq;
+        humanTimedReq.mode = "2P";
+        humanTimedReq.bases = 3;
+        humanTimedReq.timeControlEnabled = true;
+        humanTimedReq.initialMs = 600000;
+        humanTimedReq.incrementMs = 0;
+        humanTimedReq.allowRobots = true;
+        humanTimedReq.seat = 1;
+        auto humanTable = obsClient.createTable(humanTimedReq);
+        CHECK_TRUE(humanTable.ok);
+
+        BotMatchOverride wantUntimed;
+        wantUntimed.targetPlayerHandle = "ov_clock_owner";
+        wantUntimed.hasHostTimeControl = true;
+        wantUntimed.hostTimeControlEnabled = false;
+        CHECK_TRUE_TEXT(runner1.applyMatchOverride(wantUntimed, summary, err), err.c_str());
+        const std::string botRoom = runner1.currentRoomId();
+        CHECK_FALSE(botRoom.empty());
+        CHECK_TRUE(botRoom != humanTable.data.roomId);
+        auto gvBot = obsClient.fetchGameView(botRoom);
+        CHECK_TRUE(gvBot.ok);
+        CHECK_FALSE(gvBot.data.timeControlEnabled);
+
+        runner1.clearMatchOverride();
+        runner1.leaveRoomById(botRoom, err);
+        obsClient.leaveTable(humanTable.data.roomId);
+    }
+
+    // 5. Queued timed override while IN_PROGRESS executes via loopStep() with full timed fields
+    {
+        OctiNetworkClient raw2;
+        raw2.setEndpoint("127.0.0.1", env->port);
+        raw2.setBotToken(r2.rawToken);
+        CHECK_TRUE(raw2.connectRobot(false).ok);
+
+        CreateTableRequest initUntimed;
+        initUntimed.mode = "2P";
+        initUntimed.bases = 3;
+        initUntimed.timeControlEnabled = false;
+        initUntimed.allowRobots = true;
+        initUntimed.seat = 1;
+        auto created = raw2.createTable(initUntimed);
+        CHECK_TRUE(created.ok);
+        int joinedSeat = 0;
+        CHECK_TRUE_TEXT(runner1.joinRoomById(created.data.roomId, 2, joinedSeat, err), err.c_str());
+
+        // Wait until runner1 sees IN_PROGRESS
+        for (int i = 0; i < 80 && runner1.currentPhase() != "IN_PROGRESS"; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        CHECK_EQUAL("IN_PROGRESS", runner1.currentPhase());
+
+        // Invalid timed override MUST be rejected even while IN_PROGRESS (before queueing)
+        BotMatchOverride badQueued;
+        badQueued.hasHostTimeControl = true;
+        badQueued.hostTimeControlEnabled = true;
+        badQueued.hasHostInitialMs = true;
+        badQueued.hostInitialMs = 0;
+        CHECK_FALSE(runner1.applyMatchOverride(badQueued, summary, err));
+
+        // Valid timed override queues cleanly while IN_PROGRESS
+        BotMatchOverride queuedTimed;
+        queuedTimed.allowRobots = true;
+        queuedTimed.hasHostTimeControl = true;
+        queuedTimed.hostTimeControlEnabled = true;
+        queuedTimed.hasHostInitialMs = true;
+        queuedTimed.hostInitialMs = 600000;
+        queuedTimed.hasHostIncrementMs = true;
+        queuedTimed.hostIncrementMs = 10000;
+        queuedTimed.remainingGames = 1;
+        CHECK_TRUE_TEXT(runner1.applyMatchOverride(queuedTimed, summary, err), err.c_str());
+        CHECK_TRUE(summary.find("queued") != std::string::npos);
+
+        // End active game via resign on raw2 so loopStep() leaves and hosts the queued timed room
+        CHECK_TRUE(raw2.resignGame(created.data.roomId).ok);
+        std::string newTimedRoom;
+        for (int i = 0; i < 160; ++i) {
+            const std::string cur = runner1.currentRoomId();
+            if (!cur.empty() && cur != created.data.roomId) {
+                newTimedRoom = cur;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        CHECK_FALSE_TEXT(newTimedRoom.empty(), "Expected loopStep() to host queued timed override room");
+        auto gvQueued = obsClient.fetchGameView(newTimedRoom);
+        CHECK_TRUE(gvQueued.ok);
+        CHECK_TRUE(gvQueued.data.timeControlEnabled);
+        CHECK_EQUAL(600000LL, gvQueued.data.initialMs);
+        CHECK_EQUAL(10000LL, gvQueued.data.incrementMs);
+        CHECK_FALSE(runner1.policyEngine().buildHostTableRequest().timeControlEnabled);
+
+        raw2.disconnectRobot();
+    }
+
+    runner1.stop();
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, ReadOnlyChatCommandsVersionMuteTournamentAndLoopback) {
+    CHECK_TRUE(OctiBotRunner::isVersionChatQuery("version"));
+    CHECK_TRUE(OctiBotRunner::isVersionChatQuery("--version"));
+    CHECK_TRUE(OctiBotRunner::isVersionChatQuery("VER?"));
+    CHECK_TRUE(OctiBotRunner::isVersionChatQuery("what version are you?"));
+    CHECK_TRUE(OctiBotRunner::isVersionChatQuery("which version is this!"));
+    CHECK_TRUE(OctiBotRunner::isVersionChatQuery("tell me your build version"));
+    CHECK_FALSE(OctiBotRunner::isVersionChatQuery("nice move!"));
+
+    OctiBotConfigStore cfg;
+    cfg.set("robot_name", "chat_bot");
+    cfg.set("time_budget_ms", "2000");
+    cfg.set("tournament_suppress_casual_chat", "true");
+    auto agentPtr = std::make_unique<CountingConfigAgent>(cfg);
+    CountingConfigAgent *agent = agentPtr.get();
+    OctiBotRunner runner(std::move(agentPtr), cfg);
+
+    std::string reply;
+    // Lobby chat requires explicit @mention
+    CHECK_FALSE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "version", reply));
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot version", reply));
+    CHECK_TRUE(reply.rfind("octibot ", 0) == 0);
+    CHECK_TRUE(reply.find(OCTI_VERSION_STRING) != std::string::npos);
+
+    // Custom programName and agent versionString() override
+    runner.setProgramName("custom_fork");
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot what version are you?", reply));
+    CHECK_TRUE(reply.rfind("custom_fork ", 0) == 0);
+
+    agent->customVersion = "my_custom_agent 9.9.9 (test-build)";
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot --version", reply));
+    CHECK_EQUAL("my_custom_agent 9.9.9 (test-build)", reply);
+    agent->customVersion.clear();
+    runner.setProgramName("octibot");
+
+    // ping, uptime, policy, clock, help
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot ping", reply));
+    CHECK_TRUE(reply.find("pong (uptime ") != std::string::npos);
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot uptime?", reply));
+    CHECK_TRUE(reply.find("uptime ") != std::string::npos);
+    CHECK_TRUE(reply.find("record=") != std::string::npos);
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot policy", reply));
+    CHECK_TRUE(reply.find("policy:") != std::string::npos);
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot clock", reply));
+    CHECK_TRUE(reply.find("no_inc_scale=135%") != std::string::npos);
+    CHECK_TRUE(reply.find("soft_stop=on") != std::string::npos);
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot help", reply, true));
+    CHECK_TRUE(reply.find("version") != std::string::npos);
+    CHECK_FALSE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot help", reply, false));
+
+    // Robot senders & messages to other bots ignored (including mid-sentence @other_bot mentions)
+    CHECK_FALSE(runner.tryHandleReadOnlyChatCommand(false, "", "other_bot", true, "@chat_bot version", reply));
+    CHECK_FALSE(runner.tryHandleReadOnlyChatCommand(true, "r1", "other_bot", true, "version", reply));
+    CHECK_FALSE(runner.tryHandleReadOnlyChatCommand(true, "r1", "alice", false, "@other_bot version", reply));
+    CHECK_FALSE(runner.tryHandleReadOnlyChatCommand(true, "r1", "alice", false, "hey @other_bot what version are you?", reply));
+
+    // Muted room suppresses bare commands but allows explicit @bot mention
+    runner.setRoomChatMuted("r1", true);
+    CHECK_FALSE(runner.tryHandleReadOnlyChatCommand(true, "r1", "alice", false, "version", reply));
+    CHECK_FALSE(runner.tryHandleReadOnlyChatCommand(true, "r1", "alice", false, "ping", reply));
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(true, "r1", "alice", false, "@chat_bot version", reply));
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(true, "r1", "alice", false, "@chat_bot ping", reply));
+    runner.setRoomChatMuted("r1", false);
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(true, "r1", "alice", false, "version", reply));
+
+    // Active tournament room suppresses game-chat replies while lobby chat still responds
+    GameViewData tourGv;
+    tourGv.roomId = "tour-1";
+    tourGv.isTournamentRoom = true;
+    runner.updateActiveGameView(tourGv);
+    CHECK_FALSE(runner.tryHandleReadOnlyChatCommand(true, "tour-1", "alice", false, "@chat_bot version", reply));
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@chat_bot version", reply));
+
+    // Loopback end-to-end lobby chat version + clock verification
+    auto owner = loginTestHuman(*env, "sub-chat-ro-owner", "chat_ro_owner");
+    auto rBot = env->store.createRobot(owner.profile.playerId, "ro_chat_bot", "RO Chat Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rBot.status));
+
+    OctiNetworkClient humanClient;
+    humanClient.setEndpoint("127.0.0.1", env->port);
+    humanClient.setSessionToken(owner.sessionToken);
+
+    OctiBotConfigStore liveCfg;
+    liveCfg.set("server_host", "127.0.0.1");
+    liveCfg.set("server_port", std::to_string(env->port));
+    liveCfg.set("robot_name", "ro_chat_bot");
+    liveCfg.set("bot_token", rBot.rawToken);
+    liveCfg.set("table_behavior", "idle");
+    liveCfg.set("verbosity", "0");
+
+    OctiBotRunner liveRunner(std::make_unique<StockAlphaBetaAgent>(liveCfg), liveCfg);
+    std::string err;
+    CHECK_TRUE_TEXT(liveRunner.connectAndAuthenticate(err), err.c_str());
+    liveRunner.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    CHECK_TRUE(humanClient.postLobbyChat("@ro_chat_bot version").ok);
+    CHECK_TRUE(humanClient.postLobbyChat("@ro_chat_bot clock").ok);
+
+    bool sawVersionReply = false;
+    bool sawClockReply = false;
+    const std::string expectedVer = liveRunner.compiledVersionString();
+    for (int i = 0; i < 100 && !(sawVersionReply && sawClockReply); ++i) {
+        auto lobby = humanClient.fetchLobbyState();
+        if (lobby.ok) {
+            for (const auto &c : lobby.data.recentChat) {
+                if (c.handle == "ro_chat_bot") {
+                    if (c.text == expectedVer) {
+                        sawVersionReply = true;
+                    }
+                    if (c.text.find("no_inc_scale=135%") != std::string::npos) {
+                        sawClockReply = true;
+                    }
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK_TRUE_TEXT(sawVersionReply, "Expected bot to reply to @ro_chat_bot version in lobby chat");
+    CHECK_TRUE_TEXT(sawClockReply, "Expected bot to reply to @ro_chat_bot clock in lobby chat");
+
+    liveRunner.stop();
 }
 
 int main(int argc, char **argv) {
