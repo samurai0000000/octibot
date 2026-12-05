@@ -243,7 +243,26 @@ static bool configValueEquals(const std::string &key,
             return ba == bb;
         }
     }
+    if (key == "timed_max_effort_mode") {
+        TimedMaxEffortMode ma = TimedMaxEffortMode::Auto;
+        TimedMaxEffortMode mb = TimedMaxEffortMode::Auto;
+        if (parseTimedMaxEffortMode(a, ma) && parseTimedMaxEffortMode(b, mb)) {
+            return ma == mb;
+        }
+    }
     return false;
+}
+
+// Canonical form stored for a validated runtime config update value.
+static std::string canonicalConfigUpdateValue(const std::string &key,
+                                              const std::string &value) {
+    if (key == "timed_max_effort_mode") {
+        TimedMaxEffortMode mode = TimedMaxEffortMode::Auto;
+        if (parseTimedMaxEffortMode(value, mode)) {
+            return timedMaxEffortModeToString(mode);
+        }
+    }
+    return value;
 }
 
 static std::map<std::string, std::string> buildEffectiveConfigMapImpl(
@@ -332,8 +351,12 @@ static std::map<std::string, std::string> buildEffectiveConfigMapImpl(
         }
         effectiveDefaults[kv.first] = kv.second;
     }
+    // Re-normalize clock keys after the raw overlay so un-normalized stored
+    // values (e.g. "AUTO", "-500") never leak out of the effective map.
+    effectiveDefaults["timed_max_effort_mode"] =
+        timedMaxEffortModeToString(timedPol.timedMaxEffortMode);
     effectiveDefaults["tournament_timed_time_budget_max_ms"] =
-        std::to_string(std::max(0, timedPol.tournamentTimedTimeBudgetMaxMs));
+        std::to_string(normalizeTournamentTimedBudgetMaxMs(timedPol.tournamentTimedTimeBudgetMaxMs));
 
     return effectiveDefaults;
 }
@@ -414,6 +437,15 @@ bool OctiBotRunner::applyConfigUpdates(const std::map<std::string, std::string> 
             }
         }
 
+        if (kv.first == "timed_max_effort_mode") {
+            TimedMaxEffortMode parsedMode = TimedMaxEffortMode::Auto;
+            if (!parseTimedMaxEffortMode(kv.second, parsedMode)) {
+                errorOut = "Invalid timed_max_effort_mode '" + kv.second +
+                           "'; must be one of auto, always, never.";
+                return false;
+            }
+        }
+
         if (isLobbyOnly()) {
             if (kv.first == "table_behavior" && kv.second != "lobby_only" && kv.second != "idle") {
                 errorOut = "Cannot change table_behavior to '" + kv.second + "' on a lobby_only robot.";
@@ -434,7 +466,7 @@ bool OctiBotRunner::applyConfigUpdates(const std::map<std::string, std::string> 
 
     for (const auto &kv : updates) {
         const std::string &k = kv.first;
-        std::string v = kv.second;
+        std::string v = canonicalConfigUpdateValue(kv.first, kv.second);
 
         auto prevIt = prevEffective.find(k);
         const bool valueChanged = (prevIt == prevEffective.end()) ||
@@ -488,7 +520,7 @@ bool OctiBotRunner::applyConfigUpdates(const std::map<std::string, std::string> 
                             diskResolved.getVerbosityLevel(3));
 
                     for (const auto &kv : updates) {
-                        std::string v = kv.second;
+                        std::string v = canonicalConfigUpdateValue(kv.first, kv.second);
                         auto dIt = diskEffective.find(kv.first);
                         const bool changedFromDisk = (dIt == diskEffective.end()) ||
                                                      !configValueEquals(kv.first, dIt->second, v);
@@ -511,7 +543,7 @@ bool OctiBotRunner::applyConfigUpdates(const std::map<std::string, std::string> 
                             diskConfig.getVerbosityLevel(3));
 
                     for (const auto &kv : updates) {
-                        std::string v = kv.second;
+                        std::string v = canonicalConfigUpdateValue(kv.first, kv.second);
                         auto dIt = diskEffective.find(kv.first);
                         const bool changedFromDisk = (dIt == diskEffective.end()) ||
                                                      !configValueEquals(kv.first, dIt->second, v);
@@ -597,8 +629,7 @@ std::string StockAlphaBetaAgent::computeMove(const OctiBoard &board,
     const TimedMoveBudgetBreakdown budget = computeClockManagedMoveBudget(
         _timedClockPolicy, _profile.timeBudgetMs, game, remainingClockMs, currentPly);
     searchProfile.timeBudgetMs = budget.allocatedBudgetMs;
-    const bool useTimedSoftStop =
-        game.timeControlEnabled && _timedClockPolicy.timedSoftStop;
+    const bool useTimedSoftStop = effectiveTimedSoftStop(_timedClockPolicy, game);
     searchProfile.timedSoftStop = useTimedSoftStop;
     OctiBotEngine &eng = ensureEngine();
     eng.setTuningProfile(searchProfile);
@@ -5732,10 +5763,13 @@ bool OctiBotRunner::tryHandleReadOnlyChatCommand(bool isGameChat,
         oss << "clock: auto_pace=" << (tcp.timedAutoPace ? "on" : "off")
             << " | variant_aware=" << (tcp.timedVariantAware ? "on" : "off")
             << " | soft_stop=" << (tcp.timedSoftStop ? "on" : "off")
+            << " | max_effort=" << timedMaxEffortModeToString(tcp.timedMaxEffortMode)
             << " | budget=" << tcp.timedTimeBudgetMinMs << ".."
             << tcp.timedTimeBudgetMaxMs << "ms (untimed=" << untimedBudget << "ms)";
         if (tcp.tournamentTimedTimeBudgetMaxMs > 0) {
             oss << " | tourney_max=" << tcp.tournamentTimedTimeBudgetMaxMs << "ms";
+        } else if (tcp.tournamentTimedTimeBudgetMaxMs == -1) {
+            oss << " | tourney_max=uncapped";
         }
         oss << " | safety=" << tcp.clockSafetyMarginMs << "ms"
             << " | open_taper=<" << tcp.timedOpeningTaperMaxPly << "p@"

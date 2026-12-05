@@ -34,7 +34,7 @@ Every bot built on `octibot_sdk` (`OctiBotRunner`) includes a deterministic, rea
 | **`ping`** | `ping`, `!ping`, `/ping` | `pong (uptime <Xh Ym Zs>, <lobby\|room #<id> <phase>>)` |
 | **`uptime`** | `uptime`, `!uptime`, `/uptime` | `uptime <Xh Ym Zs> \| <lobby\|room #<id> <phase>> \| record=<W>W/<L>L/<D>D` |
 | **`policy`** | `policy`, `!policy`, `/policy` | Concise summary of `table_behavior`, `accept_modes`, `accept_bases`, `accept_time_control`, `opponent_filter` / `friends_only`, and default hosted variant/clock |
-| **`clock`** | `clock`, `!clock`, `/clock` | Concise summary of `timed_auto_pace`, `timed_variant_aware`, `timed_soft_stop`, `min..max` + untimed budget, `clock_safety_margin_ms`, opening taper, mid/end horizons, and `timed_no_inc_horizon_scale_pct` |
+| **`clock`** | `clock`, `!clock`, `/clock` | Concise summary of `timed_auto_pace`, `timed_variant_aware`, `timed_soft_stop`, `timed_max_effort_mode` (`max_effort=auto\|always\|never`), `min..max` + untimed budget, the max-effort cap (`tourney_max=<ms>ms` when `tournament_timed_time_budget_max_ms > 0`, `tourney_max=uncapped` when `-1`, omitted when `0`), `clock_safety_margin_ms`, opening taper, mid/end horizons, and `timed_no_inc_horizon_scale_pct` |
 | **`help`** | `help`, `commands`, `!help`, `/help` | Concise list of supported read-only commands and addressing syntax |
 
 ### Example Version Queries & Output
@@ -50,7 +50,7 @@ Human (game):  --version
 stock:         octibot 1.9.0 (compiled 2026-12-03 09:30:00 by builder_user on build-host)
 
 Human (game):  clock?
-stock:         clock: auto_pace=on | variant_aware=on | soft_stop=on | budget=250..60000ms (untimed=1500ms) | safety=1500ms | open_taper=<12p@50% | horizon=24/16 (end>=64p) | no_inc_scale=135%
+stock:         clock: auto_pace=on | variant_aware=on | soft_stop=on | max_effort=auto | budget=250..60000ms (untimed=1500ms) | safety=1500ms | open_taper=<12p@50% | horizon=24/16 (end>=64p) | no_inc_scale=135%
 ```
 
 If build metadata tokens (`OCTI_WHOAMI` or `OCTI_HOSTNAME`) are empty in a minimal build environment, `OctiCore::buildVersionInfo()` omits the empty token cleanly instead of printing dangling `by` or `on` clauses.

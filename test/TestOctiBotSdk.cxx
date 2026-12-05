@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -3612,6 +3613,547 @@ TEST(OctiBotClockAndTournamentTest, FriendlyVsTournamentTimedBudgetMaxSplitAndBo
 
 namespace {
 
+GameSeatInfo makeClockTestSeat(int seat,
+                               const std::string &handle,
+                               const std::string &playerUuid,
+                               bool isRobot,
+                               const std::string &robotUuid)
+{
+    GameSeatInfo s;
+    s.seat = seat;
+    s.handle = handle;
+    s.playerUuid = playerUuid;
+    s.isRobot = isRobot;
+    s.robotUuid = robotUuid;
+    return s;
+}
+
+GameViewData makeTimedClockTestGame(const std::string &mode,
+                                    int bases,
+                                    std::int64_t initialMs,
+                                    std::int64_t incrementMs,
+                                    bool isTournamentRoom,
+                                    std::vector<GameSeatInfo> seats)
+{
+    GameViewData g;
+    g.mode = mode;
+    g.bases = bases;
+    g.timeControlEnabled = true;
+    g.initialMs = initialMs;
+    g.incrementMs = incrementMs;
+    g.isTournamentRoom = isTournamentRoom;
+    g.seats = std::move(seats);
+    return g;
+}
+
+} // namespace
+
+TEST(OctiBotClockAndTournamentTest, AutoMaxEffortUnlocksBotToBotBudgetSentinelAndSoftStopSuppression) {
+    OctiBotConfigStore cfg;
+    cfg.set("time_budget_ms", "20000");
+    cfg.set("timed_auto_pace", "true");
+    cfg.set("timed_time_budget_min_ms", "250");
+    cfg.set("timed_time_budget_max_ms", "20000");
+    cfg.set("tournament_timed_time_budget_max_ms", "35000");
+    cfg.set("clock_safety_margin_ms", "1500");
+    cfg.set("timed_max_effort_mode", "auto");
+
+    TimedClockBudgetPolicy pol;
+    applyConfigToTimedClockPolicy(cfg, pol);
+
+    const GameSeatInfo human1 = makeClockTestSeat(1, "alice", "p-alice", false, "");
+    const GameSeatInfo alpha1 = makeClockTestSeat(1, "bot_alpha", "p-alpha", true, "r-alpha");
+    const GameSeatInfo alpha2 = makeClockTestSeat(2, "bot_alpha", "p-alpha", true, "r-alpha");
+    const GameSeatInfo beta2 = makeClockTestSeat(2, "bot_beta", "p-beta", true, "r-beta");
+    const GameSeatInfo emptySeat2 = makeClockTestSeat(2, "", "", false, "");
+    const GameSeatInfo placeholderSeat2 = makeClockTestSeat(2, " (empty) ", "", false, "");
+    // Robots identified only by robotUuid (isRobot flag not set by the snapshot)
+    const GameSeatInfo uuidOnlyBot1 = makeClockTestSeat(1, "bot_alpha", "p-alpha", false, " r-alpha ");
+    const GameSeatInfo uuidOnlyBot2 = makeClockTestSeat(2, "bot_beta", "p-beta", false, "r-beta");
+
+    const GameViewData casualHumanBot =
+        makeTimedClockTestGame("2P", 3, 1200000, 20000, false, {human1, alpha2});
+    const GameViewData casualBotBot =
+        makeTimedClockTestGame("2P", 3, 1200000, 20000, false, {alpha1, beta2});
+    const GameViewData tourneyHumanBot =
+        makeTimedClockTestGame("2P", 3, 1200000, 20000, true, {human1, alpha2});
+    const GameViewData casualNoSeats =
+        makeTimedClockTestGame("2P", 3, 1200000, 20000, false, {});
+    const GameViewData casualBotEmpty =
+        makeTimedClockTestGame("2P", 3, 1200000, 20000, false, {alpha1, emptySeat2});
+    const GameViewData casualBotPlaceholder =
+        makeTimedClockTestGame("2P", 3, 1200000, 20000, false, {alpha1, placeholderSeat2});
+    const GameViewData casualUuidOnlyBots =
+        makeTimedClockTestGame("2P", 3, 1200000, 20000, false, {uuidOnlyBot1, uuidOnlyBot2});
+
+    GameSeatInfo eliminatedBot3 = makeClockTestSeat(3, "bot_gamma", "p-gamma", true, "r-gamma");
+    eliminatedBot3.eliminated = true;
+    const GameSeatInfo delta4 = makeClockTestSeat(4, "bot_delta", "p-delta", true, "r-delta");
+    const GameSeatInfo human4 = makeClockTestSeat(4, "bob", "p-bob", false, "");
+    const GameViewData fourBots4P =
+        makeTimedClockTestGame("4P", 3, 1200000, 20000, false, {alpha1, beta2, eliminatedBot3, delta4});
+    const GameViewData threeBotsOneHuman4P =
+        makeTimedClockTestGame("4P", 3, 1200000, 20000, false, {alpha1, beta2, eliminatedBot3, human4});
+
+    // 1. Nominal: auto unlocks 35000ms in tournament rooms AND casual bot-to-bot rooms,
+    //    while casual human-vs-bot stays on the 20000ms casual cap.
+    CHECK_EQUAL(20000, computeClockManagedMoveBudget(pol, 20000, casualHumanBot, 1200000, 20, 0).allocatedBudgetMs);
+    CHECK_EQUAL(35000, computeClockManagedMoveBudget(pol, 20000, casualBotBot, 1200000, 20, 0).allocatedBudgetMs);
+    CHECK_EQUAL(35000, computeClockManagedMoveBudget(pol, 20000, tourneyHumanBot, 1200000, 20, 0).allocatedBudgetMs);
+    CHECK_EQUAL(35000, computeClockManagedMoveBudget(pol, 20000, casualUuidOnlyBots, 1200000, 20, 0).allocatedBudgetMs);
+
+    // 2. Boundary: empty seats, 1 bot + empty seat, 1 bot + "(empty)" placeholder stay casual
+    CHECK_EQUAL(20000, computeClockManagedMoveBudget(pol, 20000, casualNoSeats, 1200000, 20, 0).allocatedBudgetMs);
+    CHECK_EQUAL(20000, computeClockManagedMoveBudget(pol, 20000, casualBotEmpty, 1200000, 20, 0).allocatedBudgetMs);
+    CHECK_EQUAL(20000, computeClockManagedMoveBudget(pol, 20000, casualBotPlaceholder, 1200000, 20, 0).allocatedBudgetMs);
+
+    // 3. Boundary: 4P all-robot (including an eliminated robot) vs 3 robots + 1 human (ply 40 = 4P midgame)
+    CHECK_EQUAL(35000, computeClockManagedMoveBudget(pol, 20000, fourBots4P, 1200000, 40, 0).allocatedBudgetMs);
+    CHECK_EQUAL(20000, computeClockManagedMoveBudget(pol, 20000, threeBotsOneHuman4P, 1200000, 40, 0).allocatedBudgetMs);
+
+    // 4. Boundary: untimed bot-to-bot passes the configured untimed budget through unchanged
+    GameViewData untimedBotBot = casualBotBot;
+    untimedBotBot.timeControlEnabled = false;
+    const auto bdUntimed = computeClockManagedMoveBudget(pol, 20000, untimedBotBot, 0, 20, 0);
+    CHECK_FALSE(bdUntimed.usedDynamicClock);
+    CHECK_EQUAL(20000, bdUntimed.allocatedBudgetMs);
+
+    // 5. -1 uncapped sentinel on 25m+0s: 2P_3B no-increment horizon = 24 * 135% = 32 moves,
+    //    usable = 1500000 - 1500 = 1498500 -> 1498500 / 32 = 46828ms midgame (bank cap 599400ms).
+    OctiBotConfigStore cfgUncapped = cfg;
+    cfgUncapped.set("tournament_timed_time_budget_max_ms", "-1");
+    TimedClockBudgetPolicy polUncapped;
+    applyConfigToTimedClockPolicy(cfgUncapped, polUncapped);
+    std::map<std::string, std::string> serUncapped;
+    serializeTimedClockPolicyToMap(polUncapped, serUncapped);
+    CHECK_EQUAL("-1", serUncapped["tournament_timed_time_budget_max_ms"]);
+
+    const GameViewData botBot25m =
+        makeTimedClockTestGame("2P", 3, 1500000, 0, false, {alpha1, beta2});
+    const GameViewData humanBot25m =
+        makeTimedClockTestGame("2P", 3, 1500000, 0, false, {human1, alpha2});
+    const auto bdUncappedMid = computeClockManagedMoveBudget(polUncapped, 20000, botBot25m, 1500000, 20, 0);
+    CHECK_EQUAL(32, bdUncappedMid.horizonMoves);
+    CHECK_EQUAL(46828, bdUncappedMid.allocatedBudgetMs);
+    CHECK_EQUAL(599400, bdUncappedMid.hardClockCeilingMs);
+    CHECK_FALSE(bdUncappedMid.clampedByMax);
+    CHECK_FALSE(bdUncappedMid.clampedBySafetyCeiling);
+    // Quadratic opening ramp still applies on top of the uncapped target
+    CHECK_EQUAL(11707, computeClockManagedMoveBudget(polUncapped, 20000, botBot25m, 1500000, 0, 0).allocatedBudgetMs);
+    CHECK_EQUAL(20136, computeClockManagedMoveBudget(polUncapped, 20000, botBot25m, 1500000, 10, 0).allocatedBudgetMs);
+    // Human opponents keep the 20000ms casual cap under the same -1 configuration
+    CHECK_EQUAL(20000, computeClockManagedMoveBudget(polUncapped, 20000, humanBot25m, 1500000, 20, 0).allocatedBudgetMs);
+    // Low clock: hardClockCeilingMs still bounds the uncapped sentinel
+    const auto bdUncappedLow = computeClockManagedMoveBudget(polUncapped, 20000, botBot25m, 2000, 20, 0);
+    CHECK_FALSE(bdUncappedLow.inEmergencyTimeTrouble);
+    CHECK_EQUAL(500, bdUncappedLow.usableClockMs);
+    CHECK_EQUAL(200, bdUncappedLow.hardClockCeilingMs);
+    CHECK_EQUAL(200, bdUncappedLow.allocatedBudgetMs);
+    CHECK_TRUE(bdUncappedLow.clampedBySafetyCeiling);
+    const GameViewData botBot3m20s =
+        makeTimedClockTestGame("2P", 3, 180000, 20000, false, {alpha1, beta2});
+    const auto bdUncappedInc = computeClockManagedMoveBudget(polUncapped, 20000, botBot3m20s, 5000, 20, 0);
+    CHECK_EQUAL(1400, bdUncappedInc.hardClockCeilingMs);
+    CHECK_EQUAL(1400, bdUncappedInc.allocatedBudgetMs);
+    CHECK_TRUE(bdUncappedInc.clampedBySafetyCeiling);
+
+    // 6. Fault injection: -2, -500 and INT_MIN normalize to 0 (inherit 20000ms casual cap)
+    const char *faultValues[] = {"-2", "-500", "-2147483648"};
+    for (const char *raw : faultValues) {
+        OctiBotConfigStore cfgFault = cfg;
+        cfgFault.set("tournament_timed_time_budget_max_ms", raw);
+        TimedClockBudgetPolicy polFault;
+        applyConfigToTimedClockPolicy(cfgFault, polFault);
+        CHECK_EQUAL_TEXT(0, polFault.tournamentTimedTimeBudgetMaxMs, raw);
+        std::map<std::string, std::string> serFault;
+        serializeTimedClockPolicyToMap(polFault, serFault);
+        CHECK_EQUAL_TEXT("0", serFault["tournament_timed_time_budget_max_ms"], raw);
+        CHECK_EQUAL_TEXT(20000,
+                         computeClockManagedMoveBudget(polFault, 20000, casualBotBot, 1200000, 20, 0).allocatedBudgetMs,
+                         raw);
+        CHECK_EQUAL_TEXT(20000,
+                         computeClockManagedMoveBudget(polFault, 20000, tourneyHumanBot, 1200000, 20, 0).allocatedBudgetMs,
+                         raw);
+    }
+
+    // 7. Mode overrides: always unlocks vs humans; never pins tournament & bot-to-bot to the casual cap
+    OctiBotConfigStore cfgAlways = cfg;
+    cfgAlways.set("timed_max_effort_mode", "Always");
+    TimedClockBudgetPolicy polAlways;
+    applyConfigToTimedClockPolicy(cfgAlways, polAlways);
+    CHECK_EQUAL(35000, computeClockManagedMoveBudget(polAlways, 20000, casualHumanBot, 1200000, 20, 0).allocatedBudgetMs);
+    CHECK_EQUAL(35000, computeClockManagedMoveBudget(polAlways, 20000, casualNoSeats, 1200000, 20, 0).allocatedBudgetMs);
+
+    OctiBotConfigStore cfgNever = cfg;
+    cfgNever.set("timed_max_effort_mode", " never ");
+    TimedClockBudgetPolicy polNever;
+    applyConfigToTimedClockPolicy(cfgNever, polNever);
+    CHECK_EQUAL(20000, computeClockManagedMoveBudget(polNever, 20000, tourneyHumanBot, 1200000, 20, 0).allocatedBudgetMs);
+    CHECK_EQUAL(20000, computeClockManagedMoveBudget(polNever, 20000, casualBotBot, 1200000, 20, 0).allocatedBudgetMs);
+
+    // Invalid mode string in the config store falls back safely to auto
+    OctiBotConfigStore cfgBogus = cfgNever;
+    cfgBogus.set("timed_max_effort_mode", "bogus");
+    TimedClockBudgetPolicy polBogus;
+    applyConfigToTimedClockPolicy(cfgBogus, polBogus);
+    std::map<std::string, std::string> serBogus;
+    serializeTimedClockPolicyToMap(polBogus, serBogus);
+    CHECK_EQUAL("auto", serBogus["timed_max_effort_mode"]);
+    CHECK_EQUAL(35000, computeClockManagedMoveBudget(polBogus, 20000, casualBotBot, 1200000, 20, 0).allocatedBudgetMs);
+    CHECK_EQUAL(20000, computeClockManagedMoveBudget(polBogus, 20000, casualHumanBot, 1200000, 20, 0).allocatedBudgetMs);
+
+    // 8. StockAlphaBetaAgent end-to-end: budget selection + timed soft-stop suppression
+    OctiBotConfigStore agentCfg = cfg;
+    agentCfg.set("max_search_depth", "1");
+    agentCfg.set("use_opening_book", "false");
+    StockAlphaBetaAgent stockAgent(agentCfg);
+    OctiBoard board(GAME_MODE_2);
+    board.getGame()->start(PLAYER_A);
+
+    GameViewData agentHumanBot = casualHumanBot;
+    agentHumanBot.plyCount = 20;
+    GameViewData agentBotBot = casualBotBot;
+    agentBotBot.plyCount = 20;
+    GameViewData agentTourney = tourneyHumanBot;
+    agentTourney.plyCount = 20;
+    BotMoveTelemetry tel;
+    CHECK_FALSE(stockAgent.computeMove(board, agentHumanBot, 2, 1200000, &tel).empty());
+    CHECK_EQUAL(20000, stockAgent.engine().tuningProfile().timeBudgetMs);
+    CHECK_TRUE(stockAgent.engine().tuningProfile().timedSoftStop);
+    CHECK_FALSE(stockAgent.computeMove(board, agentBotBot, 1, 1200000, &tel).empty());
+    CHECK_EQUAL(35000, stockAgent.engine().tuningProfile().timeBudgetMs);
+    CHECK_FALSE(stockAgent.engine().tuningProfile().timedSoftStop);
+    CHECK_FALSE(stockAgent.computeMove(board, agentTourney, 2, 1200000, &tel).empty());
+    CHECK_EQUAL(35000, stockAgent.engine().tuningProfile().timeBudgetMs);
+    CHECK_FALSE(stockAgent.engine().tuningProfile().timedSoftStop);
+    GameViewData agentUntimed = untimedBotBot;
+    agentUntimed.plyCount = 20;
+    CHECK_FALSE(stockAgent.computeMove(board, agentUntimed, 1, 0, &tel).empty());
+    CHECK_FALSE(stockAgent.engine().tuningProfile().timedSoftStop);
+
+    // 9. Room governance stays on isTournamentRoom: humans_only still rejects a casual robot table
+    //    even when max-effort clock mode is forced on.
+    OctiBotConfigStore govCfg;
+    govCfg.set("opponent_filter", "humans_only");
+    govCfg.set("timed_max_effort_mode", "always");
+    OctiBotPolicyEngine govPol(govCfg);
+    TableSeatInfo robotSeat;
+    robotSeat.seat = 1;
+    robotSeat.handle = "bot_beta";
+    robotSeat.isRobot = true;
+    TableSummaryInfo casualRobotTable;
+    casualRobotTable.roomId = "casual-bot-table";
+    casualRobotTable.phase = "WAITING_FOR_PLAYERS";
+    casualRobotTable.mode = "2P";
+    casualRobotTable.bases = 3;
+    casualRobotTable.allowRobots = true;
+    casualRobotTable.timeControlEnabled = true;
+    casualRobotTable.initialMs = 180000;
+    casualRobotTable.incrementMs = 20000;
+    casualRobotTable.seatsTotal = 2;
+    casualRobotTable.seatsFilled = 1;
+    casualRobotTable.hostHandle = "bot_beta";
+    casualRobotTable.seats = {robotSeat};
+    casualRobotTable.isTournamentRoom = false;
+    CHECK_FALSE(govPol.isTableCompatible(casualRobotTable, "owner_h", "bot_alpha"));
+    CHECK_TRUE(govPol.shouldKickSeatedPlayer(robotSeat, "owner_h", false));
+    TableSummaryInfo tourneyRobotTable = casualRobotTable;
+    tourneyRobotTable.roomId = "tourney-bot-table";
+    tourneyRobotTable.isTournamentRoom = true;
+    CHECK_TRUE(govPol.isTableCompatible(tourneyRobotTable, "owner_h", "bot_alpha"));
+}
+
+TEST(OctiBotClockAndTournamentTest, BotToBotSeatOccupancyModeParsingAndSentinelHelpers) {
+    CHECK_EQUAL(36000000, kMaxSafeTimedBudgetMs);
+
+    // 1. Mode string conversion & parsing (trim + case-insensitive, strict whitelist)
+    STRCMP_EQUAL("auto", timedMaxEffortModeToString(TimedMaxEffortMode::Auto));
+    STRCMP_EQUAL("always", timedMaxEffortModeToString(TimedMaxEffortMode::Always));
+    STRCMP_EQUAL("never", timedMaxEffortModeToString(TimedMaxEffortMode::Never));
+    STRCMP_EQUAL("auto", timedMaxEffortModeToString(static_cast<TimedMaxEffortMode>(99)));
+
+    TimedMaxEffortMode parsed = TimedMaxEffortMode::Never;
+    CHECK_TRUE(parseTimedMaxEffortMode("auto", parsed));
+    CHECK_TRUE(parsed == TimedMaxEffortMode::Auto);
+    CHECK_TRUE(parseTimedMaxEffortMode(" \tALWAYS\r\n", parsed));
+    CHECK_TRUE(parsed == TimedMaxEffortMode::Always);
+    CHECK_TRUE(parseTimedMaxEffortMode("Never", parsed));
+    CHECK_TRUE(parsed == TimedMaxEffortMode::Never);
+    const char *invalidModes[] = {"", "   ", "bogus", "autox", "al ways", "never!", "1", "true"};
+    for (const char *raw : invalidModes) {
+        TimedMaxEffortMode untouched = TimedMaxEffortMode::Always;
+        CHECK_FALSE_TEXT(parseTimedMaxEffortMode(raw, untouched), raw);
+        CHECK_TRUE_TEXT(untouched == TimedMaxEffortMode::Always, raw);
+    }
+
+    // 2. Sentinel normalization: -1 kept, > 0 kept, 0 and < -1 collapse to 0
+    CHECK_EQUAL(-1, normalizeTournamentTimedBudgetMaxMs(-1));
+    CHECK_EQUAL(0, normalizeTournamentTimedBudgetMaxMs(0));
+    CHECK_EQUAL(1, normalizeTournamentTimedBudgetMaxMs(1));
+    CHECK_EQUAL(35000, normalizeTournamentTimedBudgetMaxMs(35000));
+    CHECK_EQUAL(INT_MAX, normalizeTournamentTimedBudgetMaxMs(INT_MAX));
+    CHECK_EQUAL(0, normalizeTournamentTimedBudgetMaxMs(-2));
+    CHECK_EQUAL(0, normalizeTournamentTimedBudgetMaxMs(-500));
+    CHECK_EQUAL(0, normalizeTournamentTimedBudgetMaxMs(INT_MIN));
+
+    // 3. isBotToBotGame seat occupancy rules
+    const GameSeatInfo human1 = makeClockTestSeat(1, "alice", "p-alice", false, "");
+    const GameSeatInfo alpha1 = makeClockTestSeat(1, "bot_alpha", "p-alpha", true, "r-alpha");
+    const GameSeatInfo beta2 = makeClockTestSeat(2, "bot_beta", "p-beta", true, "r-beta");
+    const GameSeatInfo human2 = makeClockTestSeat(2, "alice", "p-alice", false, "");
+    const GameSeatInfo emptySeat2 = makeClockTestSeat(2, "", "", false, "");
+    const GameSeatInfo blankSeat2 = makeClockTestSeat(2, "  ", " ", false, "\t");
+    const GameSeatInfo placeholderSeat2 = makeClockTestSeat(2, "(empty)", "", false, "");
+    const GameSeatInfo uuidOnlyBot1 = makeClockTestSeat(1, "bot_alpha", "p-alpha", false, "r-alpha");
+    const GameSeatInfo uuidOnlyBot2 = makeClockTestSeat(2, "bot_beta", "p-beta", false, " r-beta ");
+    const GameSeatInfo anonymousRobot2 = makeClockTestSeat(2, "", "", true, "");
+    const GameSeatInfo uuidOnlyHuman2 = makeClockTestSeat(2, "", "p-carol", false, "");
+    GameSeatInfo eliminatedBot3 = makeClockTestSeat(3, "bot_gamma", "p-gamma", true, "r-gamma");
+    eliminatedBot3.eliminated = true;
+    GameSeatInfo eliminatedHuman4 = makeClockTestSeat(4, "bob", "p-bob", false, "");
+    eliminatedHuman4.eliminated = true;
+    const GameSeatInfo delta4 = makeClockTestSeat(4, "bot_delta", "p-delta", true, "r-delta");
+
+    auto game = [](std::vector<GameSeatInfo> seats, bool tourney) {
+        return makeTimedClockTestGame("2P", 3, 180000, 20000, tourney, std::move(seats));
+    };
+    CHECK_FALSE(isBotToBotGame(game({}, false)));
+    CHECK_FALSE(isBotToBotGame(game({alpha1}, false)));
+    CHECK_FALSE(isBotToBotGame(game({alpha1, emptySeat2}, false)));
+    CHECK_FALSE(isBotToBotGame(game({alpha1, blankSeat2}, false)));
+    CHECK_FALSE(isBotToBotGame(game({alpha1, placeholderSeat2}, false)));
+    CHECK_FALSE(isBotToBotGame(game({human1, beta2}, false)));
+    CHECK_FALSE(isBotToBotGame(game({alpha1, uuidOnlyHuman2}, false)));
+    CHECK_TRUE(isBotToBotGame(game({alpha1, beta2}, false)));
+    CHECK_TRUE(isBotToBotGame(game({uuidOnlyBot1, uuidOnlyBot2}, false)));
+    CHECK_TRUE(isBotToBotGame(game({alpha1, anonymousRobot2}, false)));
+    CHECK_TRUE(isBotToBotGame(game({alpha1, beta2, eliminatedBot3, delta4}, false)));
+    CHECK_FALSE(isBotToBotGame(game({alpha1, beta2, eliminatedBot3, eliminatedHuman4}, false)));
+    CHECK_FALSE(isBotToBotGame(game({alpha1, emptySeat2, eliminatedBot3, human2}, false)));
+    // Seat classification ignores clock & room flags
+    GameViewData untimedBots = game({alpha1, beta2}, false);
+    untimedBots.timeControlEnabled = false;
+    CHECK_TRUE(isBotToBotGame(untimedBots));
+
+    // 4. isMaxEffortTimedGame per mode
+    TimedClockBudgetPolicy pol;
+    pol.timedTimeBudgetMaxMs = 20000;
+    pol.tournamentTimedTimeBudgetMaxMs = 35000;
+    const GameViewData casualHuman = game({human1, beta2}, false);
+    const GameViewData casualBots = game({alpha1, beta2}, false);
+    const GameViewData tourneyHuman = game({human1, beta2}, true);
+    GameViewData untimedTourneyBots = game({alpha1, beta2}, true);
+    untimedTourneyBots.timeControlEnabled = false;
+
+    CHECK_TRUE(pol.timedMaxEffortMode == TimedMaxEffortMode::Auto);
+    CHECK_FALSE(isMaxEffortTimedGame(pol, casualHuman));
+    CHECK_TRUE(isMaxEffortTimedGame(pol, casualBots));
+    CHECK_TRUE(isMaxEffortTimedGame(pol, tourneyHuman));
+    CHECK_FALSE(isMaxEffortTimedGame(pol, untimedTourneyBots));
+
+    TimedClockBudgetPolicy polAlways = pol;
+    polAlways.timedMaxEffortMode = TimedMaxEffortMode::Always;
+    CHECK_TRUE(isMaxEffortTimedGame(polAlways, casualHuman));
+    CHECK_TRUE(isMaxEffortTimedGame(polAlways, game({}, false)));
+    CHECK_FALSE(isMaxEffortTimedGame(polAlways, untimedTourneyBots));
+
+    TimedClockBudgetPolicy polNever = pol;
+    polNever.timedMaxEffortMode = TimedMaxEffortMode::Never;
+    CHECK_FALSE(isMaxEffortTimedGame(polNever, casualBots));
+    CHECK_FALSE(isMaxEffortTimedGame(polNever, tourneyHuman));
+
+    // 5. effectiveTimedTimeBudgetMaxMs: bool overload stays source-compatible with
+    //    isTournamentRoom callers; game overload routes through isMaxEffortTimedGame.
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(pol, casualHuman.isTournamentRoom));
+    CHECK_EQUAL(35000, effectiveTimedTimeBudgetMaxMs(pol, tourneyHuman.isTournamentRoom));
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(pol, casualHuman));
+    CHECK_EQUAL(35000, effectiveTimedTimeBudgetMaxMs(pol, casualBots));
+    CHECK_EQUAL(35000, effectiveTimedTimeBudgetMaxMs(pol, tourneyHuman));
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(polNever, casualBots));
+    CHECK_EQUAL(35000, effectiveTimedTimeBudgetMaxMs(polAlways, casualHuman));
+
+    TimedClockBudgetPolicy polUncapped = pol;
+    polUncapped.tournamentTimedTimeBudgetMaxMs = -1;
+    CHECK_EQUAL(kMaxSafeTimedBudgetMs, effectiveTimedTimeBudgetMaxMs(polUncapped, true));
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(polUncapped, false));
+    CHECK_EQUAL(kMaxSafeTimedBudgetMs, effectiveTimedTimeBudgetMaxMs(polUncapped, casualBots));
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(polUncapped, casualHuman));
+
+    TimedClockBudgetPolicy polInherit = pol;
+    polInherit.tournamentTimedTimeBudgetMaxMs = 0;
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(polInherit, true));
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(polInherit, casualBots));
+    // A raw un-normalized fault value assigned programmatically never acts as a cap
+    TimedClockBudgetPolicy polRawFault = pol;
+    polRawFault.tournamentTimedTimeBudgetMaxMs = -500;
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(polRawFault, true));
+    CHECK_EQUAL(20000, effectiveTimedTimeBudgetMaxMs(polRawFault, casualBots));
+    std::map<std::string, std::string> serRawFault;
+    serializeTimedClockPolicyToMap(polRawFault, serRawFault);
+    CHECK_EQUAL("0", serRawFault["tournament_timed_time_budget_max_ms"]);
+
+    // 6. effectiveTimedSoftStop: off in max-effort and untimed games, on vs humans in casual rooms
+    CHECK_TRUE(effectiveTimedSoftStop(pol, casualHuman));
+    CHECK_FALSE(effectiveTimedSoftStop(pol, casualBots));
+    CHECK_FALSE(effectiveTimedSoftStop(pol, tourneyHuman));
+    CHECK_FALSE(effectiveTimedSoftStop(pol, untimedTourneyBots));
+    CHECK_FALSE(effectiveTimedSoftStop(polAlways, casualHuman));
+    CHECK_TRUE(effectiveTimedSoftStop(polNever, casualBots));
+    CHECK_TRUE(effectiveTimedSoftStop(polNever, tourneyHuman));
+    TimedClockBudgetPolicy polNoSoft = pol;
+    polNoSoft.timedSoftStop = false;
+    CHECK_FALSE(effectiveTimedSoftStop(polNoSoft, casualHuman));
+
+    // 7. Config-store parsing of the mode key
+    OctiBotConfigStore cfg;
+    TimedClockBudgetPolicy fromCfg;
+    applyConfigToTimedClockPolicy(cfg, fromCfg);
+    CHECK_TRUE(fromCfg.timedMaxEffortMode == TimedMaxEffortMode::Auto);
+    cfg.set("timed_max_effort_mode", " NEVER ");
+    applyConfigToTimedClockPolicy(cfg, fromCfg);
+    CHECK_TRUE(fromCfg.timedMaxEffortMode == TimedMaxEffortMode::Never);
+    cfg.set("timed_max_effort_mode", "sometimes");
+    applyConfigToTimedClockPolicy(cfg, fromCfg);
+    CHECK_TRUE(fromCfg.timedMaxEffortMode == TimedMaxEffortMode::Auto);
+    std::map<std::string, std::string> serCfg;
+    serializeTimedClockPolicyToMap(fromCfg, serCfg);
+    CHECK_EQUAL(17u, serCfg.size());
+    CHECK_EQUAL("auto", serCfg["timed_max_effort_mode"]);
+}
+
+TEST(OctiBotClockAndTournamentTest, RapidCheckMaxEffortModeSeatsSentinelAndHardCeilingInvariants) {
+    bool passed = rc::check(
+        "max-effort mode, seat occupancy, -1 sentinel and hard-ceiling budget invariants",
+        []() {
+            const int modeIdx = *rc::gen::inRange(0, 3);
+            const TimedMaxEffortMode mode = static_cast<TimedMaxEffortMode>(modeIdx);
+            const int tourneyKind = *rc::gen::inRange(0, 4);
+            int rawTourney = 0;
+            if (tourneyKind == 0) {
+                rawTourney = *rc::gen::inRange(-500, 0);
+            } else if (tourneyKind == 1) {
+                rawTourney = 0;
+            } else if (tourneyKind == 2) {
+                rawTourney = -1;
+            } else {
+                rawTourney = *rc::gen::inRange(250, 120001);
+            }
+            const int minMs = *rc::gen::inRange(100, 2000);
+            const int maxMs = *rc::gen::inRange(minMs, 90000);
+            const bool autoPace = *rc::gen::arbitrary<bool>();
+            const bool softStop = *rc::gen::arbitrary<bool>();
+
+            OctiBotConfigStore cfg;
+            cfg.set("timed_max_effort_mode", timedMaxEffortModeToString(mode));
+            cfg.set("tournament_timed_time_budget_max_ms", std::to_string(rawTourney));
+            cfg.set("timed_time_budget_min_ms", std::to_string(minMs));
+            cfg.set("timed_time_budget_max_ms", std::to_string(maxMs));
+            cfg.set("timed_auto_pace", autoPace ? "true" : "false");
+            cfg.set("timed_soft_stop", softStop ? "true" : "false");
+            TimedClockBudgetPolicy pol;
+            applyConfigToTimedClockPolicy(cfg, pol);
+
+            const int expectedNorm = (rawTourney == -1) ? -1 : ((rawTourney > 0) ? rawTourney : 0);
+            RC_ASSERT(pol.timedMaxEffortMode == mode);
+            RC_ASSERT(pol.tournamentTimedTimeBudgetMaxMs == expectedNorm);
+
+            GameViewData g;
+            static const char *kModes[] = {"2P", "4P", "OFK"};
+            g.mode = kModes[*rc::gen::inRange(0, 3)];
+            g.bases = (*rc::gen::arbitrary<bool>()) ? 3 : 1;
+            g.timeControlEnabled = *rc::gen::arbitrary<bool>();
+            g.isTournamentRoom = *rc::gen::arbitrary<bool>();
+            g.initialMs = static_cast<std::int64_t>(*rc::gen::inRange(60000, 3600001));
+            g.incrementMs = static_cast<std::int64_t>(*rc::gen::inRange(0, 30001));
+
+            const int seatCount = *rc::gen::inRange(0, 5);
+            int occupied = 0;
+            bool anyHuman = false;
+            for (int i = 0; i < seatCount; ++i) {
+                const int kind = *rc::gen::inRange(0, 4);
+                GameSeatInfo s;
+                s.seat = i + 1;
+                s.eliminated = *rc::gen::arbitrary<bool>();
+                if (kind == 1) {
+                    s.handle = "human_" + std::to_string(i);
+                    s.playerUuid = "p-" + std::to_string(i);
+                    ++occupied;
+                    anyHuman = true;
+                } else if (kind == 2) {
+                    s.handle = "bot_" + std::to_string(i);
+                    s.isRobot = true;
+                    ++occupied;
+                } else if (kind == 3) {
+                    s.handle = "bot_" + std::to_string(i);
+                    s.robotUuid = "r-" + std::to_string(i);
+                    ++occupied;
+                }
+                g.seats.push_back(s);
+            }
+            const bool expectedB2B = !anyHuman && occupied >= 2;
+            RC_ASSERT(isBotToBotGame(g) == expectedB2B);
+
+            bool expectedMax = false;
+            if (g.timeControlEnabled) {
+                if (mode == TimedMaxEffortMode::Always) {
+                    expectedMax = true;
+                } else if (mode == TimedMaxEffortMode::Auto) {
+                    expectedMax = g.isTournamentRoom || expectedB2B;
+                }
+            }
+            RC_ASSERT(isMaxEffortTimedGame(pol, g) == expectedMax);
+            RC_ASSERT(effectiveTimedSoftStop(pol, g) ==
+                      (g.timeControlEnabled && softStop && !expectedMax));
+
+            int expectedCap = maxMs;
+            if (expectedMax && expectedNorm == -1) {
+                expectedCap = kMaxSafeTimedBudgetMs;
+            } else if (expectedMax && expectedNorm > 0) {
+                expectedCap = expectedNorm;
+            }
+            RC_ASSERT(effectiveTimedTimeBudgetMaxMs(pol, g) == expectedCap);
+
+            const int configuredBaseMs = *rc::gen::inRange(100, 60001);
+            const int ply = *rc::gen::inRange(0, 200);
+            const int extraStopMs = *rc::gen::inRange(0, 2001);
+            const std::int64_t remMs =
+                static_cast<std::int64_t>(*rc::gen::inRange(-500, 3600001));
+            const auto bd = computeClockManagedMoveBudget(
+                pol, configuredBaseMs, g, remMs, ply, extraStopMs);
+
+            RC_ASSERT(bd.allocatedBudgetMs >= 1);
+            RC_ASSERT(bd.allocatedBudgetMs <= bd.hardClockCeilingMs);
+            if (!g.timeControlEnabled) {
+                RC_ASSERT(bd.allocatedBudgetMs == configuredBaseMs);
+            } else if (bd.inEmergencyTimeTrouble) {
+                RC_ASSERT(bd.allocatedBudgetMs >= 50);
+            } else {
+                RC_ASSERT(static_cast<std::int64_t>(bd.allocatedBudgetMs) <= bd.usableClockMs);
+                if (bd.usableClockMs >= 50) {
+                    RC_ASSERT(bd.allocatedBudgetMs >= 50);
+                }
+                const std::int64_t softCap = std::max<std::int64_t>(
+                    minMs, autoPace ? static_cast<std::int64_t>(expectedCap) : configuredBaseMs);
+                RC_ASSERT(static_cast<std::int64_t>(bd.allocatedBudgetMs) <= softCap);
+            }
+
+            // Compare against the same policy pinned to casual (never) mode
+            TimedClockBudgetPolicy polCasual = pol;
+            polCasual.timedMaxEffortMode = TimedMaxEffortMode::Never;
+            const auto bdCasual = computeClockManagedMoveBudget(
+                polCasual, configuredBaseMs, g, remMs, ply, extraStopMs);
+            RC_ASSERT(bd.hardClockCeilingMs == bdCasual.hardClockCeilingMs);
+            if (!expectedMax) {
+                RC_ASSERT(bd.allocatedBudgetMs == bdCasual.allocatedBudgetMs);
+            } else if (expectedNorm == -1) {
+                RC_ASSERT(bd.allocatedBudgetMs >= bdCasual.allocatedBudgetMs);
+            }
+        });
+    CHECK_TRUE(passed);
+}
+
+namespace {
+
 class CountingConfigAgent : public StockAlphaBetaAgent {
 public:
     explicit CountingConfigAgent(const OctiBotConfigStore &cfg)
@@ -3662,10 +4204,11 @@ TEST(OctiBotPolicyAndOverrideClockTest, ProportionalThirteenVariantAndZeroIncClo
     CHECK_EQUAL(64, pol.timedEndgameMinPly);
     CHECK_EQUAL(135, pol.timedNoIncHorizonScalePct);
 
-    // Serialize & parse round-trip of all 16 keys
+    // Serialize & parse round-trip of all 17 keys
     std::map<std::string, std::string> serialized;
     serializeTimedClockPolicyToMap(pol, serialized);
-    CHECK_EQUAL(16u, serialized.size());
+    CHECK_EQUAL(17u, serialized.size());
+    CHECK_EQUAL("auto", serialized["timed_max_effort_mode"]);
     CHECK_EQUAL("true", serialized["timed_variant_aware"]);
     CHECK_EQUAL("true", serialized["timed_soft_stop"]);
     CHECK_EQUAL("0", serialized["tournament_timed_time_budget_max_ms"]);
@@ -4699,6 +5242,177 @@ TEST(OctiBotPolicyAndOverrideClockTest, PolicyOnlyHotReloadIsolationAndMixedKeyR
     };
     CHECK_TRUE_TEXT(runner.applyConfigUpdates(mixedUpdates, false, err), err.c_str());
     CHECK_EQUAL(baselineCalls + 3, agent->configureCalls.load());
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, TimedMaxEffortModeRuntimeValidationCanonicalStorageAndClockSummary) {
+    OctiBotConfigStore store;
+    std::string err;
+    CHECK_TRUE(store.parseString(
+        "server_host = 127.0.0.1\n"
+        "[mode_bot]\n"
+        "robot_name = mode_bot\n"
+        "time_budget_ms = 20000\n"
+        "timed_time_budget_max_ms = 20000\n"
+        "tournament_timed_time_budget_max_ms = 35000\n"
+        "max_search_depth = 1\n"
+        "use_opening_book = false\n",
+        err));
+    OctiBotConfigStore resolved = store.resolveProfile("mode_bot");
+    auto agentUPtr = std::make_unique<CountingConfigAgent>(resolved);
+    CountingConfigAgent *agent = agentUPtr.get();
+    OctiBotRunner runner(std::move(agentUPtr), resolved);
+
+    auto effVal = [&runner](const std::string &k) -> std::string {
+        const auto eff = runner.buildEffectiveConfigMap();
+        auto it = eff.find(k);
+        return (it != eff.end()) ? it->second : std::string("<missing>");
+    };
+
+    // 1. Default mode is exported as canonical "auto"
+    CHECK_EQUAL("auto", effVal("timed_max_effort_mode"));
+    CHECK_EQUAL("35000", effVal("tournament_timed_time_budget_max_ms"));
+    std::string clockReply;
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@mode_bot clock", clockReply));
+    CHECK_TRUE_TEXT(clockReply.find(" | soft_stop=on | max_effort=auto | budget=") != std::string::npos,
+                    clockReply.c_str());
+    CHECK_TRUE_TEXT(clockReply.find(" | tourney_max=35000ms") != std::string::npos, clockReply.c_str());
+
+    // 2. Case-insensitive equivalent of the effective value does not bloat [mode_bot] and is stored canonically
+    CHECK_TRUE_TEXT(runner.applyConfigUpdates({{"timed_max_effort_mode", "AUTO"}}, false, err), err.c_str());
+    CHECK_FALSE(runner.config().hasProfileKey("mode_bot", "timed_max_effort_mode"));
+    CHECK_EQUAL("auto", runner.config().getString("timed_max_effort_mode", "<missing>"));
+    CHECK_EQUAL("auto", effVal("timed_max_effort_mode"));
+
+    // 3. Fault: invalid modes are rejected atomically (no partial mutation, no agent reconfigure)
+    const int callsBeforeInvalid = agent->configureCalls.load();
+    err.clear();
+    CHECK_FALSE(runner.applyConfigUpdates(
+        {{"timed_soft_stop", "false"}, {"timed_max_effort_mode", "bogus"}}, false, err));
+    CHECK_EQUAL("Invalid timed_max_effort_mode 'bogus'; must be one of auto, always, never.", err);
+    CHECK_EQUAL(callsBeforeInvalid, agent->configureCalls.load());
+    CHECK_EQUAL("true", effVal("timed_soft_stop"));
+    CHECK_EQUAL("auto", effVal("timed_max_effort_mode"));
+    CHECK_EQUAL("auto", runner.config().getString("timed_max_effort_mode", "<missing>"));
+    CHECK_TRUE(agent->timedClockPolicy().timedSoftStop);
+    err.clear();
+    CHECK_FALSE(runner.applyConfigUpdates({{"timed_max_effort_mode", ""}}, false, err));
+    CHECK_EQUAL("Invalid timed_max_effort_mode ''; must be one of auto, always, never.", err);
+    CHECK_EQUAL(callsBeforeInvalid, agent->configureCalls.load());
+    CHECK_EQUAL("auto", effVal("timed_max_effort_mode"));
+
+    // 4. " Always " is accepted, canonicalized to "always", recorded on [mode_bot], and reaches the agent
+    CHECK_TRUE_TEXT(runner.applyConfigUpdates({{"timed_max_effort_mode", " Always "}}, false, err), err.c_str());
+    CHECK_EQUAL(callsBeforeInvalid + 1, agent->configureCalls.load());
+    CHECK_TRUE(runner.config().hasProfileKey("mode_bot", "timed_max_effort_mode"));
+    CHECK_EQUAL("always", runner.config().getString("timed_max_effort_mode", "<missing>"));
+    CHECK_EQUAL("always", effVal("timed_max_effort_mode"));
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@mode_bot clock", clockReply));
+    CHECK_TRUE_TEXT(clockReply.find(" | max_effort=always") != std::string::npos, clockReply.c_str());
+
+    OctiBoard board(GAME_MODE_2);
+    board.getGame()->start(PLAYER_A);
+    GameSeatInfo humanSeat;
+    humanSeat.seat = 1;
+    humanSeat.handle = "alice";
+    humanSeat.playerUuid = "p-alice";
+    GameSeatInfo botSeat;
+    botSeat.seat = 2;
+    botSeat.handle = "mode_bot";
+    botSeat.playerUuid = "p-mode";
+    botSeat.isRobot = true;
+    GameSeatInfo otherBotSeat;
+    otherBotSeat.seat = 1;
+    otherBotSeat.handle = "bot_beta";
+    otherBotSeat.playerUuid = "p-beta";
+    otherBotSeat.robotUuid = "r-beta";
+    GameViewData humanGame;
+    humanGame.mode = "2P";
+    humanGame.bases = 3;
+    humanGame.timeControlEnabled = true;
+    humanGame.initialMs = 1200000;
+    humanGame.incrementMs = 20000;
+    humanGame.plyCount = 20;
+    humanGame.seats = {humanSeat, botSeat};
+    GameViewData botGame = humanGame;
+    botGame.seats = {otherBotSeat, botSeat};
+    BotMoveTelemetry tel;
+
+    // always: casual human opponent receives the max-effort cap with soft-stop suppressed
+    CHECK_FALSE(agent->computeMove(board, humanGame, 2, 1200000, &tel).empty());
+    CHECK_EQUAL(35000, agent->engine().tuningProfile().timeBudgetMs);
+    CHECK_FALSE(agent->engine().tuningProfile().timedSoftStop);
+
+    // never: bot-to-bot stays casual with soft-stop on
+    CHECK_TRUE_TEXT(runner.applyConfigUpdates({{"timed_max_effort_mode", "never"}}, false, err), err.c_str());
+    CHECK_EQUAL("never", effVal("timed_max_effort_mode"));
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@mode_bot clock", clockReply));
+    CHECK_TRUE_TEXT(clockReply.find(" | max_effort=never") != std::string::npos, clockReply.c_str());
+    CHECK_FALSE(agent->computeMove(board, botGame, 2, 1200000, &tel).empty());
+    CHECK_EQUAL(20000, agent->engine().tuningProfile().timeBudgetMs);
+    CHECK_TRUE(agent->engine().tuningProfile().timedSoftStop);
+
+    // auto: bot-to-bot (robotUuid-only opponent) unlocks the max-effort cap
+    CHECK_TRUE_TEXT(runner.applyConfigUpdates({{"timed_max_effort_mode", "auto"}}, false, err), err.c_str());
+    CHECK_FALSE(agent->computeMove(board, botGame, 2, 1200000, &tel).empty());
+    CHECK_EQUAL(35000, agent->engine().tuningProfile().timeBudgetMs);
+    CHECK_FALSE(agent->engine().tuningProfile().timedSoftStop);
+    CHECK_FALSE(agent->computeMove(board, humanGame, 2, 1200000, &tel).empty());
+    CHECK_EQUAL(20000, agent->engine().tuningProfile().timeBudgetMs);
+    CHECK_TRUE(agent->engine().tuningProfile().timedSoftStop);
+
+    // 5. -1 uncapped sentinel round-trips and is summarized as tourney_max=uncapped
+    CHECK_TRUE_TEXT(
+        runner.applyConfigUpdates({{"tournament_timed_time_budget_max_ms", "-1"}}, false, err), err.c_str());
+    CHECK_EQUAL("-1", effVal("tournament_timed_time_budget_max_ms"));
+    CHECK_EQUAL(-1, agent->timedClockPolicy().tournamentTimedTimeBudgetMaxMs);
+    CHECK_EQUAL(-1, runner.policyEngine().timedClockPolicy().tournamentTimedTimeBudgetMaxMs);
+    CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@mode_bot clock", clockReply));
+    CHECK_TRUE_TEXT(clockReply.find(" | tourney_max=uncapped") != std::string::npos, clockReply.c_str());
+    CHECK_TRUE_TEXT(clockReply.find("tourney_max=-1") == std::string::npos, clockReply.c_str());
+
+    // 6. Fault: -2 and INT_MIN normalize to 0 and omit tourney_max from the clock summary
+    const char *faultValues[] = {"-2", "-2147483648"};
+    for (const char *raw : faultValues) {
+        CHECK_TRUE_TEXT(
+            runner.applyConfigUpdates({{"tournament_timed_time_budget_max_ms", raw}}, false, err), err.c_str());
+        CHECK_EQUAL_TEXT("0", effVal("tournament_timed_time_budget_max_ms"), raw);
+        CHECK_EQUAL_TEXT(0, agent->timedClockPolicy().tournamentTimedTimeBudgetMaxMs, raw);
+        CHECK_TRUE(runner.tryHandleReadOnlyChatCommand(false, "", "alice", false, "@mode_bot clock", clockReply));
+        CHECK_TRUE_TEXT(clockReply.find("tourney_max=") == std::string::npos, clockReply.c_str());
+    }
+}
+
+TEST(OctiBotPolicyAndOverrideClockTest, TimedMaxEffortModeRunnerAgentAndPolicyEngineFieldsStayInSync) {
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("timed_max_effort_mode"));
+    CHECK_TRUE(OctiBotRunner::configKeysRequireAgentReconfigure({{"timed_max_effort_mode", "auto"}}));
+
+    OctiBotConfigStore cfg;
+    cfg.set("robot_name", "sync_bot");
+    auto agentPtr = std::make_unique<CountingConfigAgent>(cfg);
+    CountingConfigAgent *agent = agentPtr.get();
+    OctiBotRunner runner(std::move(agentPtr), cfg);
+    std::string err;
+
+    STRCMP_EQUAL("auto", timedMaxEffortModeToString(agent->timedClockPolicy().timedMaxEffortMode));
+    STRCMP_EQUAL("auto", timedMaxEffortModeToString(runner.policyEngine().timedClockPolicy().timedMaxEffortMode));
+
+    CHECK_TRUE_TEXT(runner.applyConfigUpdates({{"timed_max_effort_mode", "NEVER"}}, false, err), err.c_str());
+    STRCMP_EQUAL("never", timedMaxEffortModeToString(agent->timedClockPolicy().timedMaxEffortMode));
+    STRCMP_EQUAL("never", timedMaxEffortModeToString(runner.policyEngine().timedClockPolicy().timedMaxEffortMode));
+    CHECK_EQUAL("never", runner.config().getString("timed_max_effort_mode", "<missing>"));
+
+    const int callsBeforeInvalid = agent->configureCalls.load();
+    CHECK_FALSE(runner.applyConfigUpdates({{"timed_max_effort_mode", "max"}}, false, err));
+    CHECK_EQUAL("Invalid timed_max_effort_mode 'max'; must be one of auto, always, never.", err);
+    CHECK_EQUAL(callsBeforeInvalid, agent->configureCalls.load());
+    STRCMP_EQUAL("never", timedMaxEffortModeToString(agent->timedClockPolicy().timedMaxEffortMode));
+    STRCMP_EQUAL("never", timedMaxEffortModeToString(runner.policyEngine().timedClockPolicy().timedMaxEffortMode));
+    CHECK_EQUAL("never", runner.config().getString("timed_max_effort_mode", "<missing>"));
+
+    CHECK_TRUE_TEXT(runner.applyConfigUpdates({{"timed_max_effort_mode", "always"}}, false, err), err.c_str());
+    CHECK_EQUAL(callsBeforeInvalid + 1, agent->configureCalls.load());
+    STRCMP_EQUAL("always", timedMaxEffortModeToString(agent->timedClockPolicy().timedMaxEffortMode));
+    STRCMP_EQUAL("always", timedMaxEffortModeToString(runner.policyEngine().timedClockPolicy().timedMaxEffortMode));
 }
 
 TEST(OctiBotPolicyAndOverrideClockTest, MatchOverrideTimedValidationImmediateQueuedAndExpiryLoopback) {

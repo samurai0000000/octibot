@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <sstream>
 #include <utility>
@@ -487,6 +488,112 @@ MatchmakingRequest OctiBotPolicyEngine::buildMatchmakingRequest() const {
     return req;
 }
 
+namespace {
+
+// Allocation-free helpers so the noexcept clock helpers below cannot throw.
+void trimmedBounds(const std::string &s, std::size_t &begin, std::size_t &end) noexcept {
+    begin = 0;
+    end = s.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(s[begin]))) {
+        ++begin;
+    }
+    while (end > begin && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        --end;
+    }
+}
+
+bool isBlank(const std::string &s) noexcept {
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    trimmedBounds(s, begin, end);
+    return begin == end;
+}
+
+// Case-insensitive comparison of the trimmed s against a lowercase token.
+bool trimmedEqualsLowerToken(const std::string &s, const char *lowerToken) noexcept {
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    trimmedBounds(s, begin, end);
+    const std::size_t len = std::strlen(lowerToken);
+    if (end - begin != len) {
+        return false;
+    }
+    for (std::size_t i = 0; i < len; ++i) {
+        const int c = std::tolower(static_cast<unsigned char>(s[begin + i]));
+        if (c != static_cast<unsigned char>(lowerToken[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+const char *timedMaxEffortModeToString(TimedMaxEffortMode mode) noexcept {
+    switch (mode) {
+    case TimedMaxEffortMode::Always:
+        return "always";
+    case TimedMaxEffortMode::Never:
+        return "never";
+    case TimedMaxEffortMode::Auto:
+        break;
+    }
+    return "auto";
+}
+
+bool parseTimedMaxEffortMode(const std::string &raw,
+                             TimedMaxEffortMode &outMode) noexcept {
+    if (trimmedEqualsLowerToken(raw, "auto")) {
+        outMode = TimedMaxEffortMode::Auto;
+        return true;
+    }
+    if (trimmedEqualsLowerToken(raw, "always")) {
+        outMode = TimedMaxEffortMode::Always;
+        return true;
+    }
+    if (trimmedEqualsLowerToken(raw, "never")) {
+        outMode = TimedMaxEffortMode::Never;
+        return true;
+    }
+    return false;
+}
+
+bool isBotToBotGame(const GameViewData &game) noexcept {
+    int occupiedCount = 0;
+    for (const auto &s : game.seats) {
+        const bool hasHandle =
+            !isBlank(s.handle) && !trimmedEqualsLowerToken(s.handle, "(empty)");
+        const bool hasPlayerUuid = !isBlank(s.playerUuid);
+        const bool hasRobotUuid = !isBlank(s.robotUuid);
+        const bool occupied = hasHandle || hasPlayerUuid || hasRobotUuid || s.isRobot;
+        if (!occupied) {
+            continue;
+        }
+        ++occupiedCount;
+        const bool seatIsRobot = s.isRobot || hasRobotUuid;
+        if (!seatIsRobot) {
+            return false;
+        }
+    }
+    return occupiedCount >= 2;
+}
+
+bool isMaxEffortTimedGame(const TimedClockBudgetPolicy &policy,
+                          const GameViewData &game) noexcept {
+    if (!game.timeControlEnabled) {
+        return false;
+    }
+    switch (policy.timedMaxEffortMode) {
+    case TimedMaxEffortMode::Always:
+        return true;
+    case TimedMaxEffortMode::Never:
+        return false;
+    case TimedMaxEffortMode::Auto:
+        break;
+    }
+    return game.isTournamentRoom || isBotToBotGame(game);
+}
+
 void applyConfigToTimedClockPolicy(const OctiBotConfigStore &config,
                                    TimedClockBudgetPolicy &policy) {
     policy.timedAutoPace =
@@ -495,14 +602,20 @@ void applyConfigToTimedClockPolicy(const OctiBotConfigStore &config,
         config.getBool("timed_variant_aware", policy.timedVariantAware);
     policy.timedSoftStop =
         config.getBool("timed_soft_stop", policy.timedSoftStop);
+    if (config.hasKey("timed_max_effort_mode")) {
+        TimedMaxEffortMode parsedMode = TimedMaxEffortMode::Auto;
+        policy.timedMaxEffortMode =
+            parseTimedMaxEffortMode(config.getString("timed_max_effort_mode"), parsedMode)
+                ? parsedMode
+                : TimedMaxEffortMode::Auto;
+    }
     policy.timedTimeBudgetMinMs =
         config.getInt("timed_time_budget_min_ms", policy.timedTimeBudgetMinMs);
     policy.timedTimeBudgetMaxMs =
         config.getInt("timed_time_budget_max_ms", policy.timedTimeBudgetMaxMs);
-    const int rawTourneyMax = config.getInt(
-        "tournament_timed_time_budget_max_ms",
-        policy.tournamentTimedTimeBudgetMaxMs);
-    policy.tournamentTimedTimeBudgetMaxMs = (rawTourneyMax > 0) ? rawTourneyMax : 0;
+    policy.tournamentTimedTimeBudgetMaxMs = normalizeTournamentTimedBudgetMaxMs(
+        config.getInt("tournament_timed_time_budget_max_ms",
+                      policy.tournamentTimedTimeBudgetMaxMs));
     policy.clockSafetyMarginMs =
         config.getInt("clock_safety_margin_ms", policy.clockSafetyMarginMs);
     policy.timedOpeningTaperMaxPly =
@@ -530,10 +643,11 @@ void serializeTimedClockPolicyToMap(const TimedClockBudgetPolicy &policy,
     out["timed_auto_pace"] = policy.timedAutoPace ? "true" : "false";
     out["timed_variant_aware"] = policy.timedVariantAware ? "true" : "false";
     out["timed_soft_stop"] = policy.timedSoftStop ? "true" : "false";
+    out["timed_max_effort_mode"] = timedMaxEffortModeToString(policy.timedMaxEffortMode);
     out["timed_time_budget_min_ms"] = std::to_string(policy.timedTimeBudgetMinMs);
     out["timed_time_budget_max_ms"] = std::to_string(policy.timedTimeBudgetMaxMs);
     out["tournament_timed_time_budget_max_ms"] =
-        std::to_string(std::max(0, policy.tournamentTimedTimeBudgetMaxMs));
+        std::to_string(normalizeTournamentTimedBudgetMaxMs(policy.tournamentTimedTimeBudgetMaxMs));
     out["clock_safety_margin_ms"] = std::to_string(policy.clockSafetyMarginMs);
     out["timed_opening_taper_max_ply"] = std::to_string(policy.timedOpeningTaperMaxPly);
     out["timed_opening_taper_pct"] = std::to_string(policy.timedOpeningTaperPct);
@@ -717,7 +831,7 @@ TimedMoveBudgetBreakdown computeClockManagedMoveBudget(
         std::clamp<std::int64_t>(policy.timedTimeBudgetMinMs, 10, 36000000LL);
     const std::int64_t configuredMaxMs = policy.timedAutoPace
         ? std::clamp<std::int64_t>(
-              effectiveTimedTimeBudgetMaxMs(policy, game.isTournamentRoom),
+              effectiveTimedTimeBudgetMaxMs(policy, game),
               10,
               36000000LL)
         : static_cast<std::int64_t>(safeUntimedMs);

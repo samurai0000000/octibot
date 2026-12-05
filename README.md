@@ -1,6 +1,6 @@
 # OCTIBOT - AI Robot Starter Toolkit & SDK for OCTI
 
-**Version: 1.11.0**
+**Version: 1.12.0**
 
 Copyright (C) 2026, Charles Chiou
 
@@ -15,7 +15,7 @@ Copyright (C) 2026, Charles Chiou
 | **[Linux Setup & Build Guide (`doc/SETUP_LINUX.md`)](doc/SETUP_LINUX.md)** | Step-by-step installation of prerequisite packages on **Ubuntu 24.04 LTS**, compiling `octibot`, configuring `~/.config/octibot/tokens.conf` & `octibot.conf`, and connecting to `octi.selfso.com`. |
 | **[Windows Setup & Build Guide (`doc/SETUP_WINDOWS.md`)](doc/SETUP_WINDOWS.md)** | Native **Windows 10/11** build guide with Visual Studio (MSVC) & CMake, configuring `%APPDATA%\OCTIBOT\tokens.conf` & `octibot.conf`, and running `octibot.exe`. |
 | **[Algorithm Authoring & Porting Guide (`doc/WRITING_BOTS.md`)](doc/WRITING_BOTS.md)** | Deep technical guide on writing custom `OctiBotAgent` subclasses, fast `captureSnapshot`/`restoreSnapshot` tree search, emitting search telemetry in table chat, and porting Python/Rust/ONNX engines. |
-| **[Time Management & Clock Pacing Guide (`doc/TIME_MANAGEMENT.md`)](doc/TIME_MANAGEMENT.md)** | Complete 15-key `octibot.conf` timed-clock reference, proportional 13-variant pacing matrix, zero-increment horizon scaling, `timed_soft_stop`, worked move-time tables, and profile presets. |
+| **[Time Management & Clock Pacing Guide (`doc/TIME_MANAGEMENT.md`)](doc/TIME_MANAGEMENT.md)** | Complete 17-key `octibot.conf` timed-clock reference, proportional 13-variant pacing matrix, zero-increment horizon scaling, `timed_soft_stop`, `timed_max_effort_mode` (tournament + bot-to-bot max-effort budgets), worked move-time tables, and profile presets. |
 | **[Chat Commands & Version Query Protocol (`doc/CHAT_COMMANDS.md`)](doc/CHAT_COMMANDS.md)** | Built-in read-only lobby/game chat commands (`version`, `ping`, `uptime`, `policy`, `clock`, `help`), compiled-in version format, tournament/mute rules, and `OctiBotAgent::versionString()` customization. |
 | **[Robot Wire Protocol Specification (`doc/ROBOT_PROTOCOL.md`)](doc/ROBOT_PROTOCOL.md)** | Complete REST + Server-Sent Events (SSE) protocol specification (`X-Octi-Robot-Lease`, `octi_bot_` tokens, move telemetry, and Human-Only Elo protection). |
 | **[Bring Your 'Bot! Onboarding Portal (`https://octi.selfso.com/robots/`)](https://octi.selfso.com/robots/)** | Visual walkthrough of robot registration, token generation, win/loss statistics, and live table chat search state broadcasting. |

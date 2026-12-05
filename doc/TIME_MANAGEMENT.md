@@ -15,23 +15,24 @@ This guide explains how the `octibot` SDK paces search budgets across untimed ga
   - `timed_soft_stop` is **never** activated (`BotTuningProfile::timedSoftStop = false`), preserving 100% deterministic behavior for benchmarks, unit tests, and fixed-budget untimed play.
 - **Timed Games (`time_control.enabled = true`)**:
   - `OctiBotRunner` calculates `effectiveRemainingClockMs` via `computeEffectiveRemainingClockMs()`, compensating for local snapshot fetch latency without double-counting server-side `turnElapsedMs`.
-  - `computeClockManagedMoveBudget()` computes a per-move soft target (`allocatedBudgetMs`) and a hard sudden-death ceiling (`hardClockCeilingMs`) using the **16 global `timed_*` / `tournament_timed_time_budget_max_ms` / `clock_safety_margin_ms` keys** from `octibot.conf`, applying a **post-cap quadratic opening ramp** across `0 <= currentPly < openingMaxPly` so both sudden-death and Fischer-increment games conserve clock cleanly during routine setup moves.
-  - When `timed_soft_stop = true` (default), `StockAlphaBetaAgent` attaches a turn-scoped `OctiBotTurnClockAdvisor` via `OctiBotEngine::chooseMove(..., SearchIterationCallback)`, enabling opening fast-exit (`opening_stable`), empirical-branching-factor (EBF) next-iteration stopping (`ebf_next_iter_unlikely`), and stable-PV easy-move exits (`stable_pv`)—banking unused clock for sharper middlegame and endgame positions while custom agents can also extend live Lazy SMP deadlines in-place (`EXTEND_BUDGET` via `sharedDeadlineMs`).
+  - `computeClockManagedMoveBudget()` computes a per-move soft target (`allocatedBudgetMs`) and a hard sudden-death ceiling (`hardClockCeilingMs`) using the **17 global `timed_*` / `timed_max_effort_mode` / `tournament_timed_time_budget_max_ms` / `clock_safety_margin_ms` keys** from `octibot.conf`, applying a **post-cap quadratic opening ramp** across `0 <= currentPly < openingMaxPly` so both sudden-death and Fischer-increment games conserve clock cleanly during routine setup moves.
+  - When `timed_soft_stop = true` (default) and the game is not a max-effort timed game (see Section 2.1), `StockAlphaBetaAgent` attaches a turn-scoped `OctiBotTurnClockAdvisor` via `OctiBotEngine::chooseMove(..., SearchIterationCallback)`, enabling opening fast-exit (`opening_stable`), empirical-branching-factor (EBF) next-iteration stopping (`ebf_next_iter_unlikely`), and stable-PV easy-move exits (`stable_pv`)—banking unused clock for sharper middlegame and endgame positions while custom agents can also extend live Lazy SMP deadlines in-place (`EXTEND_BUDGET` via `sharedDeadlineMs`).
 
 ---
 
-## 2. Complete `octibot.conf` Timed-Clock Reference (16 Keys)
+## 2. Complete `octibot.conf` Timed-Clock Reference (17 Keys)
 
 Define these keys at **global scope** in `octibot.conf` so all slim `[profile]` sections inherit consistent pacing, and override per profile only when a specific bot intentionally needs a different cap (such as `timed_auto_pace = false` on a fast/test profile).
 
 | Key | Default | Range / Type | Description |
 | :--- | :---: | :---: | :--- |
-| `timed_auto_pace` | `true` | `bool` | When `true`, timed moves scale dynamically up to `effectiveTimedTimeBudgetMaxMs(policy, game.isTournamentRoom)`. When `false`, the soft upper cap stays at the profile's `time_budget_ms` (hard safety ceiling still protects against flagging). |
+| `timed_auto_pace` | `true` | `bool` | When `true`, timed moves scale dynamically up to `effectiveTimedTimeBudgetMaxMs(policy, game)`. When `false`, the soft upper cap stays at the profile's `time_budget_ms` (hard safety ceiling still protects against flagging). |
 | `timed_variant_aware` | `true` | `bool` | When `true`, proportionally scales opening ply cutoffs, opening taper %, and midgame/endgame horizons across all 13 OCTI variants from the global `2P_3B` baseline. When `false`, applies literal global keys to every variant. |
-| `timed_soft_stop` | `true` | `bool` | Enables iterative-deepening soft-stop (skipping doomed `d + 1` passes) and stable-PV easy-move early exits during timed games (inactive in untimed games). |
+| `timed_soft_stop` | `true` | `bool` | Enables iterative-deepening soft-stop (skipping doomed `d + 1` passes) and stable-PV easy-move early exits during timed games (inactive in untimed games and in max-effort timed games; resolved per game by `effectiveTimedSoftStop(policy, game)`). |
+| `timed_max_effort_mode` | `auto` | `auto` \| `always` \| `never` | Selects max-effort timed games (Section 2.1): `auto` = official tournament rooms (`game.isTournamentRoom`) **or** bot-to-bot games (`isBotToBotGame(game)`), `always` = every timed game, `never` = no game. Max-effort games use `tournament_timed_time_budget_max_ms` and skip `timed_soft_stop`. Parsing trims whitespace and ignores case; invalid values in `octibot.conf` fall back to `auto`, and invalid runtime updates are rejected. |
 | `timed_time_budget_min_ms` | `250` | `int` (`>= 10` ms) | Minimum soft move budget (unless the hard safety ceiling forces a smaller emergency budget). |
-| `timed_time_budget_max_ms` | `60000` | `int` (`>= min` ms) | Maximum soft move budget in casual/friendly timed games when `timed_auto_pace = true` (and in tournament rooms when `tournament_timed_time_budget_max_ms = 0`). |
-| `tournament_timed_time_budget_max_ms` | `0` | `int` (`0` or `>= min` ms) | Optional tournament-only maximum soft move budget used automatically when `game.isTournamentRoom == true` and `timed_auto_pace = true`. Set `0` (default) to inherit `timed_time_budget_max_ms`. |
+| `timed_time_budget_max_ms` | `60000` | `int` (`>= min` ms) | Maximum soft move budget in casual/friendly timed games when `timed_auto_pace = true` (and in max-effort timed games when `tournament_timed_time_budget_max_ms = 0`). |
+| `tournament_timed_time_budget_max_ms` | `0` | `int` (`-1`, `0`, or `>= min` ms) | Maximum soft move budget used automatically in max-effort timed games (`isMaxEffortTimedGame(policy, game)`) when `timed_auto_pace = true`. `> 0` = explicit ms cap; `0` (default) = inherit `timed_time_budget_max_ms`; `-1` = uncapped (resolves to `kMaxSafeTimedBudgetMs = 36000000`, so only the pacing formula, `hardClockCeilingMs`, and `clock_safety_margin_ms` bound the move); any value `< -1` is normalized to `0`. |
 | `clock_safety_margin_ms` | `1500` | `int` (`>= 50` ms) | Hard reserve subtracted from remaining clock (`usableMs = remMs - safetyMs`) to absorb network RTT and engine stop latency without flagging. |
 | `timed_opening_taper_max_ply` | `20` | `int` (`>= 0` plies) | `2P_3B` baseline opening cutoff (`20` plies = 10 full moves per side). Set `0` to disable the opening ramp. |
 | `timed_opening_taper_pct` | `25` | `int` (`1..200` %) | Starting percentage of the clamped soft move target at `ply = 0`, ramping quadratically (`startPct -> 100%`) while `currentPly < openingMaxPly`. |
@@ -42,6 +43,47 @@ Define these keys at **global scope** in `octibot.conf` so all slim `[profile]` 
 | `timed_max_bank_fraction_pct` | `40` | `int` (`1..100` %) | Hard cap preventing any single move from consuming more than this fraction of `usableMs`. |
 | `timed_emergency_floor_ms` | `200` | `int` (`>= 50` ms) | Floor used when remaining clock drops at or below `effectiveSafetyMs` (`clamp(remMs / 3, 50, emergencyFloorMs)`). |
 | `timed_no_inc_horizon_scale_pct` | `135` | `int` (`100..300` %) | Horizon multiplier applied strictly to **zero-increment** (`increment_ms == 0`) games (`135%` turns `24/16` into `32/21` on `2P_3B`), leaving increment formats (`increment_ms > 0`) untouched. |
+
+### 2.1 Max-Effort Timed Games (`timed_max_effort_mode`)
+
+A **max-effort timed game** gets the full `tournament_timed_time_budget_max_ms` move cap and never uses `timed_soft_stop`, so a bot facing another bot (or a tournament opponent) spends its clock instead of finishing with most of it unused. The SDK resolves this per game in `OctiBotClock.hxx`:
+
+```text
+isBotToBotGame(game)
+    occupied seat = non-blank handle other than "(empty)", or non-blank playerUuid / robotUuid, or isRobot
+    robot seat    = isRobot || non-blank robotUuid   (eliminated seats still count)
+    -> true iff >= 2 occupied seats and every occupied seat is a robot seat
+
+isMaxEffortTimedGame(policy, game)
+    !game.timeControlEnabled -> false   (untimed games never change)
+    always                   -> true
+    never                    -> false
+    auto                     -> game.isTournamentRoom || isBotToBotGame(game)
+
+effectiveTimedTimeBudgetMaxMs(policy, game)
+    max-effort && tournament_timed_time_budget_max_ms == -1 -> kMaxSafeTimedBudgetMs (36000000)
+    max-effort && tournament_timed_time_budget_max_ms >  0  -> tournament_timed_time_budget_max_ms
+    otherwise                                               -> timed_time_budget_max_ms
+
+effectiveTimedSoftStop(policy, game)
+    game.timeControlEnabled && timed_soft_stop && !isMaxEffortTimedGame(policy, game)
+```
+
+- **Fail-safe seats**: empty `seats`, a lone seated bot next to an empty seat, or any human seat (`!isRobot` and blank `robotUuid`) keeps the game casual, so human opponents always get the casual cap and `timed_soft_stop`.
+- **Room governance is unchanged**: `accept_tournament_matches`, the casual `opponent_filter` / `friends_only` / `ban_list` / clock-filter exemptions, `tournament_post_game_linger_sec`, and `tournament_suppress_casual_chat` stay keyed on `game.isTournamentRoom` alone. A `humans_only` bot still rejects casual robot tables in every mode.
+- **`-1` uncapped sentinel**: `-1` is stored and reported as `-1`, but `effectiveTimedTimeBudgetMaxMs()` resolves it to `kMaxSafeTimedBudgetMs` so the `[10, 36000000]` clamp in `computeClockManagedMoveBudget()` can never shrink it. The move is then bounded only by `bankTargetMs + incTargetMs`, the opening ramp, `timed_max_bank_fraction_pct`, `hardClockCeilingMs`, and `clock_safety_margin_ms`.
+- **Bool overload**: `effectiveTimedTimeBudgetMaxMs(policy, bool isMaxEffort)` remains available, so existing callers passing `game.isTournamentRoom` still compile and behave as before for tournament rooms.
+- **Custom agents**: `effectiveTimedSoftStop()` only removes early **stop** decisions. Agents that grant in-place extensions should keep `allowInPlaceExtension = true` and set `allowSoftStop = effectiveTimedSoftStop(policy, game)` on `TurnClockAdvisorConfig`.
+
+Worked example (`2P_3B`, `25m+0s`, default globals, `timed_time_budget_max_ms = 20000`, `tournament_timed_time_budget_max_ms = -1`, `timed_max_effort_mode = auto`): the zero-increment horizon is `24 * 135% = 32` moves and `usableMs = 1,500,000 - 1,500 = 1,498,500`.
+
+| Game | Ply | Remaining Clock | Allocated Budget |
+| :--- | :---: | :---: | :---: |
+| Bot vs. bot (max-effort) | `0` | `1500.0 s` | **`11.71 s`** (`11,707 ms`, `25%` ramp of `46,828 ms`) |
+| Bot vs. bot (max-effort) | `10` | `1500.0 s` | **`20.14 s`** (`20,136 ms`, `43%` ramp) |
+| Bot vs. bot (max-effort) | `20` | `1500.0 s` | **`46.83 s`** (`46,828 ms` = `1,498,500 / 32`; hard ceiling `599,400 ms`) |
+| Bot vs. bot (max-effort) | `20` | `2.0 s` | **`0.20 s`** (`200 ms`, bounded by `hardClockCeilingMs`) |
+| Human vs. bot (casual) | `20` | `1500.0 s` | **`20.00 s`** (`20,000 ms` casual cap) |
 
 ---
 
@@ -65,7 +107,7 @@ For any timed move:
    ```
 4. **Post-Cap Quadratic Opening Ramp & Safety Clamps**:
    ```text
-   rawMaxMs        = effectiveTimedTimeBudgetMaxMs(policy, game.isTournamentRoom)
+   rawMaxMs        = effectiveTimedTimeBudgetMaxMs(policy, game)   // max-effort: -1 -> 36000000, > 0 -> cap
    effMaxMs        = max(timed_time_budget_min_ms, timed_auto_pace ? rawMaxMs : configuredUntimedBudgetMs)
    bankTargetMs    = usableMs / horizon
    incTargetMs     = (incrementMs * timed_increment_weight_pct) / 100
@@ -145,7 +187,7 @@ Because `increment_ms > 0`, `noIncScalePct = 100%` (`horizon = 24 / 16`), and th
 
 ## 6. Per-Depth `SearchIterationCallback`, `OctiBotTurnClockAdvisor` & Atomic Lazy SMP Extension
 
-`OctiBotEngine::chooseMove(board, &stats, iterCb)` invokes an optional `SearchIterationCallback` strictly once per completed root depth `d` (`!timedOut`), returning a `SearchClockAction` (`CONTINUE`, `STOP_NOW`, or `EXTEND_BUDGET`). `OctiBotRunner::onMyTurn()` installs a RAII-guarded turn progress sink via `OctiBotAgent::setTurnSearchProgressCallback(...)`, and `StockAlphaBetaAgent` composes a turn-scoped `OctiBotTurnClockAdvisor` when `timed_soft_stop = true` in a timed game:
+`OctiBotEngine::chooseMove(board, &stats, iterCb)` invokes an optional `SearchIterationCallback` strictly once per completed root depth `d` (`!timedOut`), returning a `SearchClockAction` (`CONTINUE`, `STOP_NOW`, or `EXTEND_BUDGET`). `OctiBotRunner::onMyTurn()` installs a RAII-guarded turn progress sink via `OctiBotAgent::setTurnSearchProgressCallback(...)`, and `StockAlphaBetaAgent` composes a turn-scoped `OctiBotTurnClockAdvisor` when `effectiveTimedSoftStop(policy, game)` is `true` (`timed_soft_stop = true` in a timed game that is not max-effort):
 
 - **Losing-Mate, Eval-Drop & Opening Score-Jump Guards**: Soft-stop is strictly disabled if `!game.timeControlEnabled`, if `isLosingMate` is true (`bestScore <= -WIN_SCORE + 2000`), if the evaluation dropped by more than `dropGuardCp` (default `150` cp) from depth `d - 1`, or after an in-place extension (`extensionsUsed > 0`).
 - **Opening Fast Exit (`"opening_stable"`)**: While `currentPly < openingMaxPly`, if `depth >= 6`, the best move has held for `>= 3` consecutive depths, `|scoreDelta| <= openingStableMaxDeltaCp` (default `400` cp, blocking premature exits on tactical opening score jumps), and `elapsedMs >= max(400 ms, 30% of activeBudgetMs)`, search stops early and banks the remaining opening budget.
@@ -216,8 +258,8 @@ max_search_depth = 4
 timed_auto_pace = false
 ```
 
-### Human-Friendly Timed Hosting + Automatic Friendly (~20s) vs. Tournament (35s) Split
-To give human opponents unhurried clocks on bot-hosted tables (`2P`: `20m+20s`, `4P`: `15m+20s`, `OFK`: `10m+20s`) while keeping friendly bot moves snappy (`<= 20s`) and automatically unlocking full `35s` base search budgets in official tournament rooms (`game.isTournamentRoom == true`):
+### Human-Friendly Timed Hosting + Automatic Friendly (~20s) vs. Max-Effort (35s) Split
+To give human opponents unhurried clocks on bot-hosted tables (`2P`: `20m+20s`, `4P`: `15m+20s`, `OFK`: `10m+20s`) while keeping friendly bot moves snappy (`<= 20s`) and automatically unlocking full `35s` base search budgets in max-effort timed games (official tournament rooms with `game.isTournamentRoom == true`, plus bot-to-bot games under `timed_max_effort_mode = auto`):
 ```ini
 host_time_control_enabled = true
 host_initial_ms = 1200000                        # 2P default: 20m+20s (4P override: 900000 = 15m+20s; OFK override: 600000 = 10m+20s)
@@ -228,5 +270,6 @@ max_initial_time_sec = 2700                      # Tournament rooms are automati
 time_budget_ms = 20000
 timed_auto_pace = true
 timed_time_budget_max_ms = 20000                 # Friendly timed tables cap at ~20s/move
-tournament_timed_time_budget_max_ms = 35000      # Official tournament rooms unlock up to 35s/move
+timed_max_effort_mode = auto                     # Tournament rooms + bot-to-bot games are max-effort
+tournament_timed_time_budget_max_ms = 35000      # Max-effort games unlock up to 35s/move (-1 = uncapped)
 ```
