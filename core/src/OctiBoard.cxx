@@ -7,6 +7,8 @@
 #include "OctiBoard.hxx"
 #include "OctiGame.hxx"
 #include <algorithm>
+#include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <sstream>
@@ -587,6 +589,40 @@ std::string OctiBoard::computeCanonicalGameId() const
     return _game ? _game->computeCanonicalGameId() : "";
 }
 
+static int parseTranscriptRuleLimit(const nlohmann::json &root,
+                                    std::initializer_list<const char *> keys,
+                                    int defaultVal,
+                                    int maxVal,
+                                    const char *label)
+{
+    for (const char *key : keys) {
+        auto it = root.find(key);
+        if (it == root.end()) {
+            continue;
+        }
+        const nlohmann::json &v = *it;
+        if (v.is_boolean() || !v.is_number_integer()) {
+            throw IllegalMoveSyntaxException(
+                std::string("non-integer ") + label + " in transcript");
+        }
+        if (v.is_number_unsigned()) {
+            const std::uint64_t u = v.get<std::uint64_t>();
+            if (u > static_cast<std::uint64_t>(maxVal)) {
+                throw IllegalMoveSyntaxException(
+                    std::string(label) + " out of range in transcript");
+            }
+            return static_cast<int>(u);
+        }
+        const std::int64_t s = v.get<std::int64_t>();
+        if (s < 0 || s > static_cast<std::int64_t>(maxVal)) {
+            throw IllegalMoveSyntaxException(
+                std::string(label) + " out of range in transcript");
+        }
+        return static_cast<int>(s);
+    }
+    return defaultVal;
+}
+
 void OctiBoard::deserializeGame(std::istream &in)
 {
     nlohmann::json root;
@@ -611,6 +647,19 @@ void OctiBoard::deserializeGame(std::istream &in)
     } else {
         throw IllegalMoveSyntaxException("invalid mode: " + modeStr);
     }
+
+    const int noProgressDraw = parseTranscriptRuleLimit(
+        root,
+        {"noProgressDraw", "no-progress-draw", "no_progress_draw"},
+        defaultNoProgressDrawLimit(mode),
+        OCTI_MAX_NO_PROGRESS_DRAW_LIMIT,
+        "noProgressDraw");
+    const int maxPliesPerGame = parseTranscriptRuleLimit(
+        root,
+        {"maxPliesPerGame", "max-plies-per-game", "max_plies_per_game"},
+        0,
+        OCTI_MAX_PLIES_PER_GAME_LIMIT,
+        "maxPliesPerGame");
 
     int basesInt = root.value("bases", 3);
     OctiGameBases bases = (basesInt == 1) ? GAME_BASES_1 : GAME_BASES_3;
@@ -679,6 +728,8 @@ void OctiBoard::deserializeGame(std::istream &in)
     setGameMode(mode, superProngs, edgeless, bases);
     clear();
     _game->reset();
+    _game->setNoProgressDrawLimit(noProgressDraw);
+    _game->setMaxPliesPerGame(maxPliesPerGame);
     _game->setGameMetadata(meta);
 
     if (statusStr != "NOT_STARTED") {

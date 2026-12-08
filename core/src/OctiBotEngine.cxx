@@ -3244,9 +3244,21 @@ std::uint64_t OctiBotEngine::lookupTranspositionBestMoveKey(const OctiBoard &boa
     }
     std::uint64_t hashKey = computePositionHash(board);
     const OctiGame *g = board.getGame();
-    if (g && g->getNoProgressPlies() >= 16) {
-        hashKey ^= static_cast<std::uint64_t>(g->getNoProgressPlies()) *
-                   0x9E3779B97F4A7C15ULL;
+    if (g) {
+        const int npp = g->getNoProgressPlies();
+        const int drawLimit = g->getNoProgressDrawLimit();
+        if (drawLimit > 0 && npp >= std::max(1, drawLimit / 2)) {
+            hashKey ^= static_cast<std::uint64_t>(npp) *
+                       0x9E3779B97F4A7C15ULL;
+        }
+        const int maxPlies = g->getMaxPliesPerGame();
+        if (maxPlies > 0) {
+            const int curPly = g->getTotalPlies();
+            if (curPly + 20 >= maxPlies) {
+                hashKey ^= static_cast<std::uint64_t>(curPly) *
+                           0xBF58476D1CE4E5B9ULL;
+            }
+        }
     }
     std::size_t ttIdx = hashKey & _ttMask;
     std::unique_lock<std::mutex> lock(
@@ -3735,8 +3747,16 @@ bool OctiBotEngine::probeOpeningBookTable(const OctiBoard &board,
 
     const OctiGame *srcGame = board.getGame();
     if (!srcGame || !srcGame->isGameStarted() || srcGame->isGameOver() ||
-        srcGame->getTurn() == PLAYER_UNDEF ||
-        srcGame->getNoProgressPlies() >= 16) {
+        srcGame->getTurn() == PLAYER_UNDEF) {
+        return false;
+    }
+    const int bookNpp = srcGame->getNoProgressPlies();
+    const int bookDrawLimit = srcGame->getNoProgressDrawLimit();
+    const int bookMaxPlies = srcGame->getMaxPliesPerGame();
+    if ((bookDrawLimit > 0 &&
+         bookNpp >= std::min(16, std::max(1, bookDrawLimit / 2))) ||
+        (bookMaxPlies > 0 &&
+         srcGame->getTotalPlies() + 20 >= bookMaxPlies)) {
         return false;
     }
 
@@ -3806,10 +3826,13 @@ bool OctiBotEngine::probeOpeningBookTable(const OctiBoard &board,
                     testBoard.suppressBoardUpdateNotification(true);
                     testBoard.fromPositionString(board.toPositionString());
                     if (testBoard.getGame()) {
-                        testBoard.getGame()->setNoProgressPlies(
-                            srcGame->getNoProgressPlies());
-                        testBoard.getGame()->setSearchMode(true);
-                        testBoard.getGame()->move(parsed);
+                        OctiGame *testGame = testBoard.getGame();
+                        testGame->setNoProgressPlies(srcGame->getNoProgressPlies());
+                        testGame->setNoProgressDrawLimit(srcGame->getNoProgressDrawLimit());
+                        testGame->setMaxPliesPerGame(srcGame->getMaxPliesPerGame());
+                        testGame->setBasePlyCount(srcGame->getTotalPlies());
+                        testGame->setSearchMode(true);
+                        testGame->move(parsed);
                         isLegal = true;
                         candMoveStr = canonicalStr;
                     }
@@ -5006,8 +5029,18 @@ int OctiBotEngine::quiesce(OctiBoard &scratchBoard,
         hashKey = computePositionHash(scratchBoard);
         const int qNpp = game->getNoProgressPlies();
         const int qDrawLimit = game->getNoProgressDrawLimit();
-        if (qNpp + _profile.maxQuiesceDepth >= qDrawLimit || qNpp >= qDrawLimit / 2) {
+        if (qDrawLimit > 0 &&
+            (qNpp + _profile.maxQuiesceDepth >= qDrawLimit ||
+             qNpp >= std::max(1, qDrawLimit / 2))) {
             hashKey ^= static_cast<std::uint64_t>(qNpp) * 0x9E3779B97F4A7C15ULL;
+        }
+        const int qMaxPlies = game->getMaxPliesPerGame();
+        if (qMaxPlies > 0) {
+            const int qCurPly = game->getTotalPlies();
+            if (qCurPly + _profile.maxQuiesceDepth >= qMaxPlies ||
+                qCurPly + 20 >= qMaxPlies) {
+                hashKey ^= static_cast<std::uint64_t>(qCurPly) * 0xBF58476D1CE4E5B9ULL;
+            }
         }
         ttIdx = hashKey & _ttMask;
         std::unique_lock<std::mutex> lock(
@@ -5202,10 +5235,17 @@ int OctiBotEngine::negamax(OctiBoard &scratchBoard,
     std::uint64_t hashKey = computePositionHash(scratchBoard);
     const int npp = game->getNoProgressPlies();
     const int drawLimit = game->getNoProgressDrawLimit();
-    const int horizonSaltThreshold = drawLimit / 2;
-    const std::uint64_t ttKey = (npp + depth >= drawLimit || npp >= horizonSaltThreshold)
-        ? (hashKey ^ (static_cast<std::uint64_t>(npp) * 0x9E3779B97F4A7C15ULL))
-        : hashKey;
+    const int maxPlies = game->getMaxPliesPerGame();
+    const int curPly = (maxPlies > 0) ? game->getTotalPlies() : 0;
+    std::uint64_t ttKey = hashKey;
+    if (drawLimit > 0 &&
+        (npp + depth >= drawLimit || npp >= std::max(1, drawLimit / 2))) {
+        ttKey ^= static_cast<std::uint64_t>(npp) * 0x9E3779B97F4A7C15ULL;
+    }
+    if (maxPlies > 0 &&
+        (curPly + depth >= maxPlies || curPly + 20 >= maxPlies)) {
+        ttKey ^= static_cast<std::uint64_t>(curPly) * 0xBF58476D1CE4E5B9ULL;
+    }
     std::size_t ttIdx = ttKey & _ttMask;
     std::uint64_t ttMoveKey = 0ULL;
     {
@@ -5247,15 +5287,21 @@ int OctiBotEngine::negamax(OctiBoard &scratchBoard,
     const bool isOpenPvWindow = (_profile.usePvs && beta > alpha + 1) ||
                                 (alpha > -INF_SCORE + 1 && beta > alpha + 1);
 
-    // Null-Move Pruning (search-mode only, disabled in GAME_MODE_4, low-pod endgames, and near R7 draw horizon)
+    // Null-Move Pruning (search-mode only, disabled in GAME_MODE_4, low-pod endgames, and near draw horizons)
     const int nmpR = std::max(1, _profile.nullMoveReduction);
+    const bool nmpSafeR7 =
+        (drawLimit == 0) ||
+        (npp < drawLimit / 2 && npp + depth + nmpR + 1 < drawLimit);
+    const bool nmpSafeMaxPlies =
+        (maxPlies == 0) ||
+        (curPly + depth + nmpR + 1 < maxPlies);
     if (allowNullMove &&
         _profile.nullMoveMinDepth > 0 &&
         mode != GAME_MODE_4 &&
         ply > 0 &&
         depth >= _profile.nullMoveMinDepth &&
-        npp < horizonSaltThreshold &&
-        npp + depth + nmpR + 1 < drawLimit &&
+        nmpSafeR7 &&
+        nmpSafeMaxPlies &&
         !isOpenPvWindow &&
         beta < WIN_SCORE - 2000 &&
         beta > -WIN_SCORE + 2000) {
@@ -5616,6 +5662,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
 
     const std::string rootFen = board.toPositionString();
     const int rootNoProgressPlies = srcGame->getNoProgressPlies();
+    const int rootNoProgressDrawLimit = srcGame->getNoProgressDrawLimit();
+    const int rootMaxPliesPerGame = srcGame->getMaxPliesPerGame();
+    const int rootBasePlyCount = srcGame->getTotalPlies();
     OctiBoard scratchBoard;
     scratchBoard.suppressBoardUpdateNotification(true);
     scratchBoard.fromPositionString(rootFen);
@@ -5624,6 +5673,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
         return "";
     }
     game->setNoProgressPlies(rootNoProgressPlies);
+    game->setNoProgressDrawLimit(rootNoProgressDrawLimit);
+    game->setMaxPliesPerGame(rootMaxPliesPerGame);
+    game->setBasePlyCount(rootBasePlyCount);
     game->setSearchMode(true);
 
     std::vector<OctiMove> legalMoves = game->generateLegalMoves();
@@ -5777,7 +5829,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                 SearchThreadState *hState = helperStates[static_cast<std::size_t>(t - 1)].get();
                 if (!diversifyHelpers) {
                     int depthOffset = (t % 2 == 1) ? 1 : 2;
-                    helpers.emplace_back([this, rootFen, rootNoProgressPlies, deadlineMs, depthOffset,
+                    helpers.emplace_back([this, rootFen, rootNoProgressPlies,
+                                          rootNoProgressDrawLimit, rootMaxPliesPerGame,
+                                          rootBasePlyCount, deadlineMs, depthOffset,
                                           t, numThreads, maxTargetDepth, rootTurn, hState]() {
                         auto helperAffinityGuard = enterSearchThreadAffinity(t, numThreads);
                         OctiBoard threadBoard;
@@ -5786,6 +5840,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                         OctiGame *tGame = threadBoard.getGame();
                         if (!tGame) return;
                         tGame->setNoProgressPlies(rootNoProgressPlies);
+                        tGame->setNoProgressDrawLimit(rootNoProgressDrawLimit);
+                        tGame->setMaxPliesPerGame(rootMaxPliesPerGame);
+                        tGame->setBasePlyCount(rootBasePlyCount);
                         tGame->setSearchMode(true);
                         if (_leafEvaluator != nullptr) {
                             _leafEvaluator->onSearchRoot(threadBoard);
@@ -5809,7 +5866,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                                                     std::memory_order_relaxed);
                     });
                 } else {
-                    helpers.emplace_back([this, rootFen, rootNoProgressPlies, initialCandidates, deadlineMs,
+                    helpers.emplace_back([this, rootFen, rootNoProgressPlies,
+                                          rootNoProgressDrawLimit, rootMaxPliesPerGame,
+                                          rootBasePlyCount, initialCandidates, deadlineMs,
                                           t, numThreads, maxTargetDepth, rootTurn, mode, hState]() {
                         auto helperAffinityGuard = enterSearchThreadAffinity(t, numThreads);
                         OctiBoard threadBoard;
@@ -5818,6 +5877,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                         OctiGame *tGame = threadBoard.getGame();
                         if (!tGame || initialCandidates.empty()) return;
                         tGame->setNoProgressPlies(rootNoProgressPlies);
+                        tGame->setNoProgressDrawLimit(rootNoProgressDrawLimit);
+                        tGame->setMaxPliesPerGame(rootMaxPliesPerGame);
+                        tGame->setBasePlyCount(rootBasePlyCount);
                         tGame->setSearchMode(true);
                         if (_leafEvaluator != nullptr) {
                             _leafEvaluator->onSearchRoot(threadBoard);
@@ -6353,6 +6415,9 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
 
     const std::string rootFen = board.toPositionString();
     const int rootNoProgressPlies = srcGame->getNoProgressPlies();
+    const int rootNoProgressDrawLimit = srcGame->getNoProgressDrawLimit();
+    const int rootMaxPliesPerGame = srcGame->getMaxPliesPerGame();
+    const int rootBasePlyCount = srcGame->getTotalPlies();
     OctiBoard scratchBoard;
     scratchBoard.suppressBoardUpdateNotification(true);
     scratchBoard.fromPositionString(rootFen);
@@ -6361,6 +6426,9 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
         return {};
     }
     game->setNoProgressPlies(rootNoProgressPlies);
+    game->setNoProgressDrawLimit(rootNoProgressDrawLimit);
+    game->setMaxPliesPerGame(rootMaxPliesPerGame);
+    game->setBasePlyCount(rootBasePlyCount);
     game->setSearchMode(true);
 
     OctiPlayer rootTurn = game->getTurn();
@@ -6418,7 +6486,9 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
             const bool diversifyHelpers = _profile.lazySmpDiversifyHelpers;
             for (int t = 1; t < numThreads; ++t) {
                 SearchThreadState *hState = helperStates[static_cast<std::size_t>(t - 1)].get();
-                helpers.emplace_back([this, rootFen, rootNoProgressPlies, initialCandidates, deadlineMs,
+                helpers.emplace_back([this, rootFen, rootNoProgressPlies,
+                                      rootNoProgressDrawLimit, rootMaxPliesPerGame,
+                                      rootBasePlyCount, initialCandidates, deadlineMs,
                                       t, numThreads, maxTargetDepth, rootTurn, mode,
                                       diversifyHelpers, hState]() {
                     auto helperAffinityGuard = enterSearchThreadAffinity(t, numThreads);
@@ -6428,6 +6498,9 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
                     OctiGame *tGame = threadBoard.getGame();
                     if (!tGame) return;
                     tGame->setNoProgressPlies(rootNoProgressPlies);
+                    tGame->setNoProgressDrawLimit(rootNoProgressDrawLimit);
+                    tGame->setMaxPliesPerGame(rootMaxPliesPerGame);
+                    tGame->setBasePlyCount(rootBasePlyCount);
                     tGame->setSearchMode(true);
                     if (_leafEvaluator != nullptr) {
                         _leafEvaluator->onSearchRoot(threadBoard);

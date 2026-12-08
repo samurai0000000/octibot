@@ -319,6 +319,8 @@ struct TableSummaryInfo {
     std::vector<std::string> observerHandles;
     int observerCount = 0;
     bool allowRobots = true;
+    int noProgressDraw = 0;
+    int maxPliesPerGame = 0;
     bool isTournamentRoom = false;
     std::int64_t tournamentId = 0;
     std::string tournamentSlug;
@@ -358,6 +360,8 @@ struct CreateTableRequest {
     std::string passcode;
     bool allowRobots = true;
     int seat = 1;
+    int noProgressDraw = -1;
+    int maxPliesPerGame = -1;
 
     std::string variantCode() const
     {
@@ -465,6 +469,8 @@ struct GameViewData {
     int turnSeat = 0;
     int plyCount = 0;
     int noProgressPlies = 0;
+    int noProgressDraw = 0;
+    int maxPliesPerGame = 0;
     std::vector<std::string> moves;
     std::string result;
     std::string termination;

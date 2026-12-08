@@ -11804,6 +11804,13 @@ TEST(OctiRulebookTest, EmbeddedPngAssetsSectionsAndDesktopHtml)
         CHECK_TRUE(html.find("1 bonus prelude move per SuperProng") != std::string::npos);
         CHECK_TRUE(html.find("permanently eliminated") != std::string::npos);
         CHECK_TRUE(html.find("capturing enemy player") != std::string::npos);
+        CHECK_TRUE(html.find("<a name=\"ch8\"></a>") != std::string::npos);
+        CHECK_TRUE(html.find("Chapter 8") != std::string::npos);
+        CHECK_TRUE(html.find("8. Robot-Specific Rules") != std::string::npos);
+        CHECK_TRUE(html.find("MAX_PLIES_DRAW") != std::string::npos);
+        CHECK_TRUE(html.find("NO_PROGRESS_DRAW") != std::string::npos);
+        CHECK_TRUE(html.find("noProgressDraw") != std::string::npos);
+        CHECK_TRUE(html.find("maxPliesPerGame") != std::string::npos);
 
         CHECK_TRUE(html.find("33b+a-b") == std::string::npos);
         CHECK_TRUE(html.find("Reposition a Normal Prong") == std::string::npos);
@@ -11867,7 +11874,9 @@ TEST(OctiRulebookTest, SupportedLanguagesNormalizationFallbackAndLocalizedHtml)
     for (const std::string &code : langs) {
         STRCMP_EQUAL(code.c_str(), octi::normalizeRulebookLanguage(code).c_str());
         const auto &secs = octi::rulebookSections(code);
-        LONGS_EQUAL(static_cast<long>(octi::OCTI_RULEBOOK_CHAPTER_COUNT),
+        const long expectedChCount =
+            static_cast<long>(octi::OCTI_RULEBOOK_CHAPTER_COUNT);
+        LONGS_EQUAL(expectedChCount,
                     static_cast<long>(secs.size()));
         for (std::size_t i = 0; i < secs.size(); ++i) {
             std::string expectedId = "ch" + std::to_string(i + 1);
@@ -11890,9 +11899,15 @@ TEST(OctiRulebookTest, SupportedLanguagesNormalizationFallbackAndLocalizedHtml)
         CHECK_TRUE(darkHtml.find("44a-45,44beg-66x-64x-44") != std::string::npos);
         CHECK_TRUE(darkHtml.find("44bcd-66-86-16-34-54") != std::string::npos);
 
-        for (int ch = 1; ch <= 7; ++ch) {
+        for (long ch = 1; ch <= expectedChCount; ++ch) {
             CHECK_TRUE(darkHtml.find("<a name=\"ch" + std::to_string(ch) + "\"></a>") !=
                        std::string::npos);
+        }
+        CHECK_TRUE(darkHtml.find("MAX_PLIES_DRAW") != std::string::npos);
+        CHECK_TRUE(darkHtml.find("noProgressDraw") != std::string::npos);
+        CHECK_TRUE(darkHtml.find("maxPliesPerGame") != std::string::npos);
+        if (code == "en") {
+            CHECK_TRUE(darkHtml.find("8. Robot-Specific Rules") != std::string::npos);
         }
         for (const std::string &fn : files) {
             CHECK_TRUE(darkHtml.find("octi://rulebook/" + fn) != std::string::npos);
@@ -15549,6 +15564,1081 @@ TEST(OctiNetworkClientTournamentAndClockTest,
             }
         });
     CHECK_TRUE(passed);
+}
+
+// ---------------------------------------------------------------------------
+// Parameterized Draw Variables (noProgressDraw & maxPliesPerGame) & Horizon Tests
+// ---------------------------------------------------------------------------
+
+TEST_GROUP(ParameterizedDrawVarsAndMaxPliesTests)
+{
+};
+
+TEST(ParameterizedDrawVarsAndMaxPliesTests, VariantDefaultConstantsAndHelpers)
+{
+    CHECK_EQUAL(30, octi::OCTI_NO_PROGRESS_DRAW_PLIES_2P);
+    CHECK_EQUAL(60, octi::OCTI_NO_PROGRESS_DRAW_PLIES_4P);
+    CHECK_EQUAL(300, octi::OCTI_ROBOT_MAX_PLIES_2P_3B);
+    CHECK_EQUAL(200, octi::OCTI_ROBOT_MAX_PLIES_2P_1B);
+    CHECK_EQUAL(240, octi::OCTI_ROBOT_MAX_PLIES_4P);
+    CHECK_EQUAL(100, octi::OCTI_ROBOT_MAX_PLIES_OFK);
+    CHECK_EQUAL(1000, octi::OCTI_MAX_NO_PROGRESS_DRAW_LIMIT);
+    CHECK_EQUAL(10000, octi::OCTI_MAX_PLIES_PER_GAME_LIMIT);
+
+    CHECK_EQUAL(30, octi::defaultNoProgressDrawLimit(octi::GAME_MODE_2));
+    CHECK_EQUAL(60, octi::defaultNoProgressDrawLimit(octi::GAME_MODE_4));
+    CHECK_EQUAL(30, octi::defaultNoProgressDrawLimit(octi::GAME_MODE_OFK));
+
+    for (const std::string &code : octi::allOctiVariantCodes()) {
+        octi::OctiGameMode m = octi::GAME_MODE_2;
+        octi::OctiGameBases b = octi::GAME_BASES_3;
+        int bi = 3;
+        bool sp = false;
+        bool ed = false;
+        CHECK_TRUE(octi::parseOctiVariantCode(code, m, b, sp, ed));
+        CHECK_TRUE(octi::parseOctiVariantCode(code, m, bi, sp, ed));
+
+        const int capEnum = octi::defaultRobotMaxPliesForVariant(m, b, sp, ed);
+        const int capInt = octi::defaultRobotMaxPliesForVariant(m, bi, sp, ed);
+        CHECK_EQUAL(capEnum, capInt);
+
+        if (m == octi::GAME_MODE_OFK) {
+            CHECK_EQUAL(100, capEnum);
+        } else if (m == octi::GAME_MODE_4) {
+            CHECK_EQUAL(240, capEnum);
+        } else if (b == octi::GAME_BASES_1) {
+            CHECK_EQUAL(200, capEnum);
+        } else {
+            CHECK_EQUAL(300, capEnum);
+        }
+    }
+
+    octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+    octi::OctiGame *game = board.getGame();
+    CHECK_EQUAL(30, game->getNoProgressDrawLimit());
+    CHECK_EQUAL(0, game->getMaxPliesPerGame());
+    CHECK_EQUAL(0, game->getBasePlyCount());
+    CHECK_EQUAL(0, game->getTotalPlies());
+
+    game->setNoProgressDrawLimit(-10);
+    CHECK_EQUAL(0, game->getNoProgressDrawLimit());
+    game->setNoProgressDrawLimit(2500);
+    CHECK_EQUAL(1000, game->getNoProgressDrawLimit());
+    game->setNoProgressDrawLimit(15);
+    CHECK_EQUAL(15, game->getNoProgressDrawLimit());
+
+    game->setMaxPliesPerGame(-42);
+    CHECK_EQUAL(0, game->getMaxPliesPerGame());
+    game->setMaxPliesPerGame(99999);
+    CHECK_EQUAL(10000, game->getMaxPliesPerGame());
+    game->setMaxPliesPerGame(120);
+    CHECK_EQUAL(120, game->getMaxPliesPerGame());
+
+    game->setBasePlyCount(-7);
+    CHECK_EQUAL(0, game->getBasePlyCount());
+    game->setBasePlyCount(44);
+    CHECK_EQUAL(44, game->getBasePlyCount());
+    CHECK_EQUAL(44, game->getTotalPlies());
+
+    // start() preserves limits and basePlyCount
+    game->start(octi::PLAYER_A);
+    CHECK_EQUAL(15, game->getNoProgressDrawLimit());
+    CHECK_EQUAL(120, game->getMaxPliesPerGame());
+    CHECK_EQUAL(44, game->getBasePlyCount());
+
+    // reset() preserves configured limits while resetting basePlyCount to 0
+    game->reset();
+    CHECK_EQUAL(15, game->getNoProgressDrawLimit());
+    CHECK_EQUAL(120, game->getMaxPliesPerGame());
+    CHECK_EQUAL(0, game->getBasePlyCount());
+    CHECK_EQUAL(0, game->getTotalPlies());
+}
+
+TEST(ParameterizedDrawVarsAndMaxPliesTests, NominalCustomNoProgressDrawAndZeroDisabled)
+{
+    // 1. Custom noProgressDraw = 10 triggers NO_PROGRESS_DRAW at 10 quiet plies
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        octi::OctiGame *game = board.getGame();
+        game->setNoProgressDrawLimit(10);
+        game->start(octi::PLAYER_A);
+
+        game->move("33+a");
+        game->move("37+a");
+        game->move("33a+e");
+        game->move("37a+e");
+        CHECK_EQUAL(0, game->getNoProgressPlies());
+        CHECK_EQUAL(4, game->getTotalPlies());
+
+        for (int round = 0; round < 5; ++round) {
+            const bool even = (round % 2 == 0);
+            game->move(even ? "33ae-34" : "34ae-33");
+            CHECK_EQUAL(round * 2 + 1, game->getNoProgressPlies());
+            CHECK_FALSE(game->isGameOver());
+
+            game->move(even ? "37ae-36" : "36ae-37");
+            CHECK_EQUAL(round * 2 + 2, game->getNoProgressPlies());
+            if (round < 4) {
+                CHECK_FALSE(game->isGameOver());
+            }
+        }
+        CHECK_EQUAL(10, game->getNoProgressPlies());
+        CHECK_EQUAL(14, game->getTotalPlies());
+        CHECK_TRUE(game->isGameOver());
+        CHECK_TRUE(game->isNoProgressDraw());
+        CHECK_FALSE(game->isMaxPliesDraw());
+        CHECK_EQUAL(octi::PLAYER_UNDEF, game->getWinner());
+        CHECK_EQUAL(octi::PLAYER_UNDEF, game->getTurn());
+    }
+
+    // 2. noProgressDraw = 0 disables Rule R7 completely (even past 30 in 2P and 60 in 4P)
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        octi::OctiGame *game = board.getGame();
+        game->setNoProgressDrawLimit(0);
+        game->start(octi::PLAYER_A);
+        game->move("33+a");
+        game->move("37+a");
+        game->move("33a+e");
+        game->move("37a+e");
+
+        for (int round = 0; round < 20; ++round) {
+            const bool even = (round % 2 == 0);
+            game->move(even ? "33ae-34" : "34ae-33");
+            game->move(even ? "37ae-36" : "36ae-37");
+        }
+        CHECK_EQUAL(40, game->getNoProgressPlies());
+        CHECK_FALSE(game->isGameOver());
+        CHECK_FALSE(game->isNoProgressDraw());
+        CHECK_FALSE(game->isMaxPliesDraw());
+    }
+
+    {
+        octi::OctiBoard b4(octi::GAME_MODE_4);
+        b4.fromPositionString(
+            "4:3:0:0:P:A:-:0:3,0,10,0:3,0,10,0:3,0,10,0:3,0,10,0:A33ae,B37ae,C77ae,D73ae");
+        octi::OctiGame *g4 = b4.getGame();
+        g4->setNoProgressDrawLimit(0);
+        for (int round = 0; round < 18; ++round) {
+            const bool even = (round % 2 == 0);
+            g4->move(even ? "33ae-34" : "34ae-33");
+            g4->move(even ? "37ae-36" : "36ae-37");
+            g4->move(even ? "77ae-76" : "76ae-77");
+            g4->move(even ? "73ae-74" : "74ae-73");
+        }
+        CHECK_EQUAL(72, g4->getNoProgressPlies());
+        CHECK_FALSE(g4->isGameOver());
+        CHECK_FALSE(g4->isNoProgressDraw());
+        CHECK_FALSE(g4->isMaxPliesDraw());
+    }
+}
+
+TEST(ParameterizedDrawVarsAndMaxPliesTests, NominalMaxPliesPerGameTriggerAndZeroUnlimited)
+{
+    // 1. maxPliesPerGame = 12 triggers MAX_PLIES_DRAW at ply 12 even when every ply makes progress
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        octi::OctiGame *game = board.getGame();
+        game->setMaxPliesPerGame(12);
+        game->start(octi::PLAYER_A);
+
+        const char *progressMoves[12] = {
+            "33+a",     "37+a",
+            "33a+b",    "37a+b",
+            "33ab+c",   "37ab+c",
+            "33abc+d",  "37abc+d",
+            "33abcd+e", "37abcd+e",
+            "53+a",     "57+a"
+        };
+        for (int i = 0; i < 12; ++i) {
+            game->move(progressMoves[i]);
+            CHECK_EQUAL(i + 1, game->getTotalPlies());
+            CHECK_EQUAL(0, game->getNoProgressPlies());
+            if (i < 11) {
+                CHECK_FALSE(game->isGameOver());
+                CHECK_FALSE(game->isMaxPliesDraw());
+            }
+        }
+
+        CHECK_TRUE(game->isGameOver());
+        CHECK_FALSE(game->isGameResigned());
+        CHECK_TRUE(game->isMaxPliesDraw());
+        CHECK_FALSE(game->isNoProgressDraw());
+        CHECK_EQUAL(octi::PLAYER_UNDEF, game->getWinner());
+        CHECK_EQUAL(octi::PLAYER_UNDEF, game->getTurn());
+        CHECK_THROWS(octi::IllegalMoveException, game->move("73+a"));
+    }
+
+    // 2. 4P and OFK maxPliesPerGame triggers
+    {
+        octi::OctiBoard b4(octi::GAME_MODE_4);
+        octi::OctiGame *g4 = b4.getGame();
+        g4->setMaxPliesPerGame(4);
+        g4->start(octi::PLAYER_A);
+        g4->move("33+a");
+        g4->move("37+a");
+        g4->move("77+e");
+        CHECK_FALSE(g4->isGameOver());
+        g4->move("73+a");
+        CHECK_TRUE(g4->isGameOver());
+        CHECK_TRUE(g4->isMaxPliesDraw());
+        CHECK_FALSE(g4->isNoProgressDraw());
+    }
+
+    {
+        octi::OctiBoard bOfk(octi::GAME_MODE_OFK);
+        octi::OctiGame *gOfk = bOfk.getGame();
+        gOfk->setMaxPliesPerGame(4);
+        gOfk->start(octi::PLAYER_A);
+        gOfk->move("22+a");
+        gOfk->move("26+e");
+        gOfk->move("32+a");
+        CHECK_FALSE(gOfk->isGameOver());
+        gOfk->move("36+e");
+        CHECK_TRUE(gOfk->isGameOver());
+        CHECK_TRUE(gOfk->isMaxPliesDraw());
+        CHECK_FALSE(gOfk->isNoProgressDraw());
+    }
+}
+
+TEST(ParameterizedDrawVarsAndMaxPliesTests, JsonV3RoundTripAliasesAndLegacyDefaults)
+{
+    auto countColons = [](const std::string &s) {
+        return static_cast<int>(std::count(s.begin(), s.end(), ':'));
+    };
+
+    // 1. MAX_PLIES_DRAW JSON v3 round-trip + canonical FEN/gameId invariance
+    octi::OctiBoard refBoard(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+    refBoard.getGame()->start(octi::PLAYER_A);
+    refBoard.getGame()->move("33+a");
+    refBoard.getGame()->move("37+a");
+    refBoard.getGame()->move("53+a");
+    refBoard.getGame()->move("57+a");
+    const std::string refId = refBoard.computeCanonicalGameId();
+    CHECK_EQUAL(10, countColons(refBoard.toPositionString()));
+
+    octi::OctiBoard capBoard(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+    capBoard.getGame()->setNoProgressDrawLimit(24);
+    capBoard.getGame()->setMaxPliesPerGame(4);
+    capBoard.getGame()->start(octi::PLAYER_A);
+    capBoard.getGame()->move("33+a");
+    capBoard.getGame()->move("37+a");
+    capBoard.getGame()->move("53+a");
+    capBoard.getGame()->move("57+a");
+
+    CHECK_TRUE(capBoard.getGame()->isMaxPliesDraw());
+    STRCMP_EQUAL(refId.c_str(), capBoard.computeCanonicalGameId().c_str());
+    CHECK_EQUAL(10, countColons(capBoard.toPositionString()));
+
+    const std::string capJsonStr = capBoard.serializeJson();
+    auto capJson = nlohmann::json::parse(capJsonStr);
+    CHECK_EQUAL(24, capJson["noProgressDraw"].get<int>());
+    CHECK_EQUAL(4, capJson["maxPliesPerGame"].get<int>());
+    CHECK_EQUAL(0, capJson["noProgressPlies"].get<int>());
+    STRCMP_EQUAL("MAX_PLIES_DRAW", capJson["termination"].get<std::string>().c_str());
+    STRCMP_EQUAL("GAME_OVER", capJson["status"].get<std::string>().c_str());
+    STRCMP_EQUAL("NONE", capJson["winner"].get<std::string>().c_str());
+
+    octi::OctiBoard replayCap;
+    replayCap.deserializeGame(capJsonStr);
+    CHECK_EQUAL(24, replayCap.getGame()->getNoProgressDrawLimit());
+    CHECK_EQUAL(4, replayCap.getGame()->getMaxPliesPerGame());
+    CHECK_EQUAL(4, replayCap.getGame()->getTotalPlies());
+    CHECK_TRUE(replayCap.getGame()->isGameOver());
+    CHECK_TRUE(replayCap.getGame()->isMaxPliesDraw());
+    CHECK_FALSE(replayCap.getGame()->isNoProgressDraw());
+
+    // 2. noProgressDraw = 0 transcript with 36 quiet plies replays cleanly without R7 error
+    octi::OctiBoard zeroNpdBoard(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+    zeroNpdBoard.getGame()->setNoProgressDrawLimit(0);
+    zeroNpdBoard.getGame()->start(octi::PLAYER_A);
+    zeroNpdBoard.getGame()->move("33+a");
+    zeroNpdBoard.getGame()->move("37+a");
+    zeroNpdBoard.getGame()->move("33a+e");
+    zeroNpdBoard.getGame()->move("37a+e");
+    for (int round = 0; round < 18; ++round) {
+        const bool even = (round % 2 == 0);
+        zeroNpdBoard.getGame()->move(even ? "33ae-34" : "34ae-33");
+        zeroNpdBoard.getGame()->move(even ? "37ae-36" : "36ae-37");
+    }
+    CHECK_FALSE(zeroNpdBoard.getGame()->isGameOver());
+    const std::string zeroNpdJson = zeroNpdBoard.serializeJson();
+
+    octi::OctiBoard replayZeroNpd;
+    replayZeroNpd.deserializeGame(zeroNpdJson);
+    CHECK_EQUAL(0, replayZeroNpd.getGame()->getNoProgressDrawLimit());
+    CHECK_EQUAL(0, replayZeroNpd.getGame()->getMaxPliesPerGame());
+    CHECK_EQUAL(36, replayZeroNpd.getGame()->getNoProgressPlies());
+    CHECK_FALSE(replayZeroNpd.getGame()->isGameOver());
+
+    // 3. Kebab-case and snake_case aliases on deserializeGame()
+    {
+        auto kebab = capJson;
+        kebab.erase("noProgressDraw");
+        kebab.erase("maxPliesPerGame");
+        kebab["no-progress-draw"] = 18;
+        kebab["max-plies-per-game"] = 4;
+
+        octi::OctiBoard bKebab;
+        bKebab.deserializeGame(kebab.dump());
+        CHECK_EQUAL(18, bKebab.getGame()->getNoProgressDrawLimit());
+        CHECK_EQUAL(4, bKebab.getGame()->getMaxPliesPerGame());
+        CHECK_TRUE(bKebab.getGame()->isMaxPliesDraw());
+
+        auto snake = capJson;
+        snake.erase("noProgressDraw");
+        snake.erase("maxPliesPerGame");
+        snake["no_progress_draw"] = 22;
+        snake["max_plies_per_game"] = 4;
+
+        octi::OctiBoard bSnake;
+        bSnake.deserializeGame(snake.dump());
+        CHECK_EQUAL(22, bSnake.getGame()->getNoProgressDrawLimit());
+        CHECK_EQUAL(4, bSnake.getGame()->getMaxPliesPerGame());
+        CHECK_TRUE(bSnake.getGame()->isMaxPliesDraw());
+    }
+
+    // 4. Legacy v3 transcript omitting both fields defaults to 30 (2P/OFK) or 60 (4P) and 0
+    {
+        auto legacy2P = nlohmann::json::parse(refBoard.serializeJson());
+        legacy2P.erase("noProgressDraw");
+        legacy2P.erase("maxPliesPerGame");
+        octi::OctiBoard bLeg2;
+        bLeg2.deserializeGame(legacy2P.dump());
+        CHECK_EQUAL(30, bLeg2.getGame()->getNoProgressDrawLimit());
+        CHECK_EQUAL(0, bLeg2.getGame()->getMaxPliesPerGame());
+        CHECK_FALSE(bLeg2.getGame()->isGameOver());
+
+        octi::OctiBoard b4Src(octi::GAME_MODE_4);
+        b4Src.getGame()->start(octi::PLAYER_A);
+        b4Src.getGame()->move("33+a");
+        CHECK_EQUAL(12, countColons(b4Src.toPositionString()));
+        auto legacy4P = nlohmann::json::parse(b4Src.serializeJson());
+        legacy4P.erase("noProgressDraw");
+        legacy4P.erase("maxPliesPerGame");
+        octi::OctiBoard bLeg4;
+        bLeg4.deserializeGame(legacy4P.dump());
+        CHECK_EQUAL(60, bLeg4.getGame()->getNoProgressDrawLimit());
+        CHECK_EQUAL(0, bLeg4.getGame()->getMaxPliesPerGame());
+    }
+}
+
+TEST(ParameterizedDrawVarsAndMaxPliesTests, BoundaryPrecedenceNullMoveSnapshotAndUndoRedo)
+{
+    // 1a. Full-game base-occupation victory on exact maxPliesPerGame = 7 wins
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_1);
+        octi::OctiGame *game = board.getGame();
+        game->setMaxPliesPerGame(7);
+        game->start(octi::PLAYER_A);
+        game->move("53+a");
+        game->move("57+e");
+        game->move("53a-54");
+        game->move("57e-56");
+        game->move("54a-55");
+        game->move("37+a");
+        game->move("55a-57x"); // ply 7 wins by occupying base 57!
+
+        CHECK_EQUAL(7, game->getTotalPlies());
+        CHECK_TRUE(game->isGameOver());
+        CHECK_EQUAL(octi::PLAYER_A, game->getWinner());
+        CHECK_FALSE(game->isMaxPliesDraw());
+        CHECK_FALSE(game->isNoProgressDraw());
+        auto root = nlohmann::json::parse(board.serializeJson());
+        STRCMP_EQUAL("BASE_OCCUPATION", root["termination"].get<std::string>().c_str());
+    }
+
+    // 1b. Total-capture wipeout victory on exact maxPliesPerGame wins
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        board.fromPositionString("2:3:0:0:P:A:-:0:0,0,5,0:0,0,5,0:A33a,B34");
+        octi::OctiGame *game = board.getGame();
+        game->setBasePlyCount(9);
+        game->setMaxPliesPerGame(10);
+        game->move("33a-35x");
+
+        CHECK_EQUAL(10, game->getTotalPlies());
+        CHECK_TRUE(game->isGameOver());
+        CHECK_EQUAL(octi::PLAYER_A, game->getWinner());
+        CHECK_FALSE(game->isMaxPliesDraw());
+        auto root = nlohmann::json::parse(board.serializeJson());
+        STRCMP_EQUAL("TOTAL_CAPTURE", root["termination"].get<std::string>().c_str());
+    }
+
+    // 1c. Stalemate victory on exact maxPliesPerGame wins
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        board.fromPositionString("2:3:0:0:P:A:-:0:0,0,5,0:0,0,0,0:A28a,A39a,B19c");
+        octi::OctiGame *game = board.getGame();
+        game->setBasePlyCount(19);
+        game->setMaxPliesPerGame(20);
+        game->move("28a-29");
+
+        CHECK_EQUAL(20, game->getTotalPlies());
+        CHECK_TRUE(game->isGameOver());
+        CHECK_EQUAL(octi::PLAYER_A, game->getWinner());
+        CHECK_FALSE(game->isMaxPliesDraw());
+        auto root = nlohmann::json::parse(board.serializeJson());
+        STRCMP_EQUAL("STALEMATE", root["termination"].get<std::string>().c_str());
+    }
+
+    // 2. Simultaneous noProgressDraw and maxPliesPerGame -> NO_PROGRESS_DRAW takes precedence
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        board.fromPositionString("2:3:0:0:P:A:-:0:4,0,23,0:4,0,23,0:A33ae,B37ae");
+        octi::OctiGame *game = board.getGame();
+        game->setNoProgressDrawLimit(6);
+        game->setMaxPliesPerGame(6);
+
+        for (int round = 0; round < 3; ++round) {
+            const bool even = (round % 2 == 0);
+            game->move(even ? "33ae-34" : "34ae-33");
+            game->move(even ? "37ae-36" : "36ae-37");
+        }
+        CHECK_EQUAL(6, game->getNoProgressPlies());
+        CHECK_EQUAL(6, game->getTotalPlies());
+        CHECK_TRUE(game->isGameOver());
+        CHECK_TRUE(game->isNoProgressDraw());
+        CHECK_FALSE(game->isMaxPliesDraw());
+        auto root = nlohmann::json::parse(board.serializeJson());
+        STRCMP_EQUAL("NO_PROGRESS_DRAW", root["termination"].get<std::string>().c_str());
+    }
+
+    // 3. Null-move-safe getTotalPlies() and OctiGameSnapshot::basePlyCount preservation
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        board.fromPositionString("2:3:0:0:P:A:-:0:4,0,23,0:4,0,23,0:A33ae,B37ae");
+        octi::OctiGame *game = board.getGame();
+        game->setBasePlyCount(140);
+        game->setMaxPliesPerGame(142);
+        game->setSearchMode(true);
+
+        octi::OctiGameSnapshot rootSnap = game->captureSnapshot();
+        CHECK_EQUAL(140, rootSnap.basePlyCount);
+        CHECK_EQUAL(140, game->getTotalPlies());
+
+        // Synthetic null move increments both _searchPlyOffset and _nullMoveDepth -> 0 net plies!
+        CHECK_TRUE(game->makeNullMove());
+        CHECK_TRUE(game->isInNullMove());
+        CHECK_EQUAL(140, game->getTotalPlies());
+
+        octi::OctiGameSnapshot afterNullSnap = game->captureSnapshot();
+        game->move("37ae-36"); // 1 real ply inside null-move subtree -> totalPlies == 141 (< 142)
+        CHECK_EQUAL(141, game->getTotalPlies());
+        CHECK_FALSE(game->isGameOver());
+
+        game->move("33ae-34"); // 2nd real ply inside null-move subtree -> totalPlies == 142 == maxPlies!
+        CHECK_EQUAL(142, game->getTotalPlies());
+        CHECK_TRUE(game->isGameOver());
+        CHECK_TRUE(game->isMaxPliesDraw());
+
+        game->restoreSnapshot(afterNullSnap);
+        CHECK_EQUAL(140, game->getTotalPlies());
+        CHECK_TRUE(game->unmakeNullMove());
+        CHECK_FALSE(game->isInNullMove());
+        CHECK_EQUAL(140, game->getTotalPlies());
+
+        game->restoreSnapshot(rootSnap);
+        CHECK_EQUAL(140, game->getBasePlyCount());
+        CHECK_EQUAL(140, game->getTotalPlies());
+    }
+
+    // 4. Undo and Redo across MAX_PLIES_DRAW restore playable turn and terminal draw cleanly
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        octi::OctiGame *game = board.getGame();
+        game->setMaxPliesPerGame(4);
+        game->start(octi::PLAYER_A);
+        game->move("33+a");
+        game->move("37+a");
+        game->move("53+a");
+        CHECK_FALSE(game->isGameOver());
+
+        game->move("57+a");
+        CHECK_EQUAL(4, game->getTotalPlies());
+        CHECK_TRUE(game->isGameOver());
+        CHECK_TRUE(game->isMaxPliesDraw());
+        CHECK_EQUAL(octi::PLAYER_UNDEF, game->getTurn());
+
+        game->undo();
+        CHECK_EQUAL(3, game->getTotalPlies());
+        CHECK_FALSE(game->isGameOver());
+        CHECK_FALSE(game->isMaxPliesDraw());
+        CHECK_EQUAL(octi::PLAYER_B, game->getTurn());
+
+        game->redo();
+        CHECK_EQUAL(4, game->getTotalPlies());
+        CHECK_TRUE(game->isGameOver());
+        CHECK_TRUE(game->isMaxPliesDraw());
+        CHECK_EQUAL(octi::PLAYER_UNDEF, game->getTurn());
+
+        game->undo();
+        game->move("77+e");
+        CHECK_EQUAL(4, game->getTotalPlies());
+        CHECK_TRUE(game->isGameOver());
+        CHECK_TRUE(game->isMaxPliesDraw());
+    }
+}
+
+TEST(ParameterizedDrawVarsAndMaxPliesTests, FaultMalformedJsonRuleVarsAndRapidCheckFuzzing)
+{
+    IGNORE_ALL_LEAKS_IN_TEST();
+
+    octi::OctiBoard src(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+    src.getGame()->start(octi::PLAYER_A);
+    src.getGame()->move("33+a");
+    src.getGame()->move("37+a");
+    const auto baseObj = nlohmann::json::parse(src.serializeJson());
+
+    const std::vector<std::string> npdKeys = {
+        "noProgressDraw", "no-progress-draw", "no_progress_draw"
+    };
+    const std::vector<std::string> mppKeys = {
+        "maxPliesPerGame", "max-plies-per-game", "max_plies_per_game"
+    };
+    const std::vector<nlohmann::json> badTypes = {
+        true, false, 12.5, 30.0, "30", nullptr,
+        nlohmann::json::array({30}),
+        nlohmann::json::object({{"v", 30}}),
+        static_cast<std::uint64_t>(18446744073709551615ULL)
+    };
+
+    for (const std::string &k : npdKeys) {
+        for (const auto &bad : badTypes) {
+            auto j = baseObj;
+            j.erase("noProgressDraw");
+            j[k] = bad;
+            octi::OctiBoard b;
+            CHECK_THROWS(octi::IllegalMoveSyntaxException, b.deserializeGame(j.dump()));
+        }
+        for (int outOfBounds : {-1, -1000, 1001, 50000}) {
+            auto j = baseObj;
+            j.erase("noProgressDraw");
+            j[k] = outOfBounds;
+            octi::OctiBoard b;
+            CHECK_THROWS(octi::IllegalMoveSyntaxException, b.deserializeGame(j.dump()));
+        }
+    }
+
+    for (const std::string &k : mppKeys) {
+        for (const auto &bad : badTypes) {
+            auto j = baseObj;
+            j.erase("maxPliesPerGame");
+            j[k] = bad;
+            octi::OctiBoard b;
+            CHECK_THROWS(octi::IllegalMoveSyntaxException, b.deserializeGame(j.dump()));
+        }
+        for (int outOfBounds : {-1, -100, 10001, 100000}) {
+            auto j = baseObj;
+            j.erase("maxPliesPerGame");
+            j[k] = outOfBounds;
+            octi::OctiBoard b;
+            CHECK_THROWS(octi::IllegalMoveSyntaxException, b.deserializeGame(j.dump()));
+        }
+    }
+
+    // Float literals that look integral in JSON text (e.g. 30.0 / 1e2) must also be rejected
+    {
+        octi::OctiBoard b;
+        CHECK_THROWS(
+            octi::IllegalMoveSyntaxException,
+            b.deserializeGame(
+                "{\"format\":\"octi.transcript.v3\",\"mode\":\"2P\",\"noProgressDraw\":30.0,\"plies\":[]}"));
+        CHECK_THROWS(
+            octi::IllegalMoveSyntaxException,
+            b.deserializeGame(
+                "{\"format\":\"octi.transcript.v3\",\"mode\":\"2P\",\"maxPliesPerGame\":1e2,\"plies\":[]}"));
+    }
+
+    // Replay overflow past maxPliesPerGame throws IllegalMoveException ("game is already over")
+    {
+        auto j = baseObj;
+        j["maxPliesPerGame"] = 1; // transcript has 2 plies!
+        octi::OctiBoard b;
+        CHECK_THROWS(octi::IllegalMoveException, b.deserializeGame(j.dump()));
+    }
+
+    // RapidCheck 1: Valid rule parameters + legal plies round-trip cleanly
+    bool validRoundTripPassed = rc::check(
+        "octi.transcript.v3 round-trips random valid noProgressDraw and maxPliesPerGame",
+        []() {
+            const int modeChoice = *rc::gen::inRange(0, 3);
+            const octi::OctiGameMode mode =
+                (modeChoice == 0) ? octi::GAME_MODE_2
+                                  : ((modeChoice == 1) ? octi::GAME_MODE_4 : octi::GAME_MODE_OFK);
+            const int npd = *rc::gen::inRange(0, octi::OCTI_MAX_NO_PROGRESS_DRAW_LIMIT + 1);
+            const int mpp = *rc::gen::inRange(0, octi::OCTI_MAX_PLIES_PER_GAME_LIMIT + 1);
+            const int targetPlies = *rc::gen::inRange(0, 9);
+
+            octi::OctiBoard board(mode);
+            octi::OctiGame *game = board.getGame();
+            game->setNoProgressDrawLimit(npd);
+            game->setMaxPliesPerGame(mpp);
+            game->start(octi::PLAYER_A);
+
+            for (int p = 0; p < targetPlies && !game->isGameOver(); ++p) {
+                std::vector<octi::OctiMove> moves = game->generateLegalMoves();
+                if (moves.empty()) {
+                    break;
+                }
+                const int idx = *rc::gen::inRange(0, static_cast<int>(moves.size()));
+                game->move(moves[static_cast<std::size_t>(idx)]);
+            }
+
+            const std::string jsonStr = board.serializeJson();
+            octi::OctiBoard replay;
+            replay.deserializeGame(jsonStr);
+            RC_ASSERT(replay.getGame()->getNoProgressDrawLimit() == npd);
+            RC_ASSERT(replay.getGame()->getMaxPliesPerGame() == mpp);
+            RC_ASSERT(replay.getGame()->getTotalPlies() == game->getTotalPlies());
+            RC_ASSERT(replay.getGame()->getNoProgressPlies() == game->getNoProgressPlies());
+            RC_ASSERT(replay.getGame()->isGameOver() == game->isGameOver());
+            RC_ASSERT(replay.getGame()->isNoProgressDraw() == game->isNoProgressDraw());
+            RC_ASSERT(replay.getGame()->isMaxPliesDraw() == game->isMaxPliesDraw());
+            RC_ASSERT(replay.toPositionString() == board.toPositionString());
+        });
+    CHECK_TRUE(validRoundTripPassed);
+
+    // RapidCheck 2: Malformed JSON headers always throw IllegalMoveSyntaxException cleanly
+    bool malformedFuzzPassed = rc::check(
+        "deserializeGame rejects fuzzed invalid noProgressDraw/maxPliesPerGame headers",
+        [&baseObj, &npdKeys, &mppKeys]() {
+            const bool fuzzNpd = *rc::gen::arbitrary<bool>();
+            const int keyIdx = *rc::gen::inRange(0, 3);
+            const std::string &key = fuzzNpd
+                ? npdKeys[static_cast<std::size_t>(keyIdx)]
+                : mppKeys[static_cast<std::size_t>(keyIdx)];
+            const int kind = *rc::gen::inRange(0, 6);
+
+            auto j = baseObj;
+            j.erase("noProgressDraw");
+            j.erase("maxPliesPerGame");
+
+            if (kind == 0) {
+                j[key] = *rc::gen::inRange(-100000, 0);
+            } else if (kind == 1) {
+                const int hiMin = fuzzNpd ? 1001 : 10001;
+                j[key] = *rc::gen::inRange(hiMin, hiMin + 100000);
+            } else if (kind == 2) {
+                j[key] = *rc::gen::arbitrary<bool>();
+            } else if (kind == 3) {
+                j[key] = *rc::gen::arbitrary<std::string>();
+            } else if (kind == 4) {
+                j[key] = nullptr;
+            } else {
+                const int num = *rc::gen::inRange(1, 500);
+                j[key] = static_cast<double>(num) + 0.25;
+            }
+
+            std::string raw = j.dump(
+                -1, ' ', false, nlohmann::json::error_handler_t::replace);
+            const int corruptMode = *rc::gen::inRange(0, 6);
+            if (corruptMode == 0 && raw.size() > 4) {
+                const int cut = *rc::gen::inRange(1, static_cast<int>(raw.size()));
+                raw.resize(static_cast<std::size_t>(cut));
+            } else if (corruptMode == 1 && raw.size() > 4) {
+                const int cut = *rc::gen::inRange(1, static_cast<int>(raw.size()));
+                raw.resize(static_cast<std::size_t>(cut));
+                raw += "\xE0\xFF";
+            }
+
+            octi::OctiBoard b;
+            bool threwSyntax = false;
+            try {
+                b.deserializeGame(raw);
+            } catch (const octi::IllegalMoveSyntaxException &) {
+                threwSyntax = true;
+            }
+            RC_ASSERT(threwSyntax);
+        });
+    CHECK_TRUE(malformedFuzzPassed);
+}
+
+TEST(ParameterizedDrawVarsAndMaxPliesTests,
+     OctiBotEngineMaxPliesHorizonZeroDrawLimitNmpTtBookAndLazySmp)
+{
+    octi::OctiBotEngine bot(octi::BotDifficulty::TACTICAL, 0x20261208ULL);
+    octi::BotTuningProfile prof = bot.tuningProfile();
+    prof.useOpeningBook = false;
+    prof.rootScoreJitter = 0;
+    prof.maxSearchDepth = 4;
+    prof.lazySmpThreads = 1;
+    prof.qsearchUseTt = true;
+    prof.timeBudgetMs = 2000;
+    bot.setTuningProfile(prof);
+
+    // 1. Losing side at totalPlies == maxPliesPerGame - 1 (with noProgressPlies == 0!)
+    //    steers for 0-score MAX_PLIES_DRAW on the SAME bot instance after searching unlimited
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_1);
+        board.fromPositionString("2:1:0:0:P:A:-:0:0,0,1,0:0,0,5,0:A19ce,B29,B34e,B54e");
+        octi::BotSearchStats statsUnlimited;
+        (void)bot.chooseMove(board, &statsUnlimited);
+        CHECK_TRUE(statsUnlimited.bestScore < -900000);
+
+        board.getGame()->setMaxPliesPerGame(300);
+        board.getGame()->setBasePlyCount(299);
+        CHECK_EQUAL(0, board.getGame()->getNoProgressPlies());
+        CHECK_EQUAL(299, board.getGame()->getTotalPlies());
+
+        octi::BotSearchStats statsCap;
+        std::string chosen = bot.chooseMove(board, &statsCap);
+        CHECK_FALSE(chosen.empty());
+        CHECK_EQUAL(0, statsCap.bestScore);
+
+        board.getGame()->move(chosen);
+        CHECK_TRUE(board.getGame()->isGameOver());
+        CHECK_TRUE(board.getGame()->isMaxPliesDraw());
+        CHECK_FALSE(board.getGame()->isNoProgressDraw());
+    }
+
+    // 2. Winning side converts before maxPliesPerGame (at basePlyCount=297 -> wins on ply 300;
+    //    at basePlyCount=298 on the SAME bot -> ply 300 hits MAX_PLIES_DRAW before A's 2nd turn!)
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_1);
+        const std::string winningFen = "2:1:0:0:P:A:-:0:0,0,1,0:0,0,0,0:A36,A19ce,B79g";
+        board.fromPositionString(winningFen);
+        board.getGame()->setMaxPliesPerGame(300);
+        board.getGame()->setBasePlyCount(297); // 298: A 36+a, 299: B 79g-69, 300: A 36a-37 WIN!
+
+        octi::BotSearchStats statsWinBeforeCap;
+        std::string chosenWin = bot.chooseMove(board, &statsWinBeforeCap);
+        STRCMP_EQUAL("36+a", chosenWin.c_str());
+        CHECK_TRUE(statsWinBeforeCap.bestScore > 900000);
+
+        // Now shift basePlyCount from 297 to 298 on the SAME bot (testing curPly TT salting!):
+        // 299: A move, 300: B 79g-69 -> MAX_PLIES_DRAW (0 score)
+        board.fromPositionString(winningFen);
+        board.getGame()->setMaxPliesPerGame(300);
+        board.getGame()->setBasePlyCount(298);
+        octi::BotSearchStats statsTooLate;
+        std::string chosenDraw = bot.chooseMove(board, &statsTooLate);
+        CHECK_FALSE(chosenDraw.empty());
+        CHECK_EQUAL(0, statsTooLate.bestScore);
+
+        // Immediate 1-ply victory on exact ply 300 (basePlyCount = 299) still wins!
+        board.fromPositionString("2:1:0:0:P:A:-:0:0,0,1,0:0,0,0,0:A36a,A19ce,B79g");
+        board.getGame()->setMaxPliesPerGame(300);
+        board.getGame()->setBasePlyCount(299);
+        octi::BotSearchStats statsExactFinalWin;
+        std::string exactWinMove = bot.chooseMove(board, &statsExactFinalWin);
+        STRCMP_EQUAL("36a-37", exactWinMove.c_str());
+        CHECK_TRUE(statsExactFinalWin.bestScore > 900000);
+    }
+
+    // 3. noProgressDraw == 0 NMP & QSearch TT safety + NMP suppression near maxPliesPerGame
+    {
+        octi::OctiBoard bMid(octi::GAME_MODE_2);
+        bMid.suppressBoardUpdateNotification(true);
+        bMid.fromPositionString(
+            "2:3:0:0:P:A:-:0:3,0,18,0:3,0,18,0:A44abh,A54ab,A73a,B37de,B57ef,B77f");
+        bMid.getGame()->setNoProgressDrawLimit(0);
+        bMid.getGame()->setNoProgressPlies(45);
+
+        octi::OctiBotEngine nmpBot(octi::BotDifficulty::TACTICAL, 0x20261208ULL);
+        octi::BotTuningProfile nmpProf =
+            octi::OctiBotEngine::defaultProfileForDifficulty(octi::BotDifficulty::TACTICAL);
+        nmpProf.useOpeningBook = false;
+        nmpProf.rootScoreJitter = 0;
+        nmpProf.lazySmpThreads = 1;
+        nmpProf.maxSearchDepth = 4;
+        nmpProf.rootBranchCap = 16;
+        nmpProf.treeBranchCap = 14;
+        nmpProf.nullMoveMinDepth = 2;
+        nmpProf.nullMoveReduction = 2;
+        nmpProf.qsearchUseTt = true;
+        nmpProf.timeBudgetMs = 10000;
+        nmpBot.setTuningProfile(nmpProf);
+
+        octi::BotSearchStats statsZeroLimit;
+        std::string mv = nmpBot.chooseMove(bMid, &statsZeroLimit);
+        CHECK_FALSE(mv.empty());
+        const octi::BotSearchDiagnostics diagZero = nmpBot.lastSearchDiagnostics();
+        CHECK_TRUE(diagZero.nullMoveTries > 0ULL);
+        CHECK_TRUE(diagZero.qsearchTtProbes > 0ULL);
+
+        // Near maxPliesPerGame horizon (basePlyCount = 97, maxPliesPerGame = 100): NMP suppressed
+        bMid.getGame()->setMaxPliesPerGame(100);
+        bMid.getGame()->setBasePlyCount(97);
+        nmpBot.resetSearchState(0x20261208ULL);
+        (void)nmpBot.chooseMove(bMid);
+        CHECK_EQUAL(0ULL, nmpBot.lastSearchDiagnostics().nullMoveTries);
+    }
+
+    // 4. lookupTranspositionBestMoveKey() dual-horizon salting (custom R7 limit & maxPliesPerGame)
+    {
+        octi::OctiBotEngine ttBot(octi::BotDifficulty::TACTICAL, 0x778899ULL);
+        octi::BotTuningProfile ttProf = prof;
+        ttProf.maxSearchDepth = 3;
+        ttProf.rootBranchCap = 12;
+        ttProf.treeBranchCap = 12;
+        ttBot.setTuningProfile(ttProf);
+
+        // 4a. Custom noProgressDrawLimit = 10 at noProgressPlies = 6 (>= 10/2, < 16)
+        octi::OctiBoard rootA(octi::GAME_MODE_2);
+        rootA.fromPositionString("2:3:0:0:P:A:-:0:4,0,20,0:4,0,20,0:A33abc,A54bc,B45efg,B57ef,B77g");
+        rootA.getGame()->setNoProgressDrawLimit(10);
+        rootA.getGame()->setNoProgressPlies(5); // quiet root move advances child to npp == 6!
+        // Force a quiet move by searching a quiet-move position:
+        octi::OctiBoard quietRoot(octi::GAME_MODE_2);
+        quietRoot.fromPositionString("2:3:0:0:P:A:-:0:0,0,0,0:0,0,0,0:A33ac,A53a,B37eg,B57e");
+        quietRoot.getGame()->setNoProgressDrawLimit(10);
+        quietRoot.getGame()->setNoProgressPlies(5);
+        std::string quietBest = ttBot.chooseMove(quietRoot);
+        CHECK_FALSE(quietBest.empty());
+
+        octi::OctiBoard quietChildSalted(octi::GAME_MODE_2);
+        quietChildSalted.fromPositionString(quietRoot.toPositionString());
+        quietChildSalted.getGame()->setNoProgressDrawLimit(10);
+        quietChildSalted.getGame()->setNoProgressPlies(5);
+        quietChildSalted.getGame()->move(quietBest); // now npp == 6 >= 5
+        CHECK_EQUAL(6, quietChildSalted.getGame()->getNoProgressPlies());
+        CHECK_TRUE(ttBot.lookupTranspositionBestMoveKey(quietChildSalted) != 0ULL);
+
+        octi::OctiBoard quietChildUnsalted(octi::GAME_MODE_2);
+        quietChildUnsalted.fromPositionString(quietChildSalted.toPositionString());
+        // Default limit 30, npp 0 -> unsalted key must NOT match salted TT entry
+        CHECK_EQUAL(0ULL, ttBot.lookupTranspositionBestMoveKey(quietChildUnsalted));
+
+        // 4b. maxPliesPerGame = 300 at basePlyCount = 285 (child curPly == 286, 286 + 20 >= 300)
+        ttBot.resetSearchState(0x778899ULL);
+        quietRoot.fromPositionString("2:3:0:0:P:A:-:0:0,0,0,0:0,0,0,0:A33ac,A53a,B37eg,B57e");
+        quietRoot.getGame()->setMaxPliesPerGame(300);
+        quietRoot.getGame()->setBasePlyCount(285);
+        std::string capBest = ttBot.chooseMove(quietRoot);
+        CHECK_FALSE(capBest.empty());
+
+        octi::OctiBoard capChildMatching(octi::GAME_MODE_2);
+        capChildMatching.fromPositionString(quietRoot.toPositionString());
+        capChildMatching.getGame()->setMaxPliesPerGame(300);
+        capChildMatching.getGame()->setBasePlyCount(285);
+        capChildMatching.getGame()->move(capBest); // totalPlies == 286
+        CHECK_TRUE(ttBot.lookupTranspositionBestMoveKey(capChildMatching) != 0ULL);
+
+        octi::OctiBoard capChildNoCap(octi::GAME_MODE_2);
+        capChildNoCap.fromPositionString(capChildMatching.toPositionString());
+        CHECK_EQUAL(0ULL, ttBot.lookupTranspositionBestMoveKey(capChildNoCap));
+    }
+
+    // 5. Opening book horizon guards (drawLimit == 0, custom drawLimit, maxPliesPerGame) & composite clone
+    {
+        octi::OctiBotEngine bookBot(octi::BotDifficulty::MASTER, 0x1234ULL);
+        octi::BotTuningProfile bookProf = bookBot.tuningProfile();
+        bookProf.useOpeningBook = true;
+        bookBot.setTuningProfile(bookProf);
+
+        octi::OctiBoard startBoard(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        startBoard.getGame()->start(octi::PLAYER_A);
+        std::string bookMove;
+        CHECK_TRUE(bookBot.probeOpeningBook(startBoard, bookMove));
+        CHECK_FALSE(bookMove.empty());
+
+        // drawLimit == 0 with noProgressPlies = 25 does NOT skip opening book
+        startBoard.getGame()->setNoProgressDrawLimit(0);
+        startBoard.getGame()->setNoProgressPlies(25);
+        CHECK_TRUE(bookBot.probeOpeningBook(startBoard, bookMove));
+
+        // Custom drawLimit = 10 with noProgressPlies = 5 (>= 10/2) skips opening book
+        startBoard.getGame()->setNoProgressDrawLimit(10);
+        startBoard.getGame()->setNoProgressPlies(5);
+        CHECK_FALSE(bookBot.probeOpeningBook(startBoard, bookMove));
+
+        // maxPliesPerGame = 50 with basePlyCount = 30 (30 + 20 >= 50) skips opening book
+        startBoard.getGame()->setNoProgressDrawLimit(30);
+        startBoard.getGame()->setNoProgressPlies(0);
+        startBoard.getGame()->setMaxPliesPerGame(50);
+        startBoard.getGame()->setBasePlyCount(30);
+        CHECK_FALSE(bookBot.probeOpeningBook(startBoard, bookMove));
+
+        // Synthetic 2-op composite book entry exercises clone site #1 (line 3789)
+        octi::OctiBoard compBoard(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3);
+        compBoard.fromPositionString("2:3:0:0:P:A:-:0:3,0,23,0:4,0,23,0:A33a,A33c,B37a");
+        bool mirrored = false;
+        const std::uint64_t compKey =
+            octi::OctiBotEngine::computeCanonicalOpeningHash(compBoard, &mirrored);
+        const std::string rawCompMove = "33a-34,33c-43";
+        const std::string tableMoveStr = mirrored
+            ? octi::OctiBotEngine::mirrorMoveNotation(rawCompMove, compBoard.getBoardWidth())
+            : rawCompMove;
+        const octi::OpeningBookEntry compEntry = {
+            compKey,
+            6,
+            1,
+            {
+                {tableMoveStr.c_str(), 150},
+                {nullptr, 0},
+                {nullptr, 0}
+            }
+        };
+        std::uint64_t rng = 0x55AAULL;
+        std::string probedComp;
+        compBoard.getGame()->setMaxPliesPerGame(100);
+        compBoard.getGame()->setBasePlyCount(10);
+        CHECK_TRUE(octi::OctiBotEngine::probeOpeningBookTable(
+            compBoard, &compEntry, 1, bookProf, rng, probedComp));
+        STRCMP_EQUAL(rawCompMove.c_str(), probedComp.c_str());
+
+        compBoard.getGame()->setBasePlyCount(80); // 80 + 20 >= 100 -> skipped!
+        CHECK_FALSE(octi::OctiBotEngine::probeOpeningBookTable(
+            compBoard, &compEntry, 1, bookProf, rng, probedComp));
+    }
+
+    // 6. searchTopMovesForBook & Lazy SMP helpers (diversify = false & true) propagate maxPliesPerGame
+    {
+        octi::OctiBoard board(octi::GAME_MODE_2, false, false, octi::GAME_BASES_1);
+        board.fromPositionString("2:1:0:0:P:A:-:0:0,0,1,0:0,0,5,0:A19ce,B29,B34e,B54e");
+        board.getGame()->setMaxPliesPerGame(300);
+        board.getGame()->setBasePlyCount(299);
+
+        for (bool diversify : {false, true}) {
+            octi::OctiBotEngine smpBot(octi::BotDifficulty::TACTICAL, 0xABCDEFULL);
+            octi::BotTuningProfile smpProf = prof;
+            smpProf.lazySmpThreads = 2;
+            smpProf.lazySmpDiversifyHelpers = diversify;
+            smpProf.qsearchUseTt = true;
+            smpProf.timeBudgetMs = 550;
+            smpProf.maxSearchDepth = 3;
+            smpBot.setTuningProfile(smpProf);
+
+            auto top = smpBot.searchTopMovesForBook(board, 3, 300, 3);
+            CHECK_FALSE(top.empty());
+            CHECK_EQUAL(0, top[0].score);
+
+            octi::BotSearchStats smpStats;
+            std::string smpMove = smpBot.chooseMove(board, &smpStats);
+            CHECK_FALSE(smpMove.empty());
+            CHECK_EQUAL(0, smpStats.bestScore);
+        }
+    }
+}
+
+TEST(ParameterizedDrawVarsAndMaxPliesTests, NetworkClientRuleVarsRoundTripAndRapidCheck)
+{
+    IGNORE_ALL_LEAKS_IN_TEST();
+    using Json = nlohmann::json;
+
+    // 1. parseTableSummary & parseGameView top-level, nested config, explicit 0, and omitted fallbacks
+    {
+        const octi::TableSummaryInfo tOmitted2P = octi::OctiNetworkClient::parseTableSummary(
+            R"({"room_id":"r-2p","mode":"2P","bases":3})");
+        CHECK_EQUAL(30, tOmitted2P.noProgressDraw);
+        CHECK_EQUAL(0, tOmitted2P.maxPliesPerGame);
+
+        const octi::TableSummaryInfo tOmitted4P = octi::OctiNetworkClient::parseTableSummary(
+            R"({"room_id":"r-4p","mode":"4P","bases":3})");
+        CHECK_EQUAL(60, tOmitted4P.noProgressDraw);
+        CHECK_EQUAL(0, tOmitted4P.maxPliesPerGame);
+
+        const octi::TableSummaryInfo tExplicitZero = octi::OctiNetworkClient::parseTableSummary(
+            R"({"room_id":"r-custom","mode":"2P","no_progress_draw":0,"max_plies_per_game":300})");
+        CHECK_EQUAL(0, tExplicitZero.noProgressDraw);
+        CHECK_EQUAL(300, tExplicitZero.maxPliesPerGame);
+
+        const octi::GameViewData gvCfg = octi::OctiNetworkClient::parseGameView(
+            R"({"room_id":"r-cfg","mode":"4P","config":{"no_progress_draw":0,"max_plies_per_game":240}})");
+        CHECK_EQUAL(0, gvCfg.noProgressDraw);
+        CHECK_EQUAL(240, gvCfg.maxPliesPerGame);
+
+        const octi::GameViewData gvOmitted4P = octi::OctiNetworkClient::parseGameView(
+            R"({"room_id":"r-leg4","mode":"4P","phase":"IN_PROGRESS"})");
+        CHECK_EQUAL(60, gvOmitted4P.noProgressDraw);
+        CHECK_EQUAL(0, gvOmitted4P.maxPliesPerGame);
+    }
+
+    // 2. CreateTableRequest POST body omits rule vars when < 0 and emits them when >= 0
+    {
+        std::mutex captureMtx;
+        std::vector<Json> capturedBodies;
+        httplib::Server mockSrv;
+        mockSrv.Post("/api/v1/tables",
+                     [&](const httplib::Request &req, httplib::Response &res) {
+                         {
+                             std::lock_guard<std::mutex> lk(captureMtx);
+                             capturedBodies.push_back(Json::parse(req.body));
+                         }
+                         res.status = 201;
+                         res.set_content(R"({"ok":true,"room_id":"mock-room","seat":1})",
+                                         "application/json");
+                     });
+        const int port = mockSrv.bind_to_any_port("127.0.0.1");
+        CHECK_TRUE(port > 0);
+        std::thread srvThread([&mockSrv]() { mockSrv.listen_after_bind(); });
+
+        std::unique_ptr<octi::OctiNetworkClient> client =
+            octi::OctiNetworkClient::createForLoopbackTest(port);
+
+        octi::CreateTableRequest defaultReq;
+        CHECK_EQUAL(-1, defaultReq.noProgressDraw);
+        CHECK_EQUAL(-1, defaultReq.maxPliesPerGame);
+        auto res1 = client->createTable(defaultReq);
+        CHECK_TRUE(res1.ok);
+
+        octi::CreateTableRequest customReq;
+        customReq.rated = false;
+        customReq.noProgressDraw = 0;
+        customReq.maxPliesPerGame = 180;
+        auto res2 = client->createTable(customReq);
+        CHECK_TRUE(res2.ok);
+
+        mockSrv.stop();
+        if (srvThread.joinable()) {
+            srvThread.join();
+        }
+
+        CHECK_EQUAL(2u, capturedBodies.size());
+        CHECK_FALSE(capturedBodies[0].contains("no_progress_draw"));
+        CHECK_FALSE(capturedBodies[0].contains("max_plies_per_game"));
+        CHECK_TRUE(capturedBodies[1].contains("no_progress_draw"));
+        CHECK_TRUE(capturedBodies[1].contains("max_plies_per_game"));
+        CHECK_EQUAL(0, capturedBodies[1]["no_progress_draw"].get<int>());
+        CHECK_EQUAL(180, capturedBodies[1]["max_plies_per_game"].get<int>());
+    }
+
+    // 3. RapidCheck invariant across top-level / nested config / omitted placements
+    bool rcNetPassed = rc::check(
+        "parseGameView and parseTableSummary parse and clamp draw rule variables consistently",
+        []() {
+            const int placement = *rc::gen::inRange(0, 4); // 0=top, 1=config, 2=both, 3=omitted
+            const bool is4P = *rc::gen::arbitrary<bool>();
+            const int rawNpd = *rc::gen::inRange(-50, 1500);
+            const int rawMpp = *rc::gen::inRange(-50, 15000);
+
+            Json payload = {
+                {"room_id", "rc-draw-vars"},
+                {"mode", is4P ? "4P" : "2P"},
+                {"phase", "IN_PROGRESS"}
+            };
+            if (placement == 0 || placement == 2) {
+                payload["no_progress_draw"] = rawNpd;
+                payload["max_plies_per_game"] = rawMpp;
+            }
+            if (placement == 1 || placement == 2) {
+                payload["config"] = {
+                    {"no_progress_draw", (placement == 2) ? 99 : rawNpd},
+                    {"max_plies_per_game", (placement == 2) ? 999 : rawMpp}
+                };
+            }
+
+            const std::string dumped = payload.dump();
+            const octi::GameViewData gv = octi::OctiNetworkClient::parseGameView(dumped);
+            const octi::TableSummaryInfo ts = octi::OctiNetworkClient::parseTableSummary(dumped);
+
+            if (placement == 3) {
+                const int expNpd = is4P ? 60 : 30;
+                RC_ASSERT(gv.noProgressDraw == expNpd);
+                RC_ASSERT(ts.noProgressDraw == expNpd);
+                RC_ASSERT(gv.maxPliesPerGame == 0);
+                RC_ASSERT(ts.maxPliesPerGame == 0);
+            } else {
+                const int expNpd = std::clamp(rawNpd, 0, octi::OCTI_MAX_NO_PROGRESS_DRAW_LIMIT);
+                const int expMpp = std::clamp(rawMpp, 0, octi::OCTI_MAX_PLIES_PER_GAME_LIMIT);
+                RC_ASSERT(gv.noProgressDraw == expNpd);
+                RC_ASSERT(ts.noProgressDraw == expNpd);
+                RC_ASSERT(gv.maxPliesPerGame == expMpp);
+                RC_ASSERT(ts.maxPliesPerGame == expMpp);
+            }
+        });
+    CHECK_TRUE(rcNetPassed);
 }
 
 int main(int argc, char **argv)

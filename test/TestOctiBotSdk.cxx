@@ -6840,6 +6840,273 @@ TEST(OctiBotMatchSpecParseTest, RapidCheckProperties) {
     CHECK_TRUE(inertWordsOk);
 }
 
+// ============================================================================
+// Parameterized Draw Variables, Robot-vs-Robot Max Plies & OFK Policy Parity
+// ============================================================================
+
+namespace {
+
+struct ObservedBoardDrawState {
+    int plyCount = -1;
+    int basePlyCount = -1;
+    int totalPlies = -1;
+    int noProgressPlies = -1;
+    int noProgressDrawLimit = -1;
+    int maxPliesPerGame = -1;
+};
+
+class DrawVarsSpyAgent : public StockAlphaBetaAgent {
+public:
+    using StockAlphaBetaAgent::StockAlphaBetaAgent;
+
+    std::mutex mu;
+    std::vector<ObservedBoardDrawState> calls;
+
+    std::string computeMove(const OctiBoard &board,
+                            const GameViewData &game,
+                            int mySeat,
+                            std::int64_t remainingClockMs,
+                            BotMoveTelemetry *outTelemetry = nullptr) override {
+        if (const OctiGame *g = board.getGame()) {
+            ObservedBoardDrawState obs;
+            obs.plyCount = game.plyCount;
+            obs.basePlyCount = g->getBasePlyCount();
+            obs.totalPlies = g->getTotalPlies();
+            obs.noProgressPlies = g->getNoProgressPlies();
+            obs.noProgressDrawLimit = g->getNoProgressDrawLimit();
+            obs.maxPliesPerGame = g->getMaxPliesPerGame();
+            std::lock_guard<std::mutex> lock(mu);
+            calls.push_back(obs);
+        }
+        return StockAlphaBetaAgent::computeMove(
+            board, game, mySeat, remainingClockMs, outTelemetry);
+    }
+};
+
+} // namespace
+
+TEST_GROUP(OctiBotDrawVarsAndMaxPliesSdkTest) {
+    std::unique_ptr<TestServerEnv> env;
+
+    void setup() override {
+        env = std::make_unique<TestServerEnv>();
+        CHECK_TRUE(env->port > 0);
+    }
+
+    void teardown() override {
+        env.reset();
+    }
+};
+
+TEST(OctiBotDrawVarsAndMaxPliesSdkTest, OfkAcceptBasesExemptionInPolicy) {
+    OctiBotConfigStore cfg;
+    cfg.set("accept_modes", "2P, OFK, 4P");
+    cfg.set("accept_bases", "3");
+    OctiBotPolicyEngine policy(cfg);
+
+    TableSummaryInfo tOfk;
+    tOfk.roomId = "r-ofk";
+    tOfk.mode = "OFK";
+    tOfk.bases = 1;
+    tOfk.allowRobots = true;
+    tOfk.phase = "WAITING_FOR_PLAYERS";
+    tOfk.seatsTotal = 2;
+    tOfk.seatsFilled = 1;
+    CHECK_TRUE(policy.isTableCompatible(tOfk, "owner_a", "bot_a"));
+
+    TableSummaryInfo t4p = tOfk;
+    t4p.roomId = "r-4p";
+    t4p.mode = "4P";
+    t4p.seatsTotal = 4;
+    CHECK_TRUE(policy.isTableCompatible(t4p, "owner_a", "bot_a"));
+
+    TableSummaryInfo t2p1b = tOfk;
+    t2p1b.roomId = "r-2p1b";
+    t2p1b.mode = "2P";
+    t2p1b.bases = 1;
+    CHECK_FALSE(policy.isTableCompatible(t2p1b, "owner_a", "bot_a"));
+
+    OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string reason;
+    OctiVariantSpec ofkSpec;
+    ofkSpec.mode = "OFK";
+    ofkSpec.bases = 1;
+    CHECK_TRUE_TEXT(runner.checkPolicyAndAgentSupportsVariant(ofkSpec, reason), reason.c_str());
+
+    OctiVariantSpec spec2p1b;
+    spec2p1b.mode = "2P";
+    spec2p1b.bases = 1;
+    CHECK_FALSE(runner.checkPolicyAndAgentSupportsVariant(spec2p1b, reason));
+}
+
+TEST(OctiBotDrawVarsAndMaxPliesSdkTest, RunnerPropagatesDrawVarsBasePlyCountAndMaxPliesDraw) {
+    auto owner = loginTestHuman(*env, "sub-drawvars-sdk-owner", "drawvars_sdk_owner");
+    CHECK_TRUE(owner.profile.playerId > 0);
+
+    auto r1 = env->store.createRobot(owner.profile.playerId, "drawvars_bot_a", "DrawVars Bot A");
+    auto r2 = env->store.createRobot(owner.profile.playerId, "drawvars_bot_b", "DrawVars Bot B");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r1.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r2.status));
+
+    auto makeBotCfg = [&](const std::string &name, const std::string &token) {
+        OctiBotConfigStore c;
+        c.set("server_host", "127.0.0.1");
+        c.set("server_port", std::to_string(env->port));
+        c.set("robot_name", name);
+        c.set("bot_token", token);
+        c.set("table_behavior", "idle");
+        c.set("verbosity", "0");
+        c.set("min_move_think_ms", "0");
+        c.set("max_search_depth", "2");
+        c.set("time_budget_ms", "50");
+        c.set("announce_move_search_chat", "false");
+        return c;
+    };
+
+    OctiBotConfigStore cfgA = makeBotCfg("drawvars_bot_a", r1.rawToken);
+    OctiBotConfigStore cfgB = makeBotCfg("drawvars_bot_b", r2.rawToken);
+
+    auto agentAUPtr = std::make_unique<DrawVarsSpyAgent>(cfgA);
+    auto agentBUPtr = std::make_unique<DrawVarsSpyAgent>(cfgB);
+    DrawVarsSpyAgent *spyA = agentAUPtr.get();
+    DrawVarsSpyAgent *spyB = agentBUPtr.get();
+
+    OctiBotRunner runnerA(std::move(agentAUPtr), cfgA);
+    OctiBotRunner runnerB(std::move(agentBUPtr), cfgB);
+    std::string err;
+    CHECK_TRUE_TEXT(runnerA.connectAndAuthenticate(err), err.c_str());
+    CHECK_TRUE_TEXT(runnerB.connectAndAuthenticate(err), err.c_str());
+    runnerA.start();
+    runnerB.start();
+
+    // 1. Custom unrated Robot-vs-Robot table with no_progress_draw = 0 and max_plies_per_game = 4
+    CreateTableRequest customReq;
+    customReq.mode = "2P";
+    customReq.bases = 3;
+    customReq.rated = false;
+    customReq.allowRobots = true;
+    customReq.seat = 1;
+    customReq.noProgressDraw = 0;
+    customReq.maxPliesPerGame = 4;
+
+    std::string roomId;
+    int seatA = 0;
+    CHECK_TRUE_TEXT(runnerA.hostRoomWithRequest(customReq, roomId, seatA, err), err.c_str());
+    CHECK_EQUAL(1, seatA);
+
+    OctiNetworkClient humanClient;
+    humanClient.setEndpoint("127.0.0.1", env->port);
+    humanClient.setSessionToken(owner.sessionToken);
+
+    auto lobbyRes = humanClient.fetchLobbyState();
+    CHECK_TRUE(lobbyRes.ok);
+    bool foundTable = false;
+    for (const auto &tbl : lobbyRes.data.tables) {
+        if (tbl.roomId == roomId) {
+            foundTable = true;
+            CHECK_EQUAL(0, tbl.noProgressDraw);
+            CHECK_EQUAL(4, tbl.maxPliesPerGame);
+        }
+    }
+    CHECK_TRUE(foundTable);
+
+    int seatB = 0;
+    CHECK_TRUE_TEXT(runnerB.joinRoomById(roomId, 2, seatB, err), err.c_str());
+    CHECK_EQUAL(2, seatB);
+
+    GameViewData finalGv;
+    for (int i = 0; i < 200; ++i) {
+        auto gvRes = humanClient.fetchGameView(roomId);
+        if (gvRes.ok && gvRes.data.phase == "FINISHED") {
+            finalGv = gvRes.data;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK_EQUAL("FINISHED", finalGv.phase);
+    CHECK_EQUAL("DRAW", finalGv.result);
+    CHECK_EQUAL("MAX_PLIES_DRAW", finalGv.termination);
+    CHECK_EQUAL(4, finalGv.plyCount);
+    CHECK_EQUAL(0, finalGv.noProgressDraw);
+    CHECK_EQUAL(4, finalGv.maxPliesPerGame);
+
+    {
+        std::lock_guard<std::mutex> lockA(spyA->mu);
+        std::lock_guard<std::mutex> lockB(spyB->mu);
+        CHECK_EQUAL(static_cast<std::size_t>(2u), spyA->calls.size());
+        CHECK_EQUAL(static_cast<std::size_t>(2u), spyB->calls.size());
+        CHECK_EQUAL(0, spyA->calls[0].plyCount);
+        CHECK_EQUAL(0, spyA->calls[0].basePlyCount);
+        CHECK_EQUAL(0, spyA->calls[0].totalPlies);
+        CHECK_EQUAL(0, spyA->calls[0].noProgressDrawLimit);
+        CHECK_EQUAL(4, spyA->calls[0].maxPliesPerGame);
+
+        CHECK_EQUAL(1, spyB->calls[0].plyCount);
+        CHECK_EQUAL(1, spyB->calls[0].basePlyCount);
+        CHECK_EQUAL(1, spyB->calls[0].totalPlies);
+        CHECK_EQUAL(0, spyB->calls[0].noProgressDrawLimit);
+        CHECK_EQUAL(4, spyB->calls[0].maxPliesPerGame);
+
+        CHECK_EQUAL(2, spyA->calls[1].plyCount);
+        CHECK_EQUAL(2, spyA->calls[1].basePlyCount);
+        CHECK_EQUAL(2, spyA->calls[1].totalPlies);
+
+        CHECK_EQUAL(3, spyB->calls[1].plyCount);
+        CHECK_EQUAL(3, spyB->calls[1].basePlyCount);
+        CHECK_EQUAL(3, spyB->calls[1].totalPlies);
+    }
+
+    // 2. Rated Human-vs-Robot table defaults to maxPliesPerGame == 0 and noProgressDraw == 30
+    (void) runnerA.leaveRoomById(roomId, err);
+    (void) runnerB.leaveRoomById(roomId, err);
+    {
+        std::lock_guard<std::mutex> lockA(spyA->mu);
+        spyA->calls.clear();
+    }
+
+    CreateTableRequest humanReq;
+    humanReq.mode = "2P";
+    humanReq.bases = 3;
+    humanReq.rated = true;
+    humanReq.allowRobots = true;
+    humanReq.seat = 1;
+    auto humanTbl = humanClient.createTable(humanReq);
+    CHECK_TRUE(humanTbl.ok);
+    const std::string humanRoomId = humanTbl.data.roomId;
+    CHECK_TRUE_TEXT(runnerA.joinRoomById(humanRoomId, 2, seatA, err), err.c_str());
+
+    auto hGv = humanClient.fetchGameView(humanRoomId);
+    CHECK_TRUE(hGv.ok);
+    CHECK_EQUAL(30, hGv.data.noProgressDraw);
+    CHECK_EQUAL(0, hGv.data.maxPliesPerGame);
+    OctiBoard hb(GAME_MODE_2, false, false, GAME_BASES_3);
+    hb.fromPositionString(hGv.data.fen);
+    const auto hMoves = hb.getGame()->generateLegalMoves();
+    CHECK_FALSE(hMoves.empty());
+    CHECK_TRUE(humanClient.submitMove(humanRoomId, hMoves.front().asString()).ok);
+
+    bool sawHumanBotTurn = false;
+    for (int i = 0; i < 120; ++i) {
+        {
+            std::lock_guard<std::mutex> lockA(spyA->mu);
+            if (!spyA->calls.empty()) {
+                CHECK_EQUAL(1, spyA->calls[0].plyCount);
+                CHECK_EQUAL(1, spyA->calls[0].basePlyCount);
+                CHECK_EQUAL(1, spyA->calls[0].totalPlies);
+                CHECK_EQUAL(30, spyA->calls[0].noProgressDrawLimit);
+                CHECK_EQUAL(0, spyA->calls[0].maxPliesPerGame);
+                sawHumanBotTurn = true;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK_TRUE(sawHumanBotTurn);
+
+    runnerA.stop();
+    runnerB.stop();
+}
+
 int main(int argc, char **argv) {
 #if !defined(_WIN32)
     ::signal(SIGPIPE, SIG_IGN);

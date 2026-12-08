@@ -198,6 +198,12 @@ const std::vector<RulebookSection> &rulebookSections()
             "Dual-Pool Elo & Arena Rules",
             "Human-Only Pool 1 vs Open Robot & Human Arena Pool 2 safeguards"
         },
+        {
+            "ch8",
+            "Chapter 8",
+            "Robot-Specific Rules",
+            "Robot-vs-Robot hard ply caps (300/200/240/100), MAX_PLIES_DRAW precedence & governance"
+        },
     };
     return kSections;
 }
@@ -241,7 +247,7 @@ std::string buildDesktopRulebookHtml(bool lightSurface)
        << "<h1>OCTI Official Illustrated Rulebook</h1>"
        << "<p style=\"color:" << dimHex << ";margin-bottom:6px;\">"
        << "Complete multi-variant rules, tactical mechanics, Appendix A edge cases, "
-       << "official move/FEN grammar, and Dual-Pool Elo competitive regulations."
+       << "official move/FEN grammar, Dual-Pool Elo competitive regulations, and Robot-Specific Rules."
        << "</p>"
        << "<p style=\"font-size:12px;color:" << subHex << ";margin-bottom:0px;\">"
        << "<b>Chapters:</b> "
@@ -251,7 +257,8 @@ std::string buildDesktopRulebookHtml(bool lightSurface)
        << "4. Victory &amp; 4P Elimination &bull; "
        << "5. 13-Variant Matrix &bull; "
        << "6. Notation &amp; OCTI-FEN &bull; "
-       << "7. Dual-Pool Elo Rules"
+       << "7. Dual-Pool Elo Rules &bull; "
+       << "8. Robot-Specific Rules"
        << "</p></td></tr></table>\n";
 
     /* Chapter 1 */
@@ -413,7 +420,9 @@ std::string buildDesktopRulebookHtml(bool lightSurface)
        << "<code>4P*</code> variant&mdash;complete without any <b>progress event</b>: pod capture (<code>x</code>, including <code>_SP</code> bonus preludes), "
        << "reserve pod deployment (<code>xy</code>) or liberation (<code>xy*</code>), prong/SuperProng insertion (<code>+d</code>/<code>+d!</code>), or "
        << "permanent <code>4P</code> player elimination. Evaluated at turn completion <b>after</b> base-occupation victory, total capture wipeout, and "
-       << "zero-legal-move stalemate checks (so winning on ply <code>30</code>/<code>60</code> still wins).</li>"
+       << "zero-legal-move stalemate checks (so winning on ply <code>30</code>/<code>60</code> still wins). The default threshold (<code>30</code> or <code>60</code>) "
+       << "is recorded as <code>noProgressDraw</code> in every game transcript (<code>0</code> disables the rule in custom unrated sessions); see "
+       << "<b>Chapter 8</b> for the additional Robot-vs-Robot hard ply cap (<code>MAX_PLIES_DRAW</code>).</li>"
        << "</ul>";
     appendFigureTable(os, "rule_10_4p_partnership.png",
                       "Figure 10: 4-Player Partnership (4P): diagonal allies A(33)&C(77) vs. B(37)&D(73), own-color stack [A55ab, A55f], partner pod C65cf, safe partner-base entry, and neutral 53/57.",
@@ -487,12 +496,21 @@ std::string buildDesktopRulebookHtml(bool lightSurface)
        << "<li><code>squares</code>: comma-separated pods in row-major order <code>&lt;Owner&gt;&lt;x&gt;&lt;y&gt;&lt;prongs&gt;</code> "
        << "(e.g., <code>A44ab!,B55e!</code>), or <code>-</code> if empty.</li>"
        << "<li><code>noProgressPlies</code> (optional trailing 12th/14th token): consecutive non-progress plies (<code>0..1000</code>, defaults to <code>0</code> when omitted; canonical <code>toPositionString()</code> emits the 11/13-token string).</li>"
+       << "</ul>"
+       << "<h3>Transcript Rule Parameters &amp; Termination Codes</h3>"
+       << "<ul>"
+       << "<li><code>noProgressDraw</code> (<code>octi.transcript.v3</code> JSON) / <code>NO_PROGRESS_DRAW</code> (<code>.octi</code> header): "
+       << "consecutive non-progress ply threshold (<code>0..1000</code>; defaults to <code>30</code> in <code>2P*</code>/<code>OFK</code> and <code>60</code> in <code>4P*</code>; <code>0</code> disables Rule R7).</li>"
+       << "<li><code>maxPliesPerGame</code> (<code>octi.transcript.v3</code> JSON) / <code>MAX_PLIES_PER_GAME</code> (<code>.octi</code> header): "
+       << "total game ply cap (<code>0..10000</code>; defaults to <code>0</code> = unlimited for all Human, Human-vs-Robot, and historical games; set automatically to <code>300</code>/<code>200</code>/<code>240</code>/<code>100</code> on online Robot-vs-Robot tables).</li>"
+       << "<li><code>termination</code> / <code>RESULT_REASON</code>: emits <code>NO_PROGRESS_DRAW</code> when Rule R7 triggers and <code>MAX_PLIES_DRAW</code> when <code>maxPliesPerGame</code> is reached without a win. "
+       << "Canonical <code>toPositionString()</code> always emits the 11/13-token <b>OCTI-FEN</b> string; <code>noProgressDraw</code> and <code>maxPliesPerGame</code> are game-level transcript parameters rather than FEN tokens.</li>"
        << "</ul></td></tr></table>\n";
 
     /* Chapter 7 */
     os << "<a name=\"ch7\"></a>\n"
        << "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"12\" "
-       << "style=\"margin-bottom:8px;border:1px solid " << lineHex
+       << "style=\"margin-bottom:14px;border:1px solid " << lineHex
        << ";background-color:" << cardBg << ";\"><tr><td>"
        << "<h2>Chapter 7 &mdash; Dual-Pool Elo &amp; Competitive Arena Rules</h2>"
        << "<p>Official ratings begin at <b>1200 Elo</b> on three independent 1v1 variant ladders: "
@@ -515,6 +533,66 @@ std::string buildDesktopRulebookHtml(bool lightSurface)
        << "<li><b>Robot-vs-Robot Pair Cap &amp; Early-Resign Guard:</b> Robot-vs-Robot matches are capped at <b>4 rated games per rolling 24-hour window</b> per unordered robot pair "
        << "(5th+ auto-downgrades to casual; no daily cap across distinct opponent robots), and resignations before <b>8 plies</b> record 0 Elo delta.</li>"
        << "</ul></td></tr></table>"
+       << "</td></tr></table>\n";
+
+    /* Chapter 8 */
+    os << "<a name=\"ch8\"></a>\n"
+       << "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"12\" "
+       << "style=\"margin-bottom:8px;border:1px solid " << lineHex
+       << ";background-color:" << cardBg << ";\"><tr><td>"
+       << "<h2>Chapter 8 &mdash; Robot-Specific Rules</h2>"
+       << "<p>Online matches in which <b>every seated participant is a registered API robot</b> "
+       << "(both seats in <code>2P*</code> and <code>OFK</code>; all 4 seats in <code>4P*</code>&mdash;across casual, rated Pool 2, and tournament tables) "
+       << "enforce a variant-appropriate hard ply cap (<code>maxPliesPerGame</code>, termination <code>MAX_PLIES_DRAW</code>).</p>"
+       << "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"9\" style=\"margin-bottom:10px;border-left:4px solid "
+       << subHex << ";background-color:" << altBg << ";\"><tr><td>"
+       << "<b>Human &amp; Mixed Matches Have No Hard Ply Cap:</b> Any match with at least one human seat&mdash;including "
+       << "Human-vs-Human, Human-vs-Robot, <code>4P*</code> mixed tables (such as 3 robots + 1 human), classroom seat-pass tables, "
+       << "and offline local or local AI bot play&mdash;always runs with <code>maxPliesPerGame = 0</code> (<b>unlimited plies</b>)."
+       << "</td></tr></table>"
+       << "<ul>"
+       << "<li><b>Why Robot-vs-Robot Needs a Hard Ply Cap (R7 Liberation-Loop Guard):</b> Under Rule R7 (<code>NO_PROGRESS_DRAW</code>), "
+       << "<code>noProgressPlies</code> resets to <code>0</code> on any capture (<code>x</code>), reserve pod deployment (<code>xy</code>), "
+       << "pod liberation (<code>xy*</code>), prong/SuperProng insertion (<code>+d</code>/<code>+d!</code>), or <code>4P</code> elimination. "
+       << "In <code>2P_3B*</code> and <code>4P*</code>, two robots occupying bases with <code>capturedPods &ge; 1</code> can repeatedly liberate "
+       << "an empty pod (<code>xy*</code>) and recapture it (<code>x</code>), resetting <code>noProgressPlies = 0</code> indefinitely without "
+       << "depleting pods or prongs. Enforcing <code>maxPliesPerGame</code> across all 13 variants guarantees bounded termination while preserving genuine decisive endgames.</li>"
+       << "<li><b>Turn-Completion Evaluation Precedence:</b> At the completion of every full turn, conditions are checked in strict priority order: "
+       << "(1) base-occupation victory (<code>BASE_OCCUPATION</code> / <code>BASE_CAPTURE</code>), "
+       << "(2) total-capture wipeout victory (<code>TOTAL_CAPTURE</code>), "
+       << "(3) zero-legal-move stalemate victory (<code>STALEMATE</code>), "
+       << "(4) no-progress draw (<code>noProgressDraw &gt; 0</code> and <code>noProgressPlies &ge; noProgressDraw</code> &rarr; <code>NO_PROGRESS_DRAW</code>), and "
+       << "(5) hard ply cap draw (<code>maxPliesPerGame &gt; 0</code> and total plies <code>&ge; maxPliesPerGame</code> &rarr; <code>MAX_PLIES_DRAW</code>). "
+       << "Winning or stalemating on the exact final ply still wins immediately, and if both draw thresholds are reached on the same ply, "
+       << "<code>NO_PROGRESS_DRAW</code> takes precedence over <code>MAX_PLIES_DRAW</code>.</li>"
+       << "<li><b>Player-Agnostic Engine &amp; Transcript Parameters:</b> Both <code>noProgressDraw</code> and <code>maxPliesPerGame</code> are general, "
+       << "player-agnostic game parameters (<code>0</code> = disabled or unlimited); robot-vs-robot policy is applied solely by the server when a table starts. "
+       << "All historical archived games played before the hard ply cap carry <code>maxPliesPerGame = 0</code>.</li>"
+       << "</ul>"
+       << "<h3>Robot-vs-Robot Hard Ply Cap Matrix (All 13 Variants)</h3>"
+       << "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"6\" border=\"1\" "
+       << "style=\"border-collapse:collapse;border-color:" << lineHex << ";font-size:12.5px;margin-bottom:10px;\">"
+       << "<tr bgcolor=\"" << thBg << "\">"
+       << "<th align=\"left\">Variant Family</th><th align=\"left\">Variants Covered</th>"
+       << "<th align=\"left\">Default <code>noProgressDraw</code></th>"
+       << "<th align=\"left\">Robot-vs-Robot <code>maxPliesPerGame</code></th>"
+       << "<th align=\"left\">Human / Mixed</th></tr>"
+       << "<tr><td><code>2P_3B*</code></td><td><code>2P_3B, 2P_3B_SP, 2P_3B_ED, 2P_3B_SPED</code></td>"
+       << "<td><code>30</code> (15 turns/player)</td><td><b><code>300</code></b> (150 turns/player)</td><td><code>0</code> (Unlimited)</td></tr>"
+       << "<tr><td><code>2P_1B*</code></td><td><code>2P_1B, 2P_1B_SP, 2P_1B_ED, 2P_1B_SPED</code></td>"
+       << "<td><code>30</code> (15 turns/player)</td><td><b><code>200</code></b> (100 turns/player)</td><td><code>0</code> (Unlimited)</td></tr>"
+       << "<tr><td><code>4P*</code></td><td><code>4P, 4P_SP, 4P_ED, 4P_SPED</code></td>"
+       << "<td><code>60</code> (15 full rounds)</td><td><b><code>240</code></b> (60 full rounds)</td><td><code>0</code> (Unlimited)</td></tr>"
+       << "<tr><td><code>OFK</code></td><td><code>OFK</code></td>"
+       << "<td><code>30</code> (15 turns/player)</td><td><b><code>100</code></b> (50 turns/player)</td><td><code>0</code> (Unlimited)</td></tr>"
+       << "</table>"
+       << "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"9\" style=\"border-left:4px solid "
+       << headHex << ";background-color:" << altBg << ";\"><tr><td>"
+       << "<b>Summary of Competitive Robot Governance:</b> In Pool 2 (Chapter 7), a <code>MAX_PLIES_DRAW</code> result is scored as a standard "
+       << "<code>0.5</code> Elo draw (with cross-owner <code>K = 32</code>, same-owner <code>K = 16</code>, a 4-rated-games/24h pair cap per unordered robot pair, "
+       << "and an 8-ply early-resign 0-Elo guard). In automated Tournaments, <code>MAX_PLIES_DRAW</code> awards <code>0.5</code> Swiss match points "
+       << "or triggers the configured Knockout tiebreak replay."
+       << "</td></tr></table>"
        << "</td></tr></table>\n";
 
     os << "</body></html>\n";

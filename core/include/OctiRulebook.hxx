@@ -15,7 +15,7 @@
 namespace octi {
 
 constexpr std::size_t OCTI_RULEBOOK_IMAGE_COUNT = 12u;
-constexpr std::size_t OCTI_RULEBOOK_CHAPTER_COUNT = 7u;
+constexpr std::size_t OCTI_RULEBOOK_CHAPTER_COUNT = 8u;
 
 struct RulebookSection {
     const char *id;

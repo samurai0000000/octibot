@@ -1,6 +1,6 @@
 # OCTIBOT - AI Robot Starter Toolkit & SDK for OCTI
 
-**Version: 1.12.0**
+**Version: 1.13.0**
 
 Copyright (C) 2026, Charles Chiou
 

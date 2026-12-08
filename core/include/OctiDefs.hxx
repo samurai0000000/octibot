@@ -42,6 +42,14 @@ constexpr const char *OCTI_DATA_ATTRIBUTION = OCTI_DATA_ATTRIBUTION_DEFAULT;
 constexpr int OCTI_NO_PROGRESS_DRAW_PLIES_2P = 30;
 constexpr int OCTI_NO_PROGRESS_DRAW_PLIES_4P = 60;
 
+constexpr int OCTI_ROBOT_MAX_PLIES_2P_3B = 300;
+constexpr int OCTI_ROBOT_MAX_PLIES_2P_1B = 200;
+constexpr int OCTI_ROBOT_MAX_PLIES_4P    = 240;
+constexpr int OCTI_ROBOT_MAX_PLIES_OFK   = 100;
+
+constexpr int OCTI_MAX_NO_PROGRESS_DRAW_LIMIT = 1000;
+constexpr int OCTI_MAX_PLIES_PER_GAME_LIMIT   = 10000;
+
 enum OctiGameMode {
     GAME_MODE_UNDEF = 0,
     GAME_MODE_2     = 1,
@@ -53,6 +61,38 @@ enum OctiGameBases {
     GAME_BASES_1 = 1,
     GAME_BASES_3 = 3,
 };
+
+inline int defaultNoProgressDrawLimit(OctiGameMode mode)
+{
+    return (mode == GAME_MODE_4)
+        ? OCTI_NO_PROGRESS_DRAW_PLIES_4P
+        : OCTI_NO_PROGRESS_DRAW_PLIES_2P;
+}
+
+inline int defaultRobotMaxPliesForVariant(OctiGameMode mode,
+                                          OctiGameBases bases,
+                                          bool useSuperProngs,
+                                          bool useEdgelessBoard)
+{
+    (void)useSuperProngs;
+    (void)useEdgelessBoard;
+    if (mode == GAME_MODE_OFK) return OCTI_ROBOT_MAX_PLIES_OFK;
+    if (mode == GAME_MODE_4)   return OCTI_ROBOT_MAX_PLIES_4P;
+    return (bases == GAME_BASES_1) ? OCTI_ROBOT_MAX_PLIES_2P_1B
+                                   : OCTI_ROBOT_MAX_PLIES_2P_3B;
+}
+
+inline int defaultRobotMaxPliesForVariant(OctiGameMode mode,
+                                          int bases,
+                                          bool useSuperProngs,
+                                          bool useEdgelessBoard)
+{
+    return defaultRobotMaxPliesForVariant(
+        mode,
+        (bases == 1) ? GAME_BASES_1 : GAME_BASES_3,
+        useSuperProngs,
+        useEdgelessBoard);
+}
 
 enum OctiPlayer {
     PLAYER_UNDEF = 0,

@@ -240,8 +240,9 @@ bool OctiBotPolicyEngine::isTableCompatible(const TableSummaryInfo &table,
         return false;
     }
 
-    // Bases filter
-    if (_acceptBases != "any" && std::to_string(table.bases) != _acceptBases) {
+    // Bases filter (only applies to 2P; 4P and OFK have fixed base counts)
+    if (_acceptBases != "any" && table.mode != "OFK" && table.mode != "4P" &&
+        std::to_string(table.bases) != _acceptBases) {
         return false;
     }
 

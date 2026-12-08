@@ -97,6 +97,7 @@ struct OctiGameSnapshot {
     int searchPlyOffset = 0;
     int nullMoveDepth = 0;
     int noProgressPlies = 0;
+    int basePlyCount = 0;
     std::vector<OctiPlyMetadata> plyMetadata;
     OctiPlyMetadata lastPlyMeta;
 };
@@ -134,16 +135,45 @@ public:
 
     int getNoProgressPlies() const { return _noProgressPlies; }
     void setNoProgressPlies(int plies) { _noProgressPlies = (plies > 0) ? plies : 0; }
-    int getNoProgressDrawLimit() const
+    int getNoProgressDrawLimit() const { return _noProgressDrawLimit; }
+    void setNoProgressDrawLimit(int plies)
     {
-        return (_mode == GAME_MODE_4)
-            ? OCTI_NO_PROGRESS_DRAW_PLIES_4P
-            : OCTI_NO_PROGRESS_DRAW_PLIES_2P;
+        if (plies < 0) {
+            _noProgressDrawLimit = 0;
+        } else if (plies > OCTI_MAX_NO_PROGRESS_DRAW_LIMIT) {
+            _noProgressDrawLimit = OCTI_MAX_NO_PROGRESS_DRAW_LIMIT;
+        } else {
+            _noProgressDrawLimit = plies;
+        }
+    }
+    int getMaxPliesPerGame() const { return _maxPliesPerGame; }
+    void setMaxPliesPerGame(int plies)
+    {
+        if (plies < 0) {
+            _maxPliesPerGame = 0;
+        } else if (plies > OCTI_MAX_PLIES_PER_GAME_LIMIT) {
+            _maxPliesPerGame = OCTI_MAX_PLIES_PER_GAME_LIMIT;
+        } else {
+            _maxPliesPerGame = plies;
+        }
+    }
+    int getBasePlyCount() const { return _basePlyCount; }
+    void setBasePlyCount(int plies) { _basePlyCount = (plies > 0) ? plies : 0; }
+    int getTotalPlies() const
+    {
+        return _basePlyCount + static_cast<int>(_history.size()) +
+               (_searchPlyOffset - _nullMoveDepth);
     }
     bool isNoProgressDraw() const
     {
         return _gameOver && !_gameResigned && _winner == PLAYER_UNDEF &&
-               _noProgressPlies >= getNoProgressDrawLimit();
+               _noProgressDrawLimit > 0 && _noProgressPlies >= _noProgressDrawLimit;
+    }
+    bool isMaxPliesDraw() const
+    {
+        return _gameOver && !_gameResigned && _winner == PLAYER_UNDEF &&
+               !isNoProgressDraw() &&
+               _maxPliesPerGame > 0 && getTotalPlies() >= _maxPliesPerGame;
     }
 
     bool isPlayerEliminated(OctiPlayer p) const;
@@ -268,6 +298,9 @@ private:
     int _searchPlyOffset = 0;
     int _nullMoveDepth = 0;
     int _noProgressPlies = 0;
+    int _noProgressDrawLimit = OCTI_NO_PROGRESS_DRAW_PLIES_2P;
+    int _maxPliesPerGame = 0;
+    int _basePlyCount = 0;
 };
 
 } // namespace octi

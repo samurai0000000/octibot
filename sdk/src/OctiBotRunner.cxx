@@ -3152,7 +3152,8 @@ bool OctiBotRunner::checkPolicyAndAgentSupportsVariant(const OctiVariantSpec &sp
     std::string acceptBases = lowerLocal(trimLocal(_config.getString("accept_bases", "any")));
     if (!acceptBases.empty() && acceptBases != "any") {
         bool basesOk = (std::to_string(normSpec.bases) == acceptBases) ||
-                       (normSpec.mode == "4P" && (acceptBases == "1" || acceptBases == "3"));
+                       ((normSpec.mode == "4P" || normSpec.mode == "OFK") &&
+                        (acceptBases == "1" || acceptBases == "3"));
         if (!basesOk) {
             outReason = "Policy accept_bases rejects " + formatVariantLabel(normSpec) + ".";
             return false;
@@ -5360,9 +5361,12 @@ void OctiBotRunner::playEngineTurn() {
         }
         if (!fen.empty()) {
             _activeBoard->fromPositionString(fen);
-            if (_activeBoard->getGame()) {
-                _activeBoard->getGame()->setNoProgressPlies(_activeGameView.noProgressPlies);
-            }
+        }
+        if (OctiGame *g = _activeBoard->getGame()) {
+            g->setNoProgressPlies(_activeGameView.noProgressPlies);
+            g->setNoProgressDrawLimit(_activeGameView.noProgressDraw);
+            g->setMaxPliesPerGame(_activeGameView.maxPliesPerGame);
+            g->setBasePlyCount(_activeGameView.plyCount);
         }
     }
 

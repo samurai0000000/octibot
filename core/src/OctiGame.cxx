@@ -76,6 +76,9 @@ OctiGame::OctiGame(OctiBoard *board,
     , _turn(PLAYER_UNDEF)
     , _winner(PLAYER_UNDEF)
     , _hasPreparedMove(false)
+    , _noProgressDrawLimit(defaultNoProgressDrawLimit(mode))
+    , _maxPliesPerGame(0)
+    , _basePlyCount(0)
 {
 }
 
@@ -321,6 +324,7 @@ void OctiGame::reset()
     _searchPlyOffset = 0;
     _nullMoveDepth = 0;
     _noProgressPlies = 0;
+    _basePlyCount = 0;
 
     for (int p = 0; p < 5; p++) {
         _players[p] = OctiPlayerState();
@@ -564,10 +568,16 @@ void OctiGame::executeMoveInternal(const OctiMove &m, bool isRedo)
                     _winner = (mover == PLAYER_A || mover == PLAYER_C) ? PLAYER_A : PLAYER_B;
                 }
             }
-            if (!_gameOver && _noProgressPlies >= getNoProgressDrawLimit()) {
-                _gameOver = true;
-                _winner = PLAYER_UNDEF;
-                _turn = PLAYER_UNDEF;
+            if (!_gameOver) {
+                const bool hitNoProgress =
+                    (_noProgressDrawLimit > 0 && _noProgressPlies >= _noProgressDrawLimit);
+                const bool hitMaxPlies =
+                    (_maxPliesPerGame > 0 && getTotalPlies() >= _maxPliesPerGame);
+                if (hitNoProgress || hitMaxPlies) {
+                    _gameOver = true;
+                    _winner = PLAYER_UNDEF;
+                    _turn = PLAYER_UNDEF;
+                }
             }
         }
         return;
@@ -616,10 +626,16 @@ void OctiGame::executeMoveInternal(const OctiMove &m, bool isRedo)
                 _winner = (mover == PLAYER_A || mover == PLAYER_C) ? PLAYER_A : PLAYER_B;
             }
         }
-        if (!_gameOver && _noProgressPlies >= getNoProgressDrawLimit()) {
-            _gameOver = true;
-            _winner = PLAYER_UNDEF;
-            _turn = PLAYER_UNDEF;
+        if (!_gameOver) {
+            const bool hitNoProgress =
+                (_noProgressDrawLimit > 0 && _noProgressPlies >= _noProgressDrawLimit);
+            const bool hitMaxPlies =
+                (_maxPliesPerGame > 0 && getTotalPlies() >= _maxPliesPerGame);
+            if (hitNoProgress || hitMaxPlies) {
+                _gameOver = true;
+                _winner = PLAYER_UNDEF;
+                _turn = PLAYER_UNDEF;
+            }
         }
     }
 
@@ -4392,13 +4408,15 @@ std::string OctiGame::serializeJson(const OctiGameMetadata &meta) const
 
     root["winner"] = playerToString(_winner);
     root["noProgressPlies"] = _noProgressPlies;
+    root["noProgressDraw"] = _noProgressDrawLimit;
+    root["maxPliesPerGame"] = _maxPliesPerGame;
 
     std::string term = meta.termination;
     if (term.empty()) {
         if (_gameResigned) {
             term = "RESIGNATION";
         } else if (_gameOver && _winner == PLAYER_UNDEF) {
-            term = "NO_PROGRESS_DRAW";
+            term = isMaxPliesDraw() ? "MAX_PLIES_DRAW" : "NO_PROGRESS_DRAW";
         } else if (_gameOver && _winner != PLAYER_UNDEF) {
             bool baseOccupation = false;
             if (_board) {
@@ -4630,6 +4648,7 @@ OctiGameSnapshot OctiGame::captureSnapshot() const
     snap.searchPlyOffset = _searchPlyOffset;
     snap.nullMoveDepth = _nullMoveDepth;
     snap.noProgressPlies = _noProgressPlies;
+    snap.basePlyCount = _basePlyCount;
     if (!_searchMode) {
         snap.plyMetadata = _plyMetadata;
     }
@@ -4662,6 +4681,7 @@ void OctiGame::restoreSnapshot(const OctiGameSnapshot &snap)
     _searchPlyOffset = snap.searchPlyOffset;
     _nullMoveDepth = snap.nullMoveDepth;
     _noProgressPlies = snap.noProgressPlies;
+    _basePlyCount = snap.basePlyCount;
     if (!_searchMode) {
         _plyMetadata = snap.plyMetadata;
     }

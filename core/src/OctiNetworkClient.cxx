@@ -297,6 +297,52 @@ PlayerProfileInfo parsePlayerProfile(const Json &j)
     return p;
 }
 
+int parseClampedRuleInt(const Json &j,
+                        const Json *cfg,
+                        const char *key,
+                        int defaultVal,
+                        int maxVal)
+{
+    auto extract = [maxVal](const Json &v) -> int {
+        if (v.is_number_unsigned()) {
+            const std::uint64_t u = v.get<std::uint64_t>();
+            return (u > static_cast<std::uint64_t>(maxVal))
+                ? maxVal
+                : static_cast<int>(u);
+        }
+        const std::int64_t s = v.get<std::int64_t>();
+        if (s <= 0) {
+            return 0;
+        }
+        if (s >= static_cast<std::int64_t>(maxVal)) {
+            return maxVal;
+        }
+        return static_cast<int>(s);
+    };
+    if (j.contains(key) && !j[key].is_boolean() &&
+        j[key].is_number_integer()) {
+        return extract(j[key]);
+    }
+    if (cfg != nullptr && cfg->contains(key) &&
+        !(*cfg)[key].is_boolean() &&
+        (*cfg)[key].is_number_integer()) {
+        return extract((*cfg)[key]);
+    }
+    return defaultVal;
+}
+
+OctiGameMode parsedModeForRuleDefault(const std::string &modeStr,
+                                      const std::string &variantStr)
+{
+    if (modeStr == "4P" || modeStr == "4" || variantStr.rfind("4P", 0) == 0) {
+        return GAME_MODE_4;
+    }
+    if (modeStr == "OFK" || variantStr == "OFK") {
+        return GAME_MODE_OFK;
+    }
+    return GAME_MODE_2;
+}
+
 TableSummaryInfo parseTableSummaryJson(const Json &j)
 {
     TableSummaryInfo t;
@@ -416,6 +462,15 @@ TableSummaryInfo parseTableSummaryJson(const Json &j)
         "observer_count", static_cast<int>(t.observerHandles.size()));
     const Json *cfg =
         (j.contains("config") && j["config"].is_object()) ? &j["config"] : nullptr;
+    const OctiGameMode tMode = parsedModeForRuleDefault(t.mode, t.variant);
+    t.noProgressDraw = parseClampedRuleInt(
+        j, cfg, "no_progress_draw",
+        defaultNoProgressDrawLimit(tMode),
+        OCTI_MAX_NO_PROGRESS_DRAW_LIMIT);
+    t.maxPliesPerGame = parseClampedRuleInt(
+        j, cfg, "max_plies_per_game",
+        0,
+        OCTI_MAX_PLIES_PER_GAME_LIMIT);
     if (j.contains("is_tournament_room") &&
         j["is_tournament_room"].is_boolean()) {
         t.isTournamentRoom = j["is_tournament_room"].get<bool>();
@@ -617,6 +672,15 @@ GameViewData parseGameViewJson(const Json &j)
         j.value("ttl_remaining_ms", static_cast<std::int64_t>(-1));
     const Json *cfg =
         (j.contains("config") && j["config"].is_object()) ? &j["config"] : nullptr;
+    const OctiGameMode vMode = parsedModeForRuleDefault(v.mode, v.variant);
+    v.noProgressDraw = parseClampedRuleInt(
+        j, cfg, "no_progress_draw",
+        defaultNoProgressDrawLimit(vMode),
+        OCTI_MAX_NO_PROGRESS_DRAW_LIMIT);
+    v.maxPliesPerGame = parseClampedRuleInt(
+        j, cfg, "max_plies_per_game",
+        0,
+        OCTI_MAX_PLIES_PER_GAME_LIMIT);
     if (j.contains("is_tournament_room") &&
         j["is_tournament_room"].is_boolean()) {
         v.isTournamentRoom = j["is_tournament_room"].get<bool>();
@@ -3163,6 +3227,12 @@ ApiResult<CreateTableResponse> OctiNetworkClient::createTable(
     body["seat"] = req.seat;
     if (!req.passcode.empty()) {
         body["passcode"] = req.passcode;
+    }
+    if (req.noProgressDraw >= 0) {
+        body["no_progress_draw"] = req.noProgressDraw;
+    }
+    if (req.maxPliesPerGame >= 0) {
+        body["max_plies_per_game"] = req.maxPliesPerGame;
     }
     if (req.timeControlEnabled && req.initialMs > 0) {
         Json tc;
