@@ -165,6 +165,8 @@ public:
     const OctiBotPolicyEngine &policyEngine() const { return _policy; }
     OctiNetworkClient &networkClient() { return _client; }
     const OctiNetworkClient &networkClient() const { return _client; }
+    void setResourceGroup(const std::string &resourceGroup);
+    std::string resourceGroup() const;
     OctiBotAgent *agent() { return _agent.get(); }
     const OctiBotAgent *agent() const { return _agent.get(); }
 
@@ -523,6 +525,8 @@ protected:
         std::unique_ptr<OctiBotAgent> agent,
         const OctiBotConfigStore &config,
         const std::string &customEndpoint) const;
+    virtual void prepareRunnersBeforeConnect(
+        const std::vector<std::unique_ptr<OctiBotRunner>> &candidates);
     virtual void onBeforeRunnerStart(OctiBotRunner &runner,
                                      const OctiBotConfigStore &resolvedConfig);
     virtual void onFleetStarted();

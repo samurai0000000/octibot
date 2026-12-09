@@ -21,6 +21,7 @@ public:
     static std::string defaultConfigFilePath();
     static std::string defaultTokensFilePath();
     static std::string defaultConfigDir();
+    static std::string expandUserPath(const std::string &path);
 
     bool loadFile(const std::string &path, std::string &errorOut);
     bool parseString(const std::string &content, std::string &errorOut);

@@ -7107,6 +7107,771 @@ TEST(OctiBotDrawVarsAndMaxPliesSdkTest, RunnerPropagatesDrawVarsBasePlyCountAndM
     runnerB.stop();
 }
 
+// ============================================================================
+// Host Resource Group SDK Hooks, Waiting-Room Cleanup & Fail-Open READY Join
+// ============================================================================
+
+namespace {
+
+class PreConnectGroupFleetRunner : public OctiBotFleetRunner {
+public:
+    explicit PreConnectGroupFleetRunner(std::string rg)
+        : targetRg(std::move(rg))
+    {
+    }
+
+    std::string targetRg;
+    int prepareCalls = 0;
+    std::size_t sawCandidateCount = 0;
+    bool allUnauthenticatedInPrepare = true;
+
+protected:
+    void prepareRunnersBeforeConnect(
+        const std::vector<std::unique_ptr<OctiBotRunner>> &candidates) override
+    {
+        ++prepareCalls;
+        sawCandidateCount = candidates.size();
+        for (const auto &r : candidates) {
+            if (!r) {
+                continue;
+            }
+            if (r->networkClient().isAuthenticated() ||
+                !r->networkClient().robotLeaseId().empty()) {
+                allUnauthenticatedInPrepare = false;
+            }
+            r->setResourceGroup(targetRg);
+        }
+    }
+};
+
+class LifecycleHookSpyRunner : public OctiBotRunner {
+public:
+    using OctiBotRunner::OctiBotRunner;
+
+    std::atomic<bool> blockCasualAdmissions{false};
+    std::atomic<int> canCommitDeniedCount{0};
+    std::atomic<int> beforeCommitDeniedCount{0};
+
+    mutable std::mutex hookMutex;
+    std::set<std::string> adoptedRooms;
+    std::vector<std::string> forceAdoptedHistory;
+    std::vector<std::string> closedOrLeftHistory;
+    std::vector<std::string> matchReleasedHistory;
+
+    bool canCommitToMatch(const std::string &roomId,
+                          const std::string &actionKind,
+                          std::string &outDeclineReason) const override
+    {
+        (void) actionKind;
+        if (blockCasualAdmissions.load()) {
+            {
+                std::lock_guard<std::mutex> lock(hookMutex);
+                if (!roomId.empty() && adoptedRooms.count(roomId) > 0) {
+                    outDeclineReason.clear();
+                    return true;
+                }
+            }
+            const_cast<std::atomic<int> &>(canCommitDeniedCount).fetch_add(1);
+            outDeclineReason = "Host resource group saturated by fail-open casual match";
+            return false;
+        }
+        outDeclineReason.clear();
+        return true;
+    }
+
+    bool hasClosedOrLeft(const std::string &roomId) const
+    {
+        std::lock_guard<std::mutex> lock(hookMutex);
+        for (const auto &id : closedOrLeftHistory) {
+            if (id == roomId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool hasReleased(const std::string &roomId) const
+    {
+        std::lock_guard<std::mutex> lock(hookMutex);
+        for (const auto &id : matchReleasedHistory) {
+            if (id == roomId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool hasForceAdopted(const std::string &roomId) const
+    {
+        std::lock_guard<std::mutex> lock(hookMutex);
+        for (const auto &id : forceAdoptedHistory) {
+            if (id == roomId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+protected:
+    bool onBeforeCommitMatch(const std::string &roomId,
+                             std::string &outDeclineReason) override
+    {
+        if (blockCasualAdmissions.load()) {
+            {
+                std::lock_guard<std::mutex> lock(hookMutex);
+                if (!roomId.empty() && adoptedRooms.count(roomId) > 0) {
+                    outDeclineReason.clear();
+                    return true;
+                }
+            }
+            beforeCommitDeniedCount.fetch_add(1);
+            outDeclineReason = "Host resource group saturated by fail-open casual match";
+            return false;
+        }
+        outDeclineReason.clear();
+        return true;
+    }
+
+    void onForceAdoptInProgressMatch(const std::string &roomId) override
+    {
+        if (!roomId.empty()) {
+            std::lock_guard<std::mutex> lock(hookMutex);
+            adoptedRooms.insert(roomId);
+            forceAdoptedHistory.push_back(roomId);
+        }
+    }
+
+    void onRoomClosedOrLeft(const std::string &roomId) override
+    {
+        std::lock_guard<std::mutex> lock(hookMutex);
+        closedOrLeftHistory.push_back(roomId);
+    }
+
+    void onMatchReleased(const std::string &roomId) override
+    {
+        std::lock_guard<std::mutex> lock(hookMutex);
+        if (roomId.empty()) {
+            adoptedRooms.clear();
+        } else {
+            adoptedRooms.erase(roomId);
+        }
+        matchReleasedHistory.push_back(roomId);
+    }
+
+    bool shouldStandUpAndUnhostWaitingRoom(const std::string &roomId) const override
+    {
+        if (!blockCasualAdmissions.load()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(hookMutex);
+        return roomId.empty() || adoptedRooms.count(roomId) == 0;
+    }
+
+    bool isAutonomousMatchmakingPaused() const override
+    {
+        return blockCasualAdmissions.load();
+    }
+};
+
+} // namespace
+
+TEST_GROUP(ResourceGroupSdk) {
+    std::unique_ptr<TestServerEnv> env;
+
+    void setup() override
+    {
+        env = std::make_unique<TestServerEnv>();
+        CHECK_TRUE(env->port > 0);
+    }
+
+    void teardown() override
+    {
+        env.reset();
+    }
+};
+
+TEST(ResourceGroupSdk, BoundaryConfigExpandUserPathAndEmptyResourceGroupWireOmission) {
+    // 1. Verify OctiBotConfigStore::expandUserPath & directory loadFile guard parity
+    CHECK_EQUAL("", OctiBotConfigStore::expandUserPath(""));
+    CHECK_EQUAL("/etc/octibot.conf", OctiBotConfigStore::expandUserPath("/etc/octibot.conf"));
+    CHECK_EQUAL("~otheruser/octibot.conf",
+                OctiBotConfigStore::expandUserPath("~otheruser/octibot.conf"));
+    const char *homeEnv = std::getenv("HOME");
+    if (homeEnv && *homeEnv) {
+        std::string expectedHome(homeEnv);
+        CHECK_EQUAL(expectedHome, OctiBotConfigStore::expandUserPath("~"));
+        std::string expectedSub = (expectedHome.back() == '/')
+            ? (expectedHome + "sub/octibot.conf")
+            : (expectedHome + "/sub/octibot.conf");
+        CHECK_EQUAL(expectedSub, OctiBotConfigStore::expandUserPath("~/sub/octibot.conf"));
+    }
+    {
+        OctiBotConfigStore dirStore;
+        std::string dirErr;
+        CHECK_FALSE(dirStore.loadFile(env->dir, dirErr));
+        CHECK_TRUE(dirErr.find("directory") != std::string::npos);
+    }
+
+    // 2. Wire-level check: empty resourceGroup() omits "resource_group" JSON key
+    //    and X-Octi-Resource-Group header across connect, heartbeat, and REST calls
+    std::mutex wireMu;
+    std::vector<nlohmann::json> connectBodies;
+    std::vector<bool> connectHadHeader;
+    std::vector<nlohmann::json> hbBodies;
+    std::vector<std::string> hbHeaders;
+    std::vector<std::string> tablesHeaders;
+
+    httplib::Server spySrv;
+    spySrv.Post("/api/v1/robots/connect",
+                [&](const httplib::Request &req, httplib::Response &res) {
+                    {
+                        std::lock_guard<std::mutex> lock(wireMu);
+                        connectBodies.push_back(nlohmann::json::parse(req.body));
+                        connectHadHeader.push_back(req.has_header("X-Octi-Resource-Group"));
+                    }
+                    nlohmann::json resp = {
+                        {"ok", true},
+                        {"lease_id", "lease-wire-spy-1"},
+                        {"robot_uuid", "ruuid-wire-spy"},
+                        {"handle", "wire_spy_bot"},
+                        {"owner_uuid", "ouuid-wire-spy"},
+                        {"owner_handle", "wire_spy_owner"}
+                    };
+                    res.set_content(resp.dump(), "application/json");
+                });
+    spySrv.Post("/api/v1/lobby/presence/heartbeat",
+                [&](const httplib::Request &req, httplib::Response &res) {
+                    {
+                        std::lock_guard<std::mutex> lock(wireMu);
+                        hbBodies.push_back(nlohmann::json::parse(req.body));
+                        hbHeaders.push_back(req.has_header("X-Octi-Resource-Group")
+                                                ? req.get_header_value("X-Octi-Resource-Group")
+                                                : std::string());
+                    }
+                    res.set_content("{\"ok\":true,\"online_count\":1,\"idle_sec\":0}",
+                                    "application/json");
+                });
+    spySrv.Get("/api/v1/tables",
+               [&](const httplib::Request &req, httplib::Response &res) {
+                   {
+                       std::lock_guard<std::mutex> lock(wireMu);
+                       tablesHeaders.push_back(
+                           req.has_header("X-Octi-Resource-Group")
+                               ? req.get_header_value("X-Octi-Resource-Group")
+                               : std::string());
+                   }
+                   res.set_content("{\"ok\":true,\"tables\":[]}", "application/json");
+               });
+
+    const int spyPort = spySrv.bind_to_any_port("127.0.0.1");
+    CHECK_TRUE(spyPort > 0);
+    std::thread spyThread([&]() { spySrv.listen_after_bind(); });
+
+    const std::string kFakeToken =
+        "octi_bot_1111111111111111111111111111111111111111111111111111111111111111";
+    OctiBotConfigStore spyCfg;
+    spyCfg.set("server_host", "127.0.0.1");
+    spyCfg.set("server_port", std::to_string(spyPort));
+    spyCfg.set("robot_name", "wire_spy_bot");
+    spyCfg.set("bot_token", kFakeToken);
+    spyCfg.set("table_behavior", "idle");
+    spyCfg.set("verbosity", "0");
+
+    OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(spyCfg), spyCfg);
+    CHECK_EQUAL("", runner.resourceGroup());
+
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    PresenceHeartbeatRequest hbReq;
+    hbReq.activity = "IN_LOBBY";
+    CHECK_TRUE(runner.networkClient().sendPresenceHeartbeat(hbReq).ok);
+    CHECK_TRUE(runner.networkClient().listTables(false).ok);
+
+    // Set non-empty resource group, verify emission, then clear back to "" and verify omission
+    const std::string kTestRg = "rg_0123456789abcdef0123456789abcdef";
+    runner.setResourceGroup(kTestRg);
+    CHECK_EQUAL(kTestRg, runner.resourceGroup());
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    CHECK_TRUE(runner.networkClient().sendPresenceHeartbeat(hbReq).ok);
+    CHECK_TRUE(runner.networkClient().listTables(false).ok);
+
+    runner.setResourceGroup("");
+    CHECK_EQUAL("", runner.resourceGroup());
+    CHECK_TRUE(runner.networkClient().sendPresenceHeartbeat(hbReq).ok);
+    CHECK_TRUE(runner.networkClient().listTables(false).ok);
+
+    spySrv.stop();
+    if (spyThread.joinable()) {
+        spyThread.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(wireMu);
+        CHECK_EQUAL(static_cast<std::size_t>(2u), connectBodies.size());
+        CHECK_FALSE(connectBodies[0].contains("resource_group"));
+        CHECK_FALSE(connectHadHeader[0]);
+        CHECK_TRUE(connectBodies[1].contains("resource_group"));
+        CHECK_EQUAL(kTestRg, connectBodies[1]["resource_group"].get<std::string>());
+
+        CHECK_EQUAL(static_cast<std::size_t>(3u), hbBodies.size());
+        CHECK_FALSE(hbBodies[0].contains("resource_group"));
+        CHECK_EQUAL("", hbHeaders[0]);
+        CHECK_TRUE(hbBodies[1].contains("resource_group"));
+        CHECK_EQUAL(kTestRg, hbBodies[1]["resource_group"].get<std::string>());
+        CHECK_EQUAL(kTestRg, hbHeaders[1]);
+        CHECK_FALSE(hbBodies[2].contains("resource_group"));
+        CHECK_EQUAL("", hbHeaders[2]);
+
+        CHECK_EQUAL(static_cast<std::size_t>(3u), tablesHeaders.size());
+        CHECK_EQUAL("", tablesHeaders[0]);
+        CHECK_EQUAL(kTestRg, tablesHeaders[1]);
+        CHECK_EQUAL("", tablesHeaders[2]);
+    }
+}
+
+TEST(ResourceGroupSdk, NominalFleetPrepareBeforeConnectAndTableClosedInstantWake) {
+    auto owner = loginTestHuman(*env, "sub-rg-sdk-nom-owner", "rg_sdk_owner");
+    auto extOwner = loginTestHuman(*env, "sub-rg-sdk-ext-owner", "rg_ext_owner");
+    CHECK_TRUE(owner.profile.playerId > 0);
+    CHECK_TRUE(extOwner.profile.playerId > 0);
+
+    auto rSibHost = env->store.createRobot(owner.profile.playerId, "rg_sib_host", "RG Sib Host");
+    auto rSibTour = env->store.createRobot(owner.profile.playerId, "rg_sib_tour", "RG Sib Tour");
+    auto rClone1 = env->store.createRobot(owner.profile.playerId, "rg_clone_1", "RG Clone 1");
+    auto rClone2 = env->store.createRobot(owner.profile.playerId, "rg_clone_2", "RG Clone 2");
+    auto rExtOpp = env->store.createRobot(extOwner.profile.playerId, "rg_ext_opp", "RG Ext Opp");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rSibHost.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rSibTour.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rClone1.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rClone2.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rExtOpp.status));
+
+    const int64_t sibHostActorId = makeRobotActorId(rSibHost.robot.robotId);
+    const int64_t sibTourActorId = makeRobotActorId(rSibTour.robot.robotId);
+    const int64_t clone1ActorId = makeRobotActorId(rClone1.robot.robotId);
+    const int64_t clone2ActorId = makeRobotActorId(rClone2.robot.robotId);
+    const int64_t extOppActorId = makeRobotActorId(rExtOpp.robot.robotId);
+
+    // 1. Verify startProfiles calls prepareRunnersBeforeConnect on all candidates BEFORE auth
+    const std::string kSharedRg = "rg_aaaa1111bbbb2222cccc3333dddd4444";
+    std::ostringstream confOss;
+    confOss << "server_host = 127.0.0.1\n"
+            << "server_port = " << env->port << "\n"
+            << "verbosity = 0\n"
+            << "min_move_think_ms = 0\n"
+            << "max_search_depth = 1\n"
+            << "time_budget_ms = 40\n"
+            << "announce_move_search_chat = false\n"
+            << "\n[rg_sib_host]\n"
+            << "robot_name = rg_sib_host\n"
+            << "bot_token = " << rSibHost.rawToken << "\n"
+            << "table_behavior = host_only\n"
+            << "host_seat = A\n"
+            << "\n[rg_sib_tour]\n"
+            << "robot_name = rg_sib_tour\n"
+            << "bot_token = " << rSibTour.rawToken << "\n"
+            << "table_behavior = idle\n";
+
+    OctiBotConfigStore fleetCfg;
+    std::string err;
+    CHECK_TRUE_TEXT(fleetCfg.parseString(confOss.str(), err), err.c_str());
+
+    PreConnectGroupFleetRunner fleet(kSharedRg);
+    CHECK_TRUE(fleet.startProfiles(fleetCfg, {"rg_sib_host", "rg_sib_tour"}));
+    CHECK_EQUAL(1, fleet.prepareCalls);
+    CHECK_EQUAL(static_cast<std::size_t>(2u), fleet.sawCandidateCount);
+    CHECK_TRUE(fleet.allUnauthenticatedInPrepare);
+    CHECK_EQUAL(static_cast<std::size_t>(2u), fleet.runners().size());
+    CHECK_EQUAL(kSharedRg, env->rooms->robotResourceGroupOf(sibHostActorId));
+    CHECK_EQUAL(kSharedRg, env->rooms->robotResourceGroupOf(sibTourActorId));
+
+    // Also verify startClones calls prepareRunnersBeforeConnect before connectAndAuthenticate
+    const std::string kCloneRg = "rg_eeee5555ffff66660000777711118888";
+    std::ostringstream cloneOss;
+    cloneOss << "server_host = 127.0.0.1\n"
+             << "server_port = " << env->port << "\n"
+             << "verbosity = 0\n"
+             << "bot_token_rg_clone_1 = " << rClone1.rawToken << "\n"
+             << "bot_token_rg_clone_2 = " << rClone2.rawToken << "\n"
+             << "\n[clone_base]\n"
+             << "table_behavior = idle\n";
+    OctiBotConfigStore cloneCfg;
+    CHECK_TRUE_TEXT(cloneCfg.parseString(cloneOss.str(), err), err.c_str());
+
+    PreConnectGroupFleetRunner cloneFleet(kCloneRg);
+    CHECK_TRUE(cloneFleet.startClones(cloneCfg, "clone_base", 2));
+    CHECK_EQUAL(1, cloneFleet.prepareCalls);
+    CHECK_EQUAL(static_cast<std::size_t>(2u), cloneFleet.sawCandidateCount);
+    CHECK_TRUE(cloneFleet.allUnauthenticatedInPrepare);
+    CHECK_EQUAL(kCloneRg, env->rooms->robotResourceGroupOf(clone1ActorId));
+    CHECK_EQUAL(kCloneRg, env->rooms->robotResourceGroupOf(clone2ActorId));
+    cloneFleet.stop();
+
+    // Start external opponent bot
+    OctiBotConfigStore extCfg;
+    extCfg.set("server_host", "127.0.0.1");
+    extCfg.set("server_port", std::to_string(env->port));
+    extCfg.set("robot_name", "rg_ext_opp");
+    extCfg.set("bot_token", rExtOpp.rawToken);
+    extCfg.set("table_behavior", "idle");
+    extCfg.set("verbosity", "0");
+    extCfg.set("min_move_think_ms", "0");
+    extCfg.set("max_search_depth", "1");
+    extCfg.set("time_budget_ms", "40");
+    extCfg.set("announce_move_search_chat", "false");
+    OctiBotRunner extRunner(std::make_unique<StockAlphaBetaAgent>(extCfg), extCfg);
+    CHECK_TRUE_TEXT(extRunner.connectAndAuthenticate(err), err.c_str());
+    extRunner.start();
+
+    OctiBotRunner *sibHostRunner = fleet.runners()[0].get();
+    OctiBotRunner *sibTourRunner = fleet.runners()[1].get();
+
+    // 2. Wait for sibHostRunner to host its casual waiting room AND enter the 5000ms SSE sleep
+    for (int i = 0; i < 120; ++i) {
+        if (!sibHostRunner->currentRoomId().empty() &&
+            sibHostRunner->currentPhase() == "WAITING_FOR_PLAYERS" &&
+            sibHostRunner->networkClient().isLobbyEventStreamActive() &&
+            sibHostRunner->networkClient().isGameEventStreamActive() &&
+            sibTourRunner->networkClient().isLobbyEventStreamActive()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const std::string casualWaitRoom = sibHostRunner->currentRoomId();
+    CHECK_FALSE(casualWaitRoom.empty());
+    CHECK_EQUAL("WAITING_FOR_PLAYERS", sibHostRunner->currentPhase());
+    // Let sibHostRunner settle into waitForLoopWake(5000)
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    // 3. Spawn tournament match for sibTour vs extOpp -> server atomically deletes casualWaitRoom
+    //    and emits TABLE_CLOSED on lobby SSE; sibHostRunner MUST wake and return to IDLE < 800ms
+    GameTableConfig tCfg;
+    tCfg.mode = GAME_MODE_2;
+    tCfg.bases = GAME_BASES_3;
+    tCfg.timeControl.enabled = true;
+    tCfg.timeControl.initialMs = 180000;
+    tCfg.timeControl.incrementMs = 5000;
+    tCfg.isTournamentRoom = true;
+    tCfg.tournamentId = 301;
+    tCfg.tournamentSlug = "rg-sdk-nominal";
+    tCfg.tournamentTitle = "RG SDK Nominal";
+    tCfg.tournamentRound = 1;
+    tCfg.tournamentMatchId = "r1-m1";
+
+    const auto wakeStart = std::chrono::steady_clock::now();
+    RoomResult tRes = env->rooms->createTournamentRoom(tCfg, sibTourActorId, extOppActorId);
+    CHECK_EQUAL(static_cast<int>(RoomCode::OK), static_cast<int>(tRes.code));
+    CHECK_FALSE(tRes.roomId.empty());
+
+    bool returnedIdleFast = false;
+    std::int64_t elapsedIdleMs = 0;
+    for (int i = 0; i < 60; ++i) {
+        if (sibHostRunner->currentRoomId().empty() &&
+            sibHostRunner->currentPhase() == "IDLE") {
+            elapsedIdleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - wakeStart).count();
+            returnedIdleFast = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CHECK_TRUE_TEXT(returnedIdleFast,
+                    "Sibling runner did not wake immediately on self-room TABLE_CLOSED SSE");
+    CHECK_TRUE_TEXT(elapsedIdleMs < 800,
+                    ("TABLE_CLOSED wake took too long: " + std::to_string(elapsedIdleMs) + "ms").c_str());
+    CHECK_EQUAL(0, sibHostRunner->currentSeat());
+
+    extRunner.stop();
+    fleet.stop();
+}
+
+TEST(ResourceGroupSdk, BoundaryHostOnlyAndSaturatedFailOpenReadyTournamentJoin) {
+    auto owner = loginTestHuman(*env, "sub-rg-sdk-ready-owner", "rg_ready_owner");
+    auto humanOpp = loginTestHuman(*env, "sub-rg-sdk-ready-human", "rg_ready_human");
+    auto otherHuman = loginTestHuman(*env, "sub-rg-sdk-other-human", "rg_other_human");
+    CHECK_TRUE(owner.profile.playerId > 0);
+    CHECK_TRUE(humanOpp.profile.playerId > 0);
+    CHECK_TRUE(otherHuman.profile.playerId > 0);
+
+    auto rAssigned = env->store.createRobot(owner.profile.playerId, "rg_host_only_bot", "RG HostOnly Bot");
+    auto rUnrelated = env->store.createRobot(owner.profile.playerId, "rg_other_bot", "RG Other Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rAssigned.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rUnrelated.status));
+
+    const int64_t assignedBotActorId = makeRobotActorId(rAssigned.robot.robotId);
+    const int64_t unrelatedBotActorId = makeRobotActorId(rUnrelated.robot.robotId);
+
+    OctiNetworkClient humanOppClient;
+    humanOppClient.setEndpoint("127.0.0.1", env->port);
+    humanOppClient.setSessionToken(humanOpp.sessionToken);
+
+    OctiNetworkClient otherHumanClient;
+    otherHumanClient.setEndpoint("127.0.0.1", env->port);
+    otherHumanClient.setSessionToken(otherHuman.sessionToken);
+
+    // Create an unrelated casual WAITING_FOR_PLAYERS table that host_only / saturated bot MUST NOT join
+    CreateTableRequest casualReq;
+    casualReq.mode = "2P";
+    casualReq.bases = 3;
+    casualReq.rated = false;
+    casualReq.allowRobots = true;
+    casualReq.seat = 1;
+    auto casualTbl = otherHumanClient.createTable(casualReq);
+    CHECK_TRUE(casualTbl.ok);
+    const std::string casualRoomId = casualTbl.data.roomId;
+
+    // Create an unassigned READY tournament room (assigned to unrelatedBot vs otherHuman)
+    GameTableConfig tCfgOther;
+    tCfgOther.mode = GAME_MODE_2;
+    tCfgOther.bases = GAME_BASES_3;
+    tCfgOther.timeControl.enabled = true;
+    tCfgOther.timeControl.initialMs = 180000;
+    tCfgOther.timeControl.incrementMs = 5000;
+    tCfgOther.isTournamentRoom = true;
+    tCfgOther.tournamentId = 302;
+    tCfgOther.tournamentSlug = "rg-sdk-ready";
+    tCfgOther.tournamentTitle = "RG SDK Ready";
+    tCfgOther.tournamentRound = 1;
+    tCfgOther.tournamentMatchId = "r1-other";
+    RoomResult otherTourRes = env->rooms->createTournamentRoom(
+        tCfgOther, unrelatedBotActorId, otherHuman.profile.playerId);
+    CHECK_EQUAL(static_cast<int>(RoomCode::OK), static_cast<int>(otherTourRes.code));
+    const std::string otherTourRoomId = otherTourRes.roomId;
+
+    // Configure host_only runner; first connect briefly to seed exclPlayer = humanOpp via casual leave
+    OctiBotConfigStore cfg;
+    cfg.set("server_host", "127.0.0.1");
+    cfg.set("server_port", std::to_string(env->port));
+    cfg.set("robot_name", "rg_host_only_bot");
+    cfg.set("bot_token", rAssigned.rawToken);
+    cfg.set("table_behavior", "host_only");
+    cfg.set("host_seat", "A");
+    cfg.set("verbosity", "0");
+    cfg.set("min_move_think_ms", "0");
+    cfg.set("max_search_depth", "1");
+    cfg.set("time_budget_ms", "40");
+    cfg.set("tournament_post_game_linger_sec", "0");
+    cfg.set("announce_move_search_chat", "false");
+
+    LifecycleHookSpyRunner runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    {
+        auto seedTbl = humanOppClient.createTable(casualReq);
+        CHECK_TRUE(seedTbl.ok);
+        int joinedSeedSeat = 0;
+        CHECK_TRUE_TEXT(runner.joinRoomById(seedTbl.data.roomId, 2, joinedSeedSeat, err), err.c_str());
+        // Leaving a room with humanOpp seated stamps _excludedPlayerHandle = humanOpp for 60s
+        LeaveRoomResult lr = runner.leaveRoomWithOptions(seedTbl.data.roomId, true, true);
+        CHECK_TRUE(lr.ok);
+        humanOppClient.leaveTable(seedTbl.data.roomId);
+    }
+    // Stop SSE streams and disconnect robot temporarily so createTournamentRoom spawns an UNSEATED READY room
+    runner.networkClient().stopEventStreams();
+    CHECK_TRUE(runner.networkClient().disconnectRobot().ok);
+
+    GameTableConfig tCfgAssigned = tCfgOther;
+    tCfgAssigned.tournamentMatchId = "r1-assigned";
+    RoomResult assignedTourRes = env->rooms->createTournamentRoom(
+        tCfgAssigned,
+        assignedBotActorId,
+        humanOpp.profile.playerId,
+        CasualDeferralPolicy::FAIL_OPEN_ALL_CASUAL);
+    CHECK_EQUAL(static_cast<int>(RoomCode::OK), static_cast<int>(assignedTourRes.code));
+    CHECK_FALSE(assignedTourRes.gameStarted);
+    const std::string assignedTourRoomId = assignedTourRes.roomId;
+
+    // Seat humanOpp in Seat 2 of assignedTourRoomId so exclPlayer is actively seated on the board!
+    CHECK_TRUE(humanOppClient.joinTable(assignedTourRoomId, 2).ok);
+
+    // Block all casual admissions (simulating sibling fail-open casual saturation) and reconnect runner
+    runner.blockCasualAdmissions.store(true);
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+
+    bool joinedAssignedReady = false;
+    for (int i = 0; i < 120; ++i) {
+        auto gv = humanOppClient.fetchGameView(assignedTourRoomId);
+        if (gv.ok && gv.data.phase == "IN_PROGRESS" &&
+            runner.currentRoomId() == assignedTourRoomId) {
+            joinedAssignedReady = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE_TEXT(joinedAssignedReady,
+                    "host_only saturated runner failed to join assigned READY tournament room");
+    CHECK_TRUE(runner.hasForceAdopted(assignedTourRoomId));
+    CHECK_FALSE(runner.hasForceAdopted(otherTourRoomId));
+    CHECK_FALSE(runner.hasForceAdopted(casualRoomId));
+    CHECK_EQUAL(0, runner.beforeCommitDeniedCount.load());
+
+    // Finish the tournament game via human resignation and confirm clean release back to IDLE
+    CHECK_TRUE(humanOppClient.resignGame(assignedTourRoomId).ok);
+    CHECK_TRUE(humanOppClient.leaveTable(assignedTourRoomId).ok);
+
+    bool releasedAfterFinish = false;
+    for (int i = 0; i < 120; ++i) {
+        if (runner.currentRoomId().empty() &&
+            runner.currentPhase() == "IDLE" &&
+            runner.hasReleased(assignedTourRoomId)) {
+            releasedAfterFinish = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE_TEXT(releasedAfterFinish,
+                    "Runner did not release assigned tournament match cleanly after completion");
+
+    runner.stop();
+}
+
+TEST(ResourceGroupSdk, FaultInjectionDetachedNonHostFourPlayerCasualWaitingRoomReleasesToLobby) {
+    auto owner = loginTestHuman(*env, "sub-rg-sdk-4p-owner", "rg_4p_owner");
+    auto humanHost = loginTestHuman(*env, "sub-rg-sdk-4p-human", "rg_4p_human");
+    auto extOwner = loginTestHuman(*env, "sub-rg-sdk-4p-ext", "rg_4p_ext");
+    CHECK_TRUE(owner.profile.playerId > 0);
+    CHECK_TRUE(humanHost.profile.playerId > 0);
+    CHECK_TRUE(extOwner.profile.playerId > 0);
+
+    auto rSib4P = env->store.createRobot(owner.profile.playerId, "rg_sib_4p", "RG Sib 4P");
+    auto rSibTour = env->store.createRobot(owner.profile.playerId, "rg_sib_4p_tour", "RG Sib 4P Tour");
+    auto rExt = env->store.createRobot(extOwner.profile.playerId, "rg_ext_4p_tour", "RG Ext 4P Tour");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rSib4P.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rSibTour.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rExt.status));
+
+    const int64_t sibTourActorId = makeRobotActorId(rSibTour.robot.robotId);
+    const int64_t extActorId = makeRobotActorId(rExt.robot.robotId);
+
+    // Test BOTH a third-party human-hosted 4P room AND an owner-hosted 4P room!
+    for (int hostCase = 0; hostCase < 2; ++hostCase) {
+        const std::string kRg = (hostCase == 0)
+            ? "rg_44440000111122223333444455556666"
+            : "rg_777788889999aaaabbbbccccddddeeee";
+
+        OctiNetworkClient hostClient;
+        hostClient.setEndpoint("127.0.0.1", env->port);
+        hostClient.setSessionToken(hostCase == 0 ? humanHost.sessionToken : owner.sessionToken);
+
+        CreateTableRequest req4P;
+        req4P.mode = "4P";
+        req4P.bases = 1;
+        req4P.rated = false;
+        req4P.allowRobots = true;
+        req4P.seat = 1;
+        auto tbl4P = hostClient.createTable(req4P);
+        CHECK_TRUE(tbl4P.ok);
+        const std::string room4P = tbl4P.data.roomId;
+
+        auto makeCfg = [&](const std::string &name,
+                           const std::string &tok,
+                           const std::string &beh) {
+            OctiBotConfigStore c;
+            c.set("server_host", "127.0.0.1");
+            c.set("server_port", std::to_string(env->port));
+            c.set("robot_name", name);
+            c.set("bot_token", tok);
+            c.set("table_behavior", beh);
+            c.set("verbosity", "0");
+            c.set("min_move_think_ms", "0");
+            c.set("max_search_depth", "1");
+            c.set("time_budget_ms", "40");
+            c.set("announce_move_search_chat", "false");
+            return c;
+        };
+
+        OctiBotConfigStore cfgSib4P = makeCfg("rg_sib_4p", rSib4P.rawToken, "join_only");
+        OctiBotConfigStore cfgSibTour = makeCfg("rg_sib_4p_tour", rSibTour.rawToken, "idle");
+        OctiBotConfigStore cfgExt = makeCfg("rg_ext_4p_tour", rExt.rawToken, "idle");
+
+        LifecycleHookSpyRunner runnerSib4P(
+            std::make_unique<StockAlphaBetaAgent>(cfgSib4P), cfgSib4P);
+        OctiBotRunner runnerSibTour(
+            std::make_unique<StockAlphaBetaAgent>(cfgSibTour), cfgSibTour);
+        OctiBotRunner runnerExt(
+            std::make_unique<StockAlphaBetaAgent>(cfgExt), cfgExt);
+
+        runnerSib4P.setResourceGroup(kRg);
+        runnerSibTour.setResourceGroup(kRg);
+
+        std::string err;
+        CHECK_TRUE_TEXT(runnerSib4P.connectAndAuthenticate(err), err.c_str());
+        CHECK_TRUE_TEXT(runnerSibTour.connectAndAuthenticate(err), err.c_str());
+        CHECK_TRUE_TEXT(runnerExt.connectAndAuthenticate(err), err.c_str());
+
+        runnerSib4P.start();
+        runnerSibTour.start();
+        runnerExt.start();
+
+        // Wait for runnerSib4P to join Seat 2 of the human-hosted 4P WAITING_FOR_PLAYERS room
+        bool seatedIn4P = false;
+        for (int i = 0; i < 120; ++i) {
+            if (runnerSib4P.currentRoomId() == room4P &&
+                runnerSib4P.currentPhase() == "WAITING_FOR_PLAYERS" &&
+                runnerSib4P.currentSeat() > 0 &&
+                runnerSib4P.networkClient().isGameEventStreamActive()) {
+                seatedIn4P = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK_TRUE_TEXT(seatedIn4P, "Sibling bot did not join 4P casual waiting room");
+
+        // Spawn tournament match for runnerSibTour vs runnerExt:
+        // Server detaches runnerSib4P from room4P while keeping room4P alive for the human host!
+        GameTableConfig tCfg;
+        tCfg.mode = GAME_MODE_2;
+        tCfg.bases = GAME_BASES_3;
+        tCfg.timeControl.enabled = true;
+        tCfg.timeControl.initialMs = 180000;
+        tCfg.timeControl.incrementMs = 5000;
+        tCfg.isTournamentRoom = true;
+        tCfg.tournamentId = 303 + hostCase;
+        tCfg.tournamentSlug = "rg-sdk-4p-fault";
+        tCfg.tournamentTitle = "RG SDK 4P Fault";
+        tCfg.tournamentRound = 1;
+        tCfg.tournamentMatchId = (hostCase == 0) ? "r1-m1" : "r1-m2";
+
+        RoomResult tRes = env->rooms->createTournamentRoom(tCfg, sibTourActorId, extActorId);
+        CHECK_EQUAL(static_cast<int>(RoomCode::OK), static_cast<int>(tRes.code));
+        CHECK_FALSE(tRes.roomId.empty());
+
+        // Verify room4P still exists on server in WAITING_FOR_PLAYERS with only the human seated
+        auto gv4P = hostClient.fetchGameView(room4P);
+        CHECK_TRUE(gv4P.ok);
+        CHECK_EQUAL("WAITING_FOR_PLAYERS", gv4P.data.phase);
+
+        // Verify runnerSib4P cleans up foundSeat == 0 && !isHost, invokes hooks, stops game SSE & returns to IDLE
+        bool detachedCleanly = false;
+        for (int i = 0; i < 120; ++i) {
+            if (runnerSib4P.currentRoomId().empty() &&
+                runnerSib4P.currentPhase() == "IDLE" &&
+                runnerSib4P.currentSeat() == 0 &&
+                !runnerSib4P.networkClient().isGameEventStreamActive() &&
+                runnerSib4P.hasClosedOrLeft(room4P) &&
+                runnerSib4P.hasReleased(room4P)) {
+                detachedCleanly = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK_TRUE_TEXT(detachedCleanly,
+                        "Detached sibling remained stuck on human-hosted 4P casual waiting room");
+        CHECK_TRUE(runnerSib4P.networkClient().isLobbyEventStreamActive());
+
+        // Clean up active tournament room and 4P waiting room before next hostCase iteration
+        (void) runnerSibTour.leaveRoomById(tRes.roomId, err);
+        (void) runnerExt.leaveRoomById(tRes.roomId, err);
+        (void) hostClient.purgeTable(room4P);
+        (void) hostClient.leaveTable(room4P);
+
+        runnerSib4P.stop();
+        runnerSibTour.stop();
+        runnerExt.stop();
+    }
+}
+
 int main(int argc, char **argv) {
 #if !defined(_WIN32)
     ::signal(SIGPIPE, SIG_IGN);

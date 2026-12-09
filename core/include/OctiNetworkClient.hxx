@@ -238,6 +238,7 @@ struct PresenceHeartbeatRequest {
     std::string localOpponent;
     bool visible = true;
     bool interactive = false;
+    std::string resourceGroup;
 };
 
 struct PresenceHeartbeatData {
@@ -660,6 +661,10 @@ public:
     void setRobotLeaseId(const std::string &leaseId);
     std::string robotLeaseId() const;
     void clearRobotLeaseId();
+
+    void setRobotResourceGroup(const std::string &resourceGroup);
+    std::string robotResourceGroup() const;
+    void clearRobotResourceGroup();
 
     void setInstallId(const std::string &installId);
     std::string installId() const;

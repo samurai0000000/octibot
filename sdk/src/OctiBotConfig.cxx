@@ -112,6 +112,38 @@ std::string OctiBotConfigStore::defaultTokensFilePath() {
 #endif
 }
 
+std::string OctiBotConfigStore::expandUserPath(const std::string &path) {
+    if (path.empty() || path[0] != '~') {
+        return path;
+    }
+    if (path.size() > 1 && path[1] != '/' && path[1] != '\\') {
+        return path;
+    }
+    const char *home = nullptr;
+#if defined(_WIN32)
+    home = std::getenv("USERPROFILE");
+    if (!home || !*home) {
+        home = std::getenv("HOME");
+    }
+#else
+    home = std::getenv("HOME");
+    if (!home || !*home) {
+        home = std::getenv("USERPROFILE");
+    }
+#endif
+    if (!home || !*home) {
+        return path;
+    }
+    std::string homeStr(home);
+    if (path.size() == 1) {
+        return homeStr;
+    }
+    if (homeStr.back() == '/' || homeStr.back() == '\\') {
+        return homeStr + path.substr(2);
+    }
+    return homeStr + path.substr(1);
+}
+
 bool OctiBotConfigStore::parseString(const std::string &content, std::string &errorOut) {
     _entries.clear();
     _profiles.clear();
@@ -261,6 +293,13 @@ bool OctiBotConfigStore::parseString(const std::string &content, std::string &er
 }
 
 bool OctiBotConfigStore::loadFile(const std::string &path, std::string &errorOut) {
+#if !defined(_WIN32)
+    struct stat st;
+    if (::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        errorOut = "Config path is a directory: " + path;
+        return false;
+    }
+#endif
     std::ifstream file(path);
     if (!file.is_open()) {
         errorOut = "Failed to open config file: " + path;
@@ -268,6 +307,10 @@ bool OctiBotConfigStore::loadFile(const std::string &path, std::string &errorOut
     }
     std::stringstream buffer;
     buffer << file.rdbuf();
+    if (file.bad()) {
+        errorOut = "Failed to read config file: " + path;
+        return false;
+    }
     return parseString(buffer.str(), errorOut);
 }
 

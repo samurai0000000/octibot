@@ -837,6 +837,7 @@ OctiBotRunner::~OctiBotRunner() {
 }
 
 bool OctiBotRunner::connectAndAuthenticate(std::string &errorOut) {
+    _client.stopEventStreams();
     logMsg(2, "Connecting to server " + _client.host() + ":" + std::to_string(_client.port()) + "...");
 
     std::string tokenToUse;
@@ -1355,6 +1356,18 @@ std::string OctiBotRunner::currentPhase() const {
 int OctiBotRunner::currentSeat() const {
     std::lock_guard<std::mutex> lock(_stateMutex);
     return _currentSeat;
+}
+
+void OctiBotRunner::setResourceGroup(const std::string &resourceGroup) {
+    if (resourceGroup.empty()) {
+        _client.clearRobotResourceGroup();
+    } else {
+        _client.setRobotResourceGroup(resourceGroup);
+    }
+}
+
+std::string OctiBotRunner::resourceGroup() const {
+    return _client.robotResourceGroup();
 }
 
 bool OctiBotRunner::executeGameAction(const std::string &action, const std::string &arg, std::string &errorOut) {
@@ -4306,7 +4319,16 @@ void OctiBotRunner::loopStep() {
                                     return;
                                 }
                             } else {
-                                if (!exemptTournament && !ov.active &&
+                                if (exemptTournament) {
+                                    if (joinRoomByIdImpl(t.roomId, 0, joinedSeat, joinErr,
+                                                         /*forceAdopt=*/true,
+                                                         /*commitReservation=*/false,
+                                                         nullptr)) {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                if (!ov.active &&
                                     (shouldStandUpAndUnhostWaitingRoom(t.roomId) ||
                                      (!hasAnyOpponent && isAutonomousMatchmakingPaused()))) {
                                     bool transitioned = false;
@@ -4317,12 +4339,12 @@ void OctiBotRunner::loopStep() {
                                     }
                                     continue;
                                 }
-                                bool commitNow = (hasAnyOpponent || ov.active || exemptTournament);
+                                bool commitNow = (hasAnyOpponent || ov.active);
                                 bool joinMaxed = false;
                                 if (joinRoomByIdImpl(t.roomId, 0, joinedSeat, joinErr, false, commitNow, &joinMaxed)) {
                                     return;
                                 }
-                                if (joinMaxed && !exemptTournament) {
+                                if (joinMaxed) {
                                     bool transitioned = false;
                                     standUpFromWaitingRoomWithoutResign(t.roomId, transitioned);
                                     if (transitioned) {
@@ -4406,17 +4428,44 @@ void OctiBotRunner::loopStep() {
                     }
                 }
 
-                if (behavior == "auto" || behavior == "join_only") {
+                if (behavior == "auto" || behavior == "join_only" || behavior == "host_only") {
                     auto ranked = _policy.rankCompatibleTables(tablesRes.data,
                                                               _identity.ownerHandle,
                                                               _identity.handle);
                     logMsg(3, "Lobby scan: found " + std::to_string(tablesRes.data.size()) +
                            " table(s), " + std::to_string(ranked.size()) + " compatible");
                     for (const auto &cand : ranked) {
+                        if (behavior == "host_only" && !cand.isTournamentRoom) {
+                            continue;
+                        }
                         std::string candVarReason;
                         if (!checkAgentSupportsVariant(OctiVariantSpec::fromTable(cand), candVarReason)) {
                             logMsg(3, "Lobby scan: skipping #" + cand.roomId +
                                    " (agent unsupported variant: " + candVarReason + ")");
+                            continue;
+                        }
+                        const bool exemptTournament =
+                            cand.isTournamentRoom && _policy.acceptTournamentMatches();
+                        if (exemptTournament) {
+                            int joinedSeat = 0;
+                            std::string joinErr;
+                            if (joinRoomByIdImpl(cand.roomId, 0, joinedSeat, joinErr,
+                                                 /*forceAdopt=*/true,
+                                                 /*commitReservation=*/false,
+                                                 nullptr)) {
+                                if (!_identity.handle.empty()) {
+                                    for (const auto &stale : tablesRes.data) {
+                                        if (stale.roomId != cand.roomId &&
+                                            !stale.isTournamentRoom &&
+                                            stale.phase == "WAITING_FOR_PLAYERS" &&
+                                            stale.seatsFilled == 0 &&
+                                            iequalsStr(stale.hostHandle, _identity.handle)) {
+                                            _client.purgeTable(stale.roomId);
+                                        }
+                                    }
+                                }
+                                return;
+                            }
                             continue;
                         }
                         if (!exclRoom.empty() && cand.roomId == exclRoom && now < exclRoomUntil &&
@@ -4553,14 +4602,23 @@ void OctiBotRunner::loopStep() {
                     {
                         std::lock_guard<std::mutex> lock(_stateMutex);
                         _chatMutedRooms.erase(roomId);
+                        if (_explicitAllowRobotsRoomId == roomId) {
+                            _explicitAllowRobotsRoomId.clear();
+                        }
                         if (_currentRoomId != roomId) {
                             return;
                         }
                         _currentRoomId = "";
+                        _currentSeat = 0;
                         _currentPhase = "IDLE";
+                        _activeGameView = GameViewData();
+                        _activeGameViewFetchedMs = 0;
                         _lastSeatedOpponents.clear();
+                        _gameOverHandledRoomId = "";
                         _gameStartedHandledRoomId.clear();
                         _resumedActiveRoomId.clear();
+                        _lastLoggedPlyCount = -1;
+                        _postGameSilenceStartMs.store(0);
                     }
                     onRoomClosedOrLeft(roomId);
                     onMatchReleased(roomId);
@@ -4591,44 +4649,106 @@ void OctiBotRunner::loopStep() {
 
             std::string oldPhase;
             bool opponentChangedInRoom = false;
+            bool detachedFromWaitingRoom = false;
             {
                 std::lock_guard<std::mutex> lock(_stateMutex);
                 if (_currentRoomId != roomId) {
                     return;
                 }
                 oldPhase = _currentPhase;
-                _activeGameView = gvRes.data;
-                _activeGameViewFetchedMs = _lastRoomFetchMs;
-                _currentPhase = gvRes.data.phase;
 
                 int foundSeat = 0;
                 for (const auto &seat : gvRes.data.seats) {
-                    if ((!_identity.handle.empty() && seat.handle == _identity.handle) ||
+                    if ((!_identity.handle.empty() && iequalsStr(seat.handle, _identity.handle)) ||
                         (!_identity.robotUuid.empty() && seat.robotUuid == _identity.robotUuid)) {
                         foundSeat = seat.seat;
                         break;
                     }
                 }
-                _currentSeat = foundSeat;
 
-                std::set<std::string> seatedOpps;
-                for (const auto &seat : gvRes.data.seats) {
-                    if (seat.seat == _currentSeat) {
-                        continue;
+                const bool isSelfHost =
+                    !gvRes.data.hostUuid.empty() &&
+                    (!_identity.robotUuid.empty()
+                         ? (gvRes.data.hostUuid == _identity.robotUuid)
+                         : (!_identity.ownerUuid.empty() &&
+                            gvRes.data.hostUuid == _identity.ownerUuid));
+
+                if (gvRes.data.phase == "WAITING_FOR_PLAYERS" &&
+                    !gvRes.data.isTournamentRoom &&
+                    foundSeat == 0 &&
+                    !isSelfHost) {
+                    _chatMutedRooms.erase(roomId);
+                    if (_explicitAllowRobotsRoomId == roomId) {
+                        _explicitAllowRobotsRoomId.clear();
                     }
-                    std::string h = normalizeHandleOrId(seat.handle, '@');
-                    if (!h.empty() && (_identity.handle.empty() || !iequalsStr(h, _identity.handle))) {
-                        for (char &c : h) {
-                            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    _currentRoomId = "";
+                    _currentSeat = 0;
+                    _currentPhase = "IDLE";
+                    _activeGameView = GameViewData();
+                    _activeGameViewFetchedMs = 0;
+                    _lastSeatedOpponents.clear();
+                    _gameOverHandledRoomId = "";
+                    _gameStartedHandledRoomId.clear();
+                    _resumedActiveRoomId.clear();
+                    _lastLoggedPlyCount = -1;
+                    _postGameSilenceStartMs.store(0);
+                    detachedFromWaitingRoom = true;
+                } else {
+                    _activeGameView = gvRes.data;
+                    _activeGameViewFetchedMs = _lastRoomFetchMs;
+                    _currentPhase = gvRes.data.phase;
+                    _currentSeat = foundSeat;
+
+                    std::set<std::string> seatedOpps;
+                    for (const auto &seat : gvRes.data.seats) {
+                        if (seat.seat == _currentSeat) {
+                            continue;
                         }
-                        seatedOpps.insert(h);
+                        std::string h = normalizeHandleOrId(seat.handle, '@');
+                        if (!h.empty() && (_identity.handle.empty() || !iequalsStr(h, _identity.handle))) {
+                            for (char &c : h) {
+                                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                            }
+                            seatedOpps.insert(h);
+                        }
                     }
+                    if (!_lastSeatedOpponents.empty() && seatedOpps != _lastSeatedOpponents &&
+                        (_currentPhase == "WAITING_FOR_PLAYERS" || !seatedOpps.empty())) {
+                        opponentChangedInRoom = true;
+                    }
+                    _lastSeatedOpponents = std::move(seatedOpps);
                 }
-                if (!_lastSeatedOpponents.empty() && seatedOpps != _lastSeatedOpponents &&
-                    (_currentPhase == "WAITING_FOR_PLAYERS" || !seatedOpps.empty())) {
-                    opponentChangedInRoom = true;
+            }
+
+            if (detachedFromWaitingRoom) {
+                onRoomClosedOrLeft(roomId);
+                onMatchReleased(roomId);
+                bool stillEmpty = false;
+                {
+                    std::lock_guard<std::mutex> lock(_stateMutex);
+                    stillEmpty = _currentRoomId.empty();
                 }
-                _lastSeatedOpponents = std::move(seatedOpps);
+                if (stillEmpty) {
+                    _client.stopGameEventStream();
+                    if (_running && !_superseded && !_client.isLobbyEventStreamActive()) {
+                        std::uint64_t resumeSeq = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(_stateMutex);
+                            if (_lastProcessedLobbyChatSeq > 0) {
+                                resumeSeq = static_cast<std::uint64_t>(_lastProcessedLobbyChatSeq);
+                            }
+                            _lastLobbyStreamRestartMs = nowMs();
+                        }
+                        _client.startLobbyEventStream(resumeSeq,
+                            [this](const SseEvent &ev) {
+                                handleLobbySseEvent(ev.event, ev.dataJson);
+                            });
+                    }
+                    wakeLoop(false, true);
+                    logMsg(2, "Detached from waiting room #" + roomId + "; returned to lobby.");
+                    notifyEvent("ROOM_LEFT");
+                }
+                return;
             }
 
             if (opponentChangedInRoom ||
@@ -4759,7 +4879,9 @@ void OctiBotRunner::loopStep() {
                 ov.active && !hasValidSeatedOpponent &&
                 ((!ov.targetRoomId.empty() && ov.targetRoomId != roomId) ||
                  (ov.targetRoomId.empty() && !ovTarget.empty()));
-            if (shouldStandUpAndUnhostWaitingRoom(roomId)) {
+            const bool exemptTournamentWaiting =
+                _activeGameView.isTournamentRoom && _policy.acceptTournamentMatches();
+            if (!exemptTournamentWaiting && shouldStandUpAndUnhostWaitingRoom(roomId)) {
                 if (hasValidSeatedOpponent) {
                     std::string oppH;
                     bool oppRob = false;
@@ -4782,7 +4904,8 @@ void OctiBotRunner::loopStep() {
                 }
                 return;
             }
-            if (hasValidSeatedOpponent || (ov.active && !overrideTargetsDifferentRoom)) {
+            if (!exemptTournamentWaiting &&
+                (hasValidSeatedOpponent || (ov.active && !overrideTargetsDifferentRoom))) {
                 std::string commitReason;
                 if (!onBeforeCommitMatch(roomId, commitReason)) {
                     std::string oppH;
@@ -4843,9 +4966,10 @@ void OctiBotRunner::loopStep() {
                             }
                             int joinedSeat = 0;
                             std::string joinErr;
-                            const bool inProg = (gvMatch.data.phase == "IN_PROGRESS");
                             if (joinRoomByIdImpl(pendingMatchRoom, 0, joinedSeat, joinErr,
-                                                 inProg, !inProg, nullptr)) {
+                                                 /*forceAdopt=*/true,
+                                                 /*commitReservation=*/false,
+                                                 nullptr)) {
                                 return;
                             }
                         }
@@ -4891,9 +5015,10 @@ void OctiBotRunner::loopStep() {
                             }
                             int joinedSeat = 0;
                             std::string joinErr;
-                            const bool inProg = (t.phase == "IN_PROGRESS");
                             if (joinRoomByIdImpl(t.roomId, 0, joinedSeat, joinErr,
-                                                 inProg, !inProg, nullptr)) {
+                                                 /*forceAdopt=*/true,
+                                                 /*commitReservation=*/false,
+                                                 nullptr)) {
                                 return;
                             }
                         }
@@ -5875,12 +6000,14 @@ void OctiBotRunner::handleLobbySseEvent(const std::string &eventType, const std:
         } else {
             try {
                 auto j = nlohmann::json::parse(data);
-                std::string evRoom = j.value("room_id", "");
-                if (evRoom.empty() || evRoom != curRoom) {
+                std::string evRoom = normalizeHandleOrId(j.value("room_id", ""), '#');
+                if (eventType == "TABLE_CLOSED" && !evRoom.empty() && evRoom == curRoom) {
+                    wakeLoop(true, true);
+                } else if (evRoom.empty() || evRoom != curRoom) {
                     wakeLoop(false, true);
                 }
             } catch (...) {
-                wakeLoop(false, true);
+                wakeLoop(eventType == "TABLE_CLOSED", true);
             }
         }
         return;
@@ -6249,6 +6376,11 @@ std::unique_ptr<OctiBotRunner> OctiBotFleetRunner::createRunner(
     return std::make_unique<OctiBotRunner>(std::move(agent), config, customEndpoint);
 }
 
+void OctiBotFleetRunner::prepareRunnersBeforeConnect(
+    const std::vector<std::unique_ptr<OctiBotRunner>> &candidates) {
+    (void) candidates;
+}
+
 void OctiBotFleetRunner::onBeforeRunnerStart(OctiBotRunner &runner,
                                              const OctiBotConfigStore &resolvedConfig) {
     (void) runner;
@@ -6289,6 +6421,10 @@ bool OctiBotFleetRunner::shouldStartProfile(const std::string &profileLabel,
 bool OctiBotFleetRunner::startProfiles(const OctiBotConfigStore &config,
                                       const std::vector<std::string> &profiles,
                                       const std::string &customEndpoint) {
+    std::vector<std::unique_ptr<OctiBotRunner>> candidates;
+    std::vector<std::string> candidateNames;
+    std::vector<OctiBotConfigStore> candidateConfigs;
+
     for (const auto &pName : profiles) {
         OctiBotConfigStore profConfig = config.resolveProfile(pName);
         std::string algo = profConfig.getString("algorithm", "alpha_beta");
@@ -6300,19 +6436,35 @@ bool OctiBotFleetRunner::startProfiles(const OctiBotConfigStore &config,
         if (!runner) {
             continue;
         }
+        candidates.push_back(std::move(runner));
+        candidateNames.push_back(pName);
+        candidateConfigs.push_back(std::move(profConfig));
+    }
 
-        std::string err;
-        if (!runner->connectAndAuthenticate(err)) {
-            std::cerr << "[" << pName << "] Failed to connect: " << err << "\n";
+    if (!candidates.empty()) {
+        prepareRunnersBeforeConnect(candidates);
+    }
+
+    const std::size_t prevCount = _runners.size();
+    for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
+        auto &runner = candidates[idx];
+        if (!runner) {
             continue;
         }
 
-        runner->setConfigFilePath(profConfig.getString("config_path", ""));
-        onBeforeRunnerStart(*runner, profConfig);
+        std::string err;
+        if (!runner->connectAndAuthenticate(err)) {
+            std::cerr << "[" << candidateNames[idx] << "] Failed to connect: " << err << "\n";
+            runner.reset();
+            continue;
+        }
+
+        runner->setConfigFilePath(candidateConfigs[idx].getString("config_path", ""));
+        onBeforeRunnerStart(*runner, candidateConfigs[idx]);
         runner->start();
         _runners.push_back(std::move(runner));
     }
-    if (!_runners.empty()) {
+    if (_runners.size() > prevCount) {
         onFleetStarted();
     }
     return !_runners.empty();
@@ -6337,6 +6489,10 @@ bool OctiBotFleetRunner::startClones(const OctiBotConfigStore &config,
     OctiBotConfigStore baseConfig = config.resolveProfile(baseProfile);
     std::string algo = baseConfig.getString("algorithm", "alpha_beta");
 
+    std::vector<std::unique_ptr<OctiBotRunner>> candidates;
+    std::vector<std::string> candidateLabels;
+    std::vector<OctiBotConfigStore> candidateConfigs;
+
     for (int i = 0; i < numInstances; ++i) {
         OctiBotConfigStore instConfig = baseConfig;
         instConfig.set("bot_token", "auto"); // Claim from pool
@@ -6349,18 +6505,34 @@ bool OctiBotFleetRunner::startClones(const OctiBotConfigStore &config,
         if (!runner) {
             continue;
         }
+        candidates.push_back(std::move(runner));
+        candidateLabels.push_back(instLabel);
+        candidateConfigs.push_back(std::move(instConfig));
+    }
+
+    if (!candidates.empty()) {
+        prepareRunnersBeforeConnect(candidates);
+    }
+
+    const std::size_t prevCount = _runners.size();
+    for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
+        auto &runner = candidates[idx];
+        if (!runner) {
+            continue;
+        }
 
         std::string err;
         if (!runner->connectAndAuthenticate(err)) {
-            std::cerr << "[" << baseProfile << "#" << (i + 1) << "] Connect failed: " << err << "\n";
+            std::cerr << "[" << candidateLabels[idx] << "] Connect failed: " << err << "\n";
+            runner.reset();
             continue;
         }
-        runner->setConfigFilePath(instConfig.getString("config_path", ""));
-        onBeforeRunnerStart(*runner, instConfig);
+        runner->setConfigFilePath(candidateConfigs[idx].getString("config_path", ""));
+        onBeforeRunnerStart(*runner, candidateConfigs[idx]);
         runner->start();
         _runners.push_back(std::move(runner));
     }
-    if (!_runners.empty()) {
+    if (_runners.size() > prevCount) {
         onFleetStarted();
     }
     return !_runners.empty();

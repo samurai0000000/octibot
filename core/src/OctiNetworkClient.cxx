@@ -1093,6 +1093,7 @@ struct OctiNetworkClient::Impl {
         std::string clientType{"desktop"};
         bool explicitClientType = false;
         std::string robotLeaseId;
+        std::string robotResourceGroup;
 
         AuthState(const std::string &h, int p)
             : host(h), port(p)
@@ -1167,6 +1168,12 @@ struct OctiNetworkClient::Impl {
             return robotLeaseId;
         }
 
+        std::string currentRobotResourceGroup() const
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return robotResourceGroup;
+        }
+
         httplib::Headers authHeaders(
             const httplib::Headers &extra = httplib::Headers()) const
         {
@@ -1196,6 +1203,11 @@ struct OctiNetworkClient::Impl {
             std::string lease = currentRobotLeaseId();
             if (!lease.empty()) {
                 h.emplace("X-Octi-Robot-Lease", lease);
+                std::string rg = currentRobotResourceGroup();
+                if (!rg.empty() &&
+                    h.find("X-Octi-Resource-Group") == h.end()) {
+                    h.emplace("X-Octi-Resource-Group", rg);
+                }
             }
             return h;
         }
@@ -1295,6 +1307,7 @@ struct OctiNetworkClient::Impl {
     std::string clientType;
     bool explicitClientType = false;
     std::string robotLeaseId;
+    std::string robotResourceGroup;
 
     SseRunner lobbyStream;
     SseRunner gameStream;
@@ -1343,6 +1356,7 @@ struct OctiNetworkClient::Impl {
         auth->clientType = clientType;
         auth->explicitClientType = explicitClientType;
         auth->robotLeaseId = robotLeaseId;
+        auth->robotResourceGroup = robotResourceGroup;
     }
 
     std::string currentToken() const
@@ -1400,6 +1414,12 @@ struct OctiNetworkClient::Impl {
     {
         std::lock_guard<std::mutex> lock(tokenMutex);
         return robotLeaseId;
+    }
+
+    std::string currentRobotResourceGroup() const
+    {
+        std::lock_guard<std::mutex> lock(tokenMutex);
+        return robotResourceGroup;
     }
 
     httplib::Headers authHeaders(
@@ -2555,6 +2575,25 @@ void OctiNetworkClient::clearRobotLeaseId()
     _impl->syncAuthStateLocked();
 }
 
+void OctiNetworkClient::setRobotResourceGroup(const std::string &resourceGroup)
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    _impl->robotResourceGroup = resourceGroup;
+    _impl->syncAuthStateLocked();
+}
+
+std::string OctiNetworkClient::robotResourceGroup() const
+{
+    return _impl->currentRobotResourceGroup();
+}
+
+void OctiNetworkClient::clearRobotResourceGroup()
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    _impl->robotResourceGroup.clear();
+    _impl->syncAuthStateLocked();
+}
+
 void OctiNetworkClient::setInstallId(const std::string &installId)
 {
     _impl->setInstallId(installId);
@@ -3030,6 +3069,11 @@ ApiResult<PresenceHeartbeatData> OctiNetworkClient::sendPresenceHeartbeat(
     body["local_opponent"] = req.localOpponent;
     body["visible"] = req.visible;
     body["interactive"] = req.interactive;
+    std::string rg = !req.resourceGroup.empty() ? req.resourceGroup
+                                                : robotResourceGroup();
+    if (!rg.empty()) {
+        body["resource_group"] = rg;
+    }
 
     httplib::Headers extra;
     if (!sid.empty()) {
@@ -3920,6 +3964,10 @@ ApiResult<RobotConnectData> OctiNetworkClient::connectRobot(bool ifUnused)
     ApiResult<RobotConnectData> res;
     Json body;
     body["if_unused"] = ifUnused;
+    std::string rg = robotResourceGroup();
+    if (!rg.empty()) {
+        body["resource_group"] = rg;
+    }
     Impl::RawResponse raw = _impl->doPost("/api/v1/robots/connect", body);
     if (!raw.transportOk || (raw.status != 200 && raw.status != 201) ||
         !raw.json.is_object()) {
