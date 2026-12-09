@@ -153,6 +153,7 @@ public:
     static OctiBotRunner *findActiveRunnerByHandle(const std::string &handle);
     static std::vector<OctiBotRunner *> listActiveRunners();
     static void wakeAllActiveRunners(bool markRoomDirty, bool markLobbyDirty);
+    static void clearCoalescedTablesCacheForTest();
 
     bool waitForEvent(int timeoutMs, std::string &outReason);
     void notifyEvent(const std::string &reason);
@@ -370,8 +371,14 @@ protected:
 
     bool standUpFromWaitingRoomWithoutResign(const std::string &rawRoomId,
                                              bool &outTransitionedToInProgress);
+    ApiResult<std::vector<TableSummaryInfo>> listTablesCoalesced(
+        bool forceFresh = false) const;
+    void invalidateCoalescedTablesCache() const;
+    bool shouldSkipIdleWaitingLobbyScan(bool ovActive,
+                                        bool forceLobbyCheckNow) const;
 
 private:
+    std::string coalescedTablesEndpointKey() const;
     bool joinRoomByIdImpl(const std::string &rawRoomId,
                           int preferredSeat,
                           int &outSeat,

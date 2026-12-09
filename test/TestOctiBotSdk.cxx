@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cstring>
@@ -21,8 +22,10 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <CppUTest/CommandLineTestRunner.h>
@@ -7870,6 +7873,1282 @@ TEST(ResourceGroupSdk, FaultInjectionDetachedNonHostFourPlayerCasualWaitingRoomR
         runnerSibTour.stop();
         runnerExt.stop();
     }
+}
+
+// ============================================================================
+// Envelope 2: Traffic Reduction, Single-Flight SSE-Seq Coalescing & Poll Tests
+// ============================================================================
+
+namespace {
+
+template <typename BaseRunner>
+class TrafficProbeRunnerT : public BaseRunner {
+public:
+    using BaseRunner::BaseRunner;
+
+    ApiResult<std::vector<TableSummaryInfo>> probeListTablesCoalesced(bool forceFresh) const
+    {
+        return this->listTablesCoalesced(forceFresh);
+    }
+
+    void triggerLobbyWakeForTest(bool markRoomDirty, bool markLobbyDirty)
+    {
+        this->wakeLoop(markRoomDirty, markLobbyDirty);
+    }
+
+    int waitingLoopEvaluations() const
+    {
+        return _waitingLoopEvals.load();
+    }
+
+    void resetWaitingLoopEvaluations()
+    {
+        _waitingLoopEvals.store(0);
+    }
+
+protected:
+    bool shouldStandUpAndUnhostWaitingRoom(const std::string &roomId) const override
+    {
+        _waitingLoopEvals.fetch_add(1);
+        return BaseRunner::shouldStandUpAndUnhostWaitingRoom(roomId);
+    }
+
+private:
+    mutable std::atomic<int> _waitingLoopEvals{0};
+};
+
+struct WireSpyOctiServer {
+    struct RegisteredBot {
+        std::string token;
+        std::string robotUuid;
+        std::string handle;
+        std::string ownerUuid = "ouuid-traffic-owner";
+        std::string ownerHandle = "traffic_owner";
+    };
+
+    struct RoomRecord {
+        std::string roomId;
+        std::string mode = "2P";
+        int bases = 3;
+        bool superProngs = false;
+        bool edgeless = false;
+        std::string phase = "WAITING_FOR_PLAYERS";
+        bool allowRobots = false;
+        bool isTournamentRoom = false;
+        std::string hostUuid;
+        std::string hostHandle;
+        int turnSeat = 1;
+        int plyCount = 0;
+        std::string fen = "2:3:0:0:P:A:-:0:4,0,12,0:4,0,12,0:A33,A53,B37,B57";
+        struct SeatEntry {
+            int seat = 1;
+            std::string handle;
+            std::string playerUuid;
+            std::string robotUuid;
+            bool isRobot = false;
+            bool connected = true;
+        };
+        std::vector<SeatEntry> seats;
+    };
+
+    struct SseSubscriber {
+        std::string token;
+        std::string roomId;
+        std::deque<std::string> frames;
+        bool closeRequested = false;
+    };
+
+    httplib::Server srv;
+    std::thread srvThread;
+    int port = 0;
+
+    mutable std::mutex mu;
+    std::condition_variable sseCv;
+    std::atomic<bool> stopping{false};
+
+    std::map<std::string, RegisteredBot> botsByToken;
+    std::map<std::string, RoomRecord> rooms;
+    int nextRoomNum = 1;
+    std::int64_t latestLobbySeq = 1;
+
+    std::atomic<int> listTablesHits{0};
+    std::atomic<int> listTablesDelayMs{0};
+    std::atomic<int> nextListTablesStatus{200};
+    std::atomic<bool> allowCreateTable{true};
+    std::atomic<bool> rejectGameSseConnect{false};
+    std::map<std::string, int> gameViewHitsByRoom;
+
+    std::vector<std::shared_ptr<SseSubscriber>> lobbySubs;
+    std::vector<std::shared_ptr<SseSubscriber>> gameSubs;
+
+    static std::string extractBearerToken(const httplib::Request &req)
+    {
+        if (!req.has_header("Authorization")) {
+            return "";
+        }
+        const std::string auth = req.get_header_value("Authorization");
+        if (auth.rfind("Bearer ", 0) == 0) {
+            return auth.substr(7);
+        }
+        return auth;
+    }
+
+    static nlohmann::json roomToTableSummaryJson(const RoomRecord &r)
+    {
+        nlohmann::json seatsJson = nlohmann::json::array();
+        std::vector<std::string> players;
+        int filled = 0;
+        const int totalSeats = (r.mode == "4P") ? 4 : 2;
+        for (int s = 1; s <= totalSeats; ++s) {
+            const RoomRecord::SeatEntry *found = nullptr;
+            for (const auto &se : r.seats) {
+                if (se.seat == s && !se.handle.empty()) {
+                    found = &se;
+                    break;
+                }
+            }
+            if (found) {
+                ++filled;
+                players.push_back(found->handle);
+                seatsJson.push_back({
+                    {"seat", s},
+                    {"occupied", true},
+                    {"handle", found->handle},
+                    {"player_uuid", found->playerUuid},
+                    {"robot_uuid", found->robotUuid},
+                    {"is_robot", found->isRobot},
+                    {"connected", found->connected},
+                    {"rating", 1500}
+                });
+            } else {
+                seatsJson.push_back({
+                    {"seat", s},
+                    {"occupied", false},
+                    {"handle", ""},
+                    {"player_uuid", ""},
+                    {"is_robot", false},
+                    {"connected", false},
+                    {"rating", 1500}
+                });
+            }
+        }
+        return {
+            {"room_id", r.roomId},
+            {"mode", r.mode},
+            {"bases", r.bases},
+            {"super_prongs", r.superProngs},
+            {"edgeless", r.edgeless},
+            {"phase", r.phase},
+            {"allow_robots", r.allowRobots},
+            {"is_tournament_room", r.isTournamentRoom},
+            {"host_uuid", r.hostUuid},
+            {"host_handle", r.hostHandle},
+            {"seats_total", totalSeats},
+            {"seats_filled", filled},
+            {"seats", seatsJson},
+            {"players", players}
+        };
+    }
+
+    static nlohmann::json roomToGameViewJson(const RoomRecord &r)
+    {
+        nlohmann::json j = roomToTableSummaryJson(r);
+        j["live"] = true;
+        j["turn_seat"] = r.turnSeat;
+        j["ply_count"] = r.plyCount;
+        j["fen"] = r.fen;
+        j["moves"] = nlohmann::json::array();
+        return j;
+    }
+
+    WireSpyOctiServer()
+    {
+        srv.new_task_queue = [] { return new httplib::ThreadPool(24); };
+
+        srv.Post("/api/v1/robots/connect",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     const std::string tok = extractBearerToken(req);
+                     RegisteredBot bot;
+                     {
+                         std::lock_guard<std::mutex> lock(mu);
+                         auto it = botsByToken.find(tok);
+                         if (it != botsByToken.end()) {
+                             bot = it->second;
+                         } else {
+                             bot.token = tok;
+                             bot.robotUuid = "ruuid-auto";
+                             bot.handle = "auto_bot";
+                         }
+                     }
+                     nlohmann::json resp = {
+                         {"ok", true},
+                         {"lease_id", "lease-" + bot.handle},
+                         {"robot_uuid", bot.robotUuid},
+                         {"handle", bot.handle},
+                         {"description", "Traffic test bot"},
+                         {"owner_uuid", bot.ownerUuid},
+                         {"owner_handle", bot.ownerHandle},
+                         {"active_room_id", ""},
+                         {"games_played", 0},
+                         {"wins", 0},
+                         {"losses", 0},
+                         {"draws", 0}
+                     };
+                     res.set_content(resp.dump(), "application/json");
+                 });
+
+        srv.Post("/api/v1/robots/disconnect",
+                 [](const httplib::Request &, httplib::Response &res) {
+                     res.set_content("{\"ok\":true}", "application/json");
+                 });
+
+        srv.Post("/api/v1/lobby/presence/heartbeat",
+                 [](const httplib::Request &, httplib::Response &res) {
+                     res.set_content(
+                         "{\"ok\":true,\"status\":\"IN_LOBBY\",\"activity\":\"IN_LOBBY\",\"active_sessions\":1}",
+                         "application/json");
+                 });
+
+        srv.Post("/api/v1/lobby/presence/leave",
+                 [](const httplib::Request &, httplib::Response &res) {
+                     res.set_content("{\"ok\":true,\"online\":false,\"remaining_sessions\":0}",
+                                     "application/json");
+                 });
+
+        srv.Post("/api/v1/lobby/chat",
+                 [](const httplib::Request &, httplib::Response &res) {
+                     res.set_content("{\"ok\":true,\"seq\":1}", "application/json");
+                 });
+
+        srv.Get("/api/v1/lobby/state",
+                [this](const httplib::Request &, httplib::Response &res) {
+                    nlohmann::json tablesArr = nlohmann::json::array();
+                    std::int64_t seq = 1;
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        seq = latestLobbySeq;
+                        for (const auto &kv : rooms) {
+                            tablesArr.push_back(roomToTableSummaryJson(kv.second));
+                        }
+                    }
+                    nlohmann::json resp = {
+                        {"ok", true},
+                        {"latest_seq", seq},
+                        {"players", nlohmann::json::array()},
+                        {"tables", tablesArr},
+                        {"recent_chat", nlohmann::json::array()}
+                    };
+                    res.set_content(resp.dump(), "application/json");
+                });
+
+        srv.Get("/api/v1/lobby/events",
+                [this](const httplib::Request &req, httplib::Response &res) {
+                    if (!req.has_param("stream") || req.get_param_value("stream") != "1") {
+                        res.set_content("{\"ok\":true,\"events\":[]}", "application/json");
+                        return;
+                    }
+                    auto sub = std::make_shared<SseSubscriber>();
+                    sub->token = extractBearerToken(req);
+                    sub->frames.push_back(": connected\n\n");
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        lobbySubs.push_back(sub);
+                    }
+                    sseCv.notify_all();
+
+                    res.set_header("Cache-Control", "no-cache");
+                    res.set_chunked_content_provider(
+                        "text/event-stream",
+                        [this, sub](std::size_t, httplib::DataSink &sink) -> bool {
+                            std::string chunk;
+                            {
+                                std::unique_lock<std::mutex> lock(mu);
+                                sseCv.wait_for(
+                                    lock, std::chrono::milliseconds(150),
+                                    [this, &sub]() {
+                                        return stopping.load() || sub->closeRequested ||
+                                               !sub->frames.empty();
+                                    });
+                                if (stopping.load()) {
+                                    return false;
+                                }
+                                while (!sub->frames.empty()) {
+                                    chunk += sub->frames.front();
+                                    sub->frames.pop_front();
+                                }
+                                if (chunk.empty() && sub->closeRequested) {
+                                    return false;
+                                }
+                            }
+                            if (chunk.empty()) {
+                                chunk = ": keepalive\n\n";
+                            }
+                            if (!sink.write(chunk.data(), chunk.size())) {
+                                return false;
+                            }
+                            return !sub->closeRequested;
+                        },
+                        [this, sub](bool) {
+                            std::lock_guard<std::mutex> lock(mu);
+                            lobbySubs.erase(
+                                std::remove(lobbySubs.begin(), lobbySubs.end(), sub),
+                                lobbySubs.end());
+                            sseCv.notify_all();
+                        });
+                });
+
+        srv.Get("/api/v1/tables",
+                [this](const httplib::Request &, httplib::Response &res) {
+                    listTablesHits.fetch_add(1);
+                    const int delay = listTablesDelayMs.load();
+                    if (delay > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+                    }
+                    const int status = nextListTablesStatus.load();
+                    if (status != 200) {
+                        res.status = status;
+                        res.set_content("{\"ok\":false,\"error\":\"INJECTED_HTTP_ERROR\"}",
+                                        "application/json");
+                        return;
+                    }
+                    nlohmann::json arr = nlohmann::json::array();
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        for (const auto &kv : rooms) {
+                            arr.push_back(roomToTableSummaryJson(kv.second));
+                        }
+                    }
+                    nlohmann::json resp = {{"ok", true}, {"tables", arr}};
+                    res.set_content(resp.dump(), "application/json");
+                });
+
+        srv.Post("/api/v1/tables",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     if (!allowCreateTable.load()) {
+                         res.status = 503;
+                         res.set_content("{\"ok\":false,\"error\":\"CREATE_DISABLED\"}",
+                                         "application/json");
+                         return;
+                     }
+                     const std::string tok = extractBearerToken(req);
+                     nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+                     if (body.is_discarded()) {
+                         body = nlohmann::json::object();
+                     }
+                     RoomRecord r;
+                     int assignedSeat = body.value("seat", 1);
+                     if (assignedSeat <= 0) {
+                         assignedSeat = 1;
+                     }
+                     {
+                         std::lock_guard<std::mutex> lock(mu);
+                         r.roomId = "spy-room-" + std::to_string(nextRoomNum++);
+                         r.mode = body.value("mode", "2P");
+                         r.bases = body.value("bases", 3);
+                         r.superProngs = body.value("super_prongs", false);
+                         r.edgeless = body.value("edgeless", false);
+                         r.allowRobots = body.value("allow_robots", false);
+                         r.phase = "WAITING_FOR_PLAYERS";
+                         auto it = botsByToken.find(tok);
+                         if (it != botsByToken.end()) {
+                             r.hostUuid = it->second.robotUuid;
+                             r.hostHandle = it->second.handle;
+                             RoomRecord::SeatEntry se;
+                             se.seat = assignedSeat;
+                             se.handle = it->second.handle;
+                             se.playerUuid = it->second.robotUuid;
+                             se.robotUuid = it->second.robotUuid;
+                             se.isRobot = true;
+                             se.connected = true;
+                             r.seats.push_back(se);
+                         }
+                         rooms[r.roomId] = r;
+                     }
+                     res.status = 201;
+                     nlohmann::json resp = {
+                         {"ok", true},
+                         {"room_id", r.roomId},
+                         {"seat", assignedSeat}
+                     };
+                     res.set_content(resp.dump(), "application/json");
+                 });
+
+        srv.Post(R"(/api/v1/tables/([^/]+)/join)",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     const std::string roomId = req.matches[1].str();
+                     const std::string tok = extractBearerToken(req);
+                     nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+                     int reqSeat = body.is_object() ? body.value("seat", 0) : 0;
+                     int assignedSeat = 0;
+                     bool started = false;
+                     {
+                         std::lock_guard<std::mutex> lock(mu);
+                         auto it = rooms.find(roomId);
+                         if (it == rooms.end()) {
+                             res.status = 404;
+                             res.set_content("{\"ok\":false,\"error\":\"ERR_NOT_FOUND\"}",
+                                             "application/json");
+                             return;
+                         }
+                         RoomRecord &r = it->second;
+                         auto bit = botsByToken.find(tok);
+                         const std::string h = (bit != botsByToken.end()) ? bit->second.handle : "bot";
+                         const std::string ruuid = (bit != botsByToken.end()) ? bit->second.robotUuid : "ruuid";
+                         for (const auto &se : r.seats) {
+                             if (se.handle == h) {
+                                 assignedSeat = se.seat;
+                                 break;
+                             }
+                         }
+                         if (assignedSeat == 0) {
+                             const int total = (r.mode == "4P") ? 4 : 2;
+                             for (int s = 1; s <= total; ++s) {
+                                 if (reqSeat > 0 && s != reqSeat) {
+                                     continue;
+                                 }
+                                 bool taken = false;
+                                 for (const auto &se : r.seats) {
+                                     if (se.seat == s && !se.handle.empty()) {
+                                         taken = true;
+                                         break;
+                                     }
+                                 }
+                                 if (!taken) {
+                                     assignedSeat = s;
+                                     break;
+                                 }
+                             }
+                             if (assignedSeat > 0) {
+                                 RoomRecord::SeatEntry se;
+                                 se.seat = assignedSeat;
+                                 se.handle = h;
+                                 se.playerUuid = ruuid;
+                                 se.robotUuid = ruuid;
+                                 se.isRobot = true;
+                                 se.connected = true;
+                                 r.seats.push_back(se);
+                             }
+                         }
+                         started = (r.phase == "IN_PROGRESS");
+                     }
+                     if (assignedSeat <= 0) {
+                         res.status = 409;
+                         res.set_content("{\"ok\":false,\"error\":\"TABLE_FULL\"}",
+                                         "application/json");
+                         return;
+                     }
+                     nlohmann::json resp = {
+                         {"ok", true},
+                         {"room_id", roomId},
+                         {"seat", assignedSeat},
+                         {"game_started", started}
+                     };
+                     res.set_content(resp.dump(), "application/json");
+                 });
+
+        srv.Post(R"(/api/v1/tables/([^/]+)/leave)",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     const std::string roomId = req.matches[1].str();
+                     const std::string tok = extractBearerToken(req);
+                     {
+                         std::lock_guard<std::mutex> lock(mu);
+                         auto it = rooms.find(roomId);
+                         if (it != rooms.end()) {
+                             auto bit = botsByToken.find(tok);
+                             const std::string h = (bit != botsByToken.end()) ? bit->second.handle : "";
+                             auto &seats = it->second.seats;
+                             seats.erase(
+                                 std::remove_if(seats.begin(), seats.end(),
+                                                [&](const RoomRecord::SeatEntry &se) {
+                                                    return !h.empty() && se.handle == h;
+                                                }),
+                                 seats.end());
+                             if (seats.empty() && it->second.phase == "WAITING_FOR_PLAYERS") {
+                                 rooms.erase(it);
+                             }
+                         }
+                     }
+                     res.set_content("{\"ok\":true}", "application/json");
+                 });
+
+        srv.Delete(R"(/api/v1/tables/([^/]+))",
+                   [this](const httplib::Request &req, httplib::Response &res) {
+                       const std::string roomId = req.matches[1].str();
+                       {
+                           std::lock_guard<std::mutex> lock(mu);
+                           rooms.erase(roomId);
+                       }
+                       res.set_content("{\"ok\":true}", "application/json");
+                   });
+
+        srv.Get(R"(/api/v1/games/([^/]+))",
+                [this](const httplib::Request &req, httplib::Response &res) {
+                    const std::string roomId = req.matches[1].str();
+                    nlohmann::json viewJson;
+                    bool found = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        gameViewHitsByRoom[roomId] += 1;
+                        auto it = rooms.find(roomId);
+                        if (it != rooms.end()) {
+                            found = true;
+                            viewJson = roomToGameViewJson(it->second);
+                        }
+                    }
+                    if (!found) {
+                        res.status = 404;
+                        res.set_content("{\"ok\":false,\"error\":\"ERR_NOT_FOUND\"}",
+                                        "application/json");
+                        return;
+                    }
+                    res.set_content(viewJson.dump(), "application/json");
+                });
+
+        srv.Post(R"(/api/v1/games/([^/]+)/chat)",
+                 [](const httplib::Request &, httplib::Response &res) {
+                     res.set_content("{\"ok\":true,\"seq\":1}", "application/json");
+                 });
+
+        srv.Get(R"(/api/v1/games/([^/]+)/events)",
+                [this](const httplib::Request &req, httplib::Response &res) {
+                    const std::string roomId = req.matches[1].str();
+                    if (!req.has_param("stream") || req.get_param_value("stream") != "1") {
+                        res.set_content("{\"ok\":true,\"events\":[]}", "application/json");
+                        return;
+                    }
+                    if (rejectGameSseConnect.load()) {
+                        res.status = 404;
+                        res.set_content("{\"ok\":false,\"error\":\"STREAM_CLOSED\"}",
+                                        "application/json");
+                        return;
+                    }
+                    auto sub = std::make_shared<SseSubscriber>();
+                    sub->token = extractBearerToken(req);
+                    sub->roomId = roomId;
+                    sub->frames.push_back(": connected\n\n");
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        gameSubs.push_back(sub);
+                    }
+                    sseCv.notify_all();
+
+                    res.set_header("Cache-Control", "no-cache");
+                    res.set_chunked_content_provider(
+                        "text/event-stream",
+                        [this, sub](std::size_t, httplib::DataSink &sink) -> bool {
+                            std::string chunk;
+                            {
+                                std::unique_lock<std::mutex> lock(mu);
+                                sseCv.wait_for(
+                                    lock, std::chrono::milliseconds(150),
+                                    [this, &sub]() {
+                                        return stopping.load() || sub->closeRequested ||
+                                               !sub->frames.empty();
+                                    });
+                                if (stopping.load()) {
+                                    return false;
+                                }
+                                while (!sub->frames.empty()) {
+                                    chunk += sub->frames.front();
+                                    sub->frames.pop_front();
+                                }
+                                if (chunk.empty() && sub->closeRequested) {
+                                    return false;
+                                }
+                            }
+                            if (chunk.empty()) {
+                                chunk = ": keepalive\n\n";
+                            }
+                            if (!sink.write(chunk.data(), chunk.size())) {
+                                return false;
+                            }
+                            return !sub->closeRequested;
+                        },
+                        [this, sub](bool) {
+                            std::lock_guard<std::mutex> lock(mu);
+                            gameSubs.erase(
+                                std::remove(gameSubs.begin(), gameSubs.end(), sub),
+                                gameSubs.end());
+                            sseCv.notify_all();
+                        });
+                });
+
+        port = srv.bind_to_any_port("127.0.0.1");
+        srvThread = std::thread([this]() { srv.listen_after_bind(); });
+    }
+
+    ~WireSpyOctiServer()
+    {
+        stop();
+    }
+
+    void stop()
+    {
+        if (!stopping.exchange(true)) {
+            sseCv.notify_all();
+            srv.stop();
+        }
+        if (srvThread.joinable()) {
+            srvThread.join();
+        }
+    }
+
+    void registerBot(const std::string &token,
+                     const std::string &robotUuid,
+                     const std::string &handle)
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        RegisteredBot b;
+        b.token = token;
+        b.robotUuid = robotUuid;
+        b.handle = handle;
+        botsByToken[token] = b;
+    }
+
+    void upsertRoom(const RoomRecord &room)
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        rooms[room.roomId] = room;
+    }
+
+    void eraseRoom(const std::string &roomId)
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        rooms.erase(roomId);
+    }
+
+    int gameViewHits(const std::string &roomId) const
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = gameViewHitsByRoom.find(roomId);
+        return (it != gameViewHitsByRoom.end()) ? it->second : 0;
+    }
+
+    std::size_t connectedLobbyStreamCount() const
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        return lobbySubs.size();
+    }
+
+    std::size_t connectedGameStreamCount(const std::string &roomId) const
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        std::size_t n = 0;
+        for (const auto &s : gameSubs) {
+            if (roomId.empty() || s->roomId == roomId) {
+                ++n;
+            }
+        }
+        return n;
+    }
+
+    static std::string formatSseFrame(std::uint64_t seq,
+                                      const std::string &eventType,
+                                      const nlohmann::json &payload)
+    {
+        std::ostringstream oss;
+        if (seq > 0) {
+            oss << "id: " << seq << "\n";
+        }
+        oss << "event: " << eventType << "\n";
+        oss << "data: " << payload.dump() << "\n\n";
+        return oss.str();
+    }
+
+    void broadcastLobbySse(const std::string &eventType,
+                           std::uint64_t seq,
+                           nlohmann::json payload)
+    {
+        if (seq > 0) {
+            payload["seq"] = seq;
+        }
+        const std::string frame = formatSseFrame(seq, eventType, payload);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (static_cast<std::int64_t>(seq) > latestLobbySeq) {
+                latestLobbySeq = static_cast<std::int64_t>(seq);
+            }
+            for (auto &sub : lobbySubs) {
+                sub->frames.push_back(frame);
+            }
+        }
+        sseCv.notify_all();
+    }
+
+    void sendLobbySseToToken(const std::string &token,
+                             const std::string &eventType,
+                             std::uint64_t seq,
+                             nlohmann::json payload)
+    {
+        if (seq > 0) {
+            payload["seq"] = seq;
+        }
+        const std::string frame = formatSseFrame(seq, eventType, payload);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (static_cast<std::int64_t>(seq) > latestLobbySeq) {
+                latestLobbySeq = static_cast<std::int64_t>(seq);
+            }
+            for (auto &sub : lobbySubs) {
+                if (sub->token == token) {
+                    sub->frames.push_back(frame);
+                }
+            }
+        }
+        sseCv.notify_all();
+    }
+
+    void dropGameSseStreams(const std::string &roomId)
+    {
+        rejectGameSseConnect.store(true);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (auto &sub : gameSubs) {
+                if (roomId.empty() || sub->roomId == roomId) {
+                    sub->frames.push_back("event: closed\ndata: {}\n\n");
+                    sub->closeRequested = true;
+                }
+            }
+        }
+        sseCv.notify_all();
+    }
+};
+
+static OctiBotConfigStore makeTrafficTestConfig(int port,
+                                                const std::string &handle,
+                                                const std::string &token,
+                                                const std::string &tableBehavior,
+                                                bool acceptTournamentMatches)
+{
+    OctiBotConfigStore cfg;
+    cfg.set("server_host", "127.0.0.1");
+    cfg.set("server_port", std::to_string(port));
+    cfg.set("server_use_ssl", "false");
+    cfg.set("robot_name", handle);
+    cfg.set("bot_token", token);
+    cfg.set("table_behavior", tableBehavior);
+    cfg.set("accept_tournament_matches", acceptTournamentMatches ? "true" : "false");
+    cfg.set("opponent_filter", "humans_only");
+    cfg.set("host_allow_robots", "false");
+    cfg.set("announce_move_search_chat", "false");
+    cfg.set("lazy_smp_threads", "1");
+    cfg.set("time_budget_ms", "50");
+    cfg.set("max_search_depth", "2");
+    cfg.set("verbosity", "0");
+    return cfg;
+}
+
+} // namespace
+
+TEST_GROUP(OctiBotTrafficReductionTest) {
+    void setup() override
+    {
+        OctiBotRunner::clearCoalescedTablesCacheForTest();
+    }
+
+    void teardown() override
+    {
+        OctiBotRunner::clearCoalescedTablesCacheForTest();
+    }
+};
+
+TEST(OctiBotTrafficReductionTest,
+     NominalHostOnlyWaitingZeroListTablesNoSpinAndSelfCloseInstantWake) {
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+
+    const std::string kToken =
+        "octi_bot_e2_host_only_111111111111111111111111111111111111111111";
+    spy.registerBot(kToken, "ruuid-easybot-clara", "easybot-clara");
+
+    OctiBotConfigStore cfg = makeTrafficTestConfig(
+        spy.port, "easybot-clara", kToken, "host_only", /*acceptTournamentMatches=*/false);
+    TrafficProbeRunnerT<OctiBotRunner> runner(
+        std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+
+    std::string hostedRoom;
+    for (int i = 0; i < 150; ++i) {
+        if (!runner.currentRoomId().empty() &&
+            runner.currentPhase() == "WAITING_FOR_PLAYERS" &&
+            spy.connectedLobbyStreamCount() >= 1 &&
+            spy.connectedGameStreamCount(runner.currentRoomId()) >= 1) {
+            hostedRoom = runner.currentRoomId();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_FALSE_TEXT(hostedRoom.empty(), "host_only runner did not reach WAITING_FOR_PLAYERS");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    spy.listTablesHits.store(0);
+    runner.resetWaitingLoopEvaluations();
+
+    spy.broadcastLobbySse("TABLE_UPDATED", 10, {{"room_id", "other-room-a"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    spy.broadcastLobbySse("TABLE_UPDATED", 11, {{"room_id", "other-room-b"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    spy.broadcastLobbySse("TABLE_CLOSED", 12, {{"room_id", "other-room-b"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    CHECK_EQUAL(0, spy.listTablesHits.load());
+    CHECK_TRUE_TEXT(runner.waitingLoopEvaluations() <= 1,
+                    "host_only WAITING_FOR_PLAYERS runner woke or spun on unrelated table SSE");
+
+    runner.resetWaitingLoopEvaluations();
+    runner.triggerLobbyWakeForTest(/*markRoomDirty=*/false, /*markLobbyDirty=*/true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    CHECK_EQUAL(0, spy.listTablesHits.load());
+    CHECK_TRUE_TEXT(runner.waitingLoopEvaluations() <= 2,
+                    "host_only WAITING_FOR_PLAYERS runner spun at 25 ms after dirty wake");
+
+    spy.allowCreateTable.store(false);
+    spy.eraseRoom(hostedRoom);
+    const auto closeStart = std::chrono::steady_clock::now();
+    spy.broadcastLobbySse("TABLE_CLOSED", 13, {{"room_id", hostedRoom}});
+
+    bool returnedToIdle = false;
+    std::int64_t elapsedCloseMs = 9999;
+    for (int i = 0; i < 80; ++i) {
+        if (runner.currentRoomId().empty() && runner.currentPhase() == "IDLE") {
+            returnedToIdle = true;
+            elapsedCloseMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - closeStart).count();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK_TRUE_TEXT(returnedToIdle, "Self-room TABLE_CLOSED did not return host_only runner to IDLE");
+    CHECK_TRUE_TEXT(elapsedCloseMs < 800, "Self-room TABLE_CLOSED took >= 800 ms");
+
+    runner.stop();
+}
+
+TEST(OctiBotTrafficReductionTest,
+     NominalMultiRunnerSingleFlightAndStaggeredSseCoalescing) {
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+
+    WireSpyOctiServer::RoomRecord seeded;
+    seeded.roomId = "ext-seeded-1";
+    seeded.hostHandle = "human_host";
+    seeded.allowRobots = false;
+    seeded.phase = "WAITING_FOR_PLAYERS";
+    spy.upsertRoom(seeded);
+
+    const std::string kTok1 = "octi_bot_e2_coal_1_1111111111111111111111111111111111111111";
+    const std::string kTok2 = "octi_bot_e2_coal_2_2222222222222222222222222222222222222222";
+    const std::string kTok3 = "octi_bot_e2_coal_3_3333333333333333333333333333333333333333";
+    const std::string kTok4 = "octi_bot_e2_coal_4_4444444444444444444444444444444444444444";
+    spy.registerBot(kTok1, "ruuid-coal-1", "coal_bot_1");
+    spy.registerBot(kTok2, "ruuid-coal-2", "coal_bot_2");
+    spy.registerBot(kTok3, "ruuid-coal-3", "coal_bot_3");
+    spy.registerBot(kTok4, "ruuid-coal-4", "coal_bot_4");
+
+    {
+        auto c1 = makeTrafficTestConfig(spy.port, "coal_bot_1", kTok1, "idle", false);
+        auto c2 = makeTrafficTestConfig(spy.port, "coal_bot_2", kTok2, "idle", false);
+        auto c3 = makeTrafficTestConfig(spy.port, "coal_bot_3", kTok3, "idle", false);
+        auto c4 = makeTrafficTestConfig(spy.port, "coal_bot_4", kTok4, "idle", false);
+
+        TrafficProbeRunnerT<OctiBotRunner> r1(std::make_unique<StockAlphaBetaAgent>(c1), c1);
+        TrafficProbeRunnerT<OctiBotRunner> r2(std::make_unique<StockAlphaBetaAgent>(c2), c2);
+        TrafficProbeRunnerT<OctiBotRunner> r3(std::make_unique<StockAlphaBetaAgent>(c3), c3);
+        TrafficProbeRunnerT<OctiBotRunner> r4(std::make_unique<StockAlphaBetaAgent>(c4), c4);
+
+        std::string err;
+        CHECK_TRUE(r1.connectAndAuthenticate(err));
+        CHECK_TRUE(r2.connectAndAuthenticate(err));
+        CHECK_TRUE(r3.connectAndAuthenticate(err));
+        CHECK_TRUE(r4.connectAndAuthenticate(err));
+
+        spy.listTablesDelayMs.store(60);
+        spy.listTablesHits.store(0);
+
+        ApiResult<std::vector<TableSummaryInfo>> out1, out2, out3, out4;
+        std::thread t1([&]() { out1 = r1.probeListTablesCoalesced(false); });
+        std::thread t2([&]() { out2 = r2.probeListTablesCoalesced(false); });
+        std::thread t3([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            out3 = r3.probeListTablesCoalesced(false);
+        });
+        std::thread t4([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(45));
+            out4 = r4.probeListTablesCoalesced(false);
+        });
+        t1.join();
+        t2.join();
+        t3.join();
+        t4.join();
+
+        CHECK_TRUE(out1.ok);
+        CHECK_TRUE(out2.ok);
+        CHECK_TRUE(out3.ok);
+        CHECK_TRUE(out4.ok);
+        CHECK_EQUAL(static_cast<std::size_t>(1u), out1.data.size());
+        CHECK_EQUAL(static_cast<std::size_t>(1u), out4.data.size());
+        CHECK_EQUAL(1, spy.listTablesHits.load());
+    }
+
+    OctiBotRunner::clearCoalescedTablesCacheForTest();
+    spy.listTablesDelayMs.store(0);
+
+    auto cc1 = makeTrafficTestConfig(spy.port, "coal_bot_1", kTok1, "auto", true);
+    auto cc2 = makeTrafficTestConfig(spy.port, "coal_bot_2", kTok2, "auto", true);
+    auto cc3 = makeTrafficTestConfig(spy.port, "coal_bot_3", kTok3, "auto", true);
+
+    TrafficProbeRunnerT<OctiBotRunner> b1(std::make_unique<StockAlphaBetaAgent>(cc1), cc1);
+    TrafficProbeRunnerT<OctiBotRunner> b2(std::make_unique<StockAlphaBetaAgent>(cc2), cc2);
+    TrafficProbeRunnerT<OctiBotRunner> b3(std::make_unique<StockAlphaBetaAgent>(cc3), cc3);
+
+    std::string err;
+    CHECK_TRUE(b1.connectAndAuthenticate(err));
+    CHECK_TRUE(b2.connectAndAuthenticate(err));
+    CHECK_TRUE(b3.connectAndAuthenticate(err));
+
+    b1.start();
+    b2.start();
+    b3.start();
+
+    bool allWaiting = false;
+    for (int i = 0; i < 150; ++i) {
+        if (!b1.currentRoomId().empty() && b1.currentPhase() == "WAITING_FOR_PLAYERS" &&
+            !b2.currentRoomId().empty() && b2.currentPhase() == "WAITING_FOR_PLAYERS" &&
+            !b3.currentRoomId().empty() && b3.currentPhase() == "WAITING_FOR_PLAYERS" &&
+            spy.connectedLobbyStreamCount() >= 3) {
+            allWaiting = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE_TEXT(allWaiting, "3 OctiBotRunner instances did not settle in WAITING_FOR_PLAYERS");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2150));
+
+    spy.listTablesDelayMs.store(45);
+    spy.listTablesHits.store(0);
+    b1.resetWaitingLoopEvaluations();
+    b2.resetWaitingLoopEvaluations();
+    b3.resetWaitingLoopEvaluations();
+
+    spy.sendLobbySseToToken(kTok1, "TABLE_UPDATED", 51, {{"room_id", "ext-seeded-1"}});
+    spy.sendLobbySseToToken(kTok2, "TABLE_UPDATED", 51, {{"room_id", "ext-seeded-1"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+    spy.sendLobbySseToToken(kTok3, "TABLE_UPDATED", 51, {{"room_id", "ext-seeded-1"}});
+
+    bool allEvaluated = false;
+    for (int i = 0; i < 60; ++i) {
+        if (b1.waitingLoopEvaluations() >= 1 &&
+            b2.waitingLoopEvaluations() >= 1 &&
+            b3.waitingLoopEvaluations() >= 1) {
+            allEvaluated = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_TRUE_TEXT(allEvaluated, "Not all 3 OctiBotRunner threads processed TABLE_UPDATED(seq=51)");
+    CHECK_EQUAL(1, spy.listTablesHits.load());
+
+    b1.stop();
+    b2.stop();
+    b3.stop();
+}
+
+TEST(OctiBotTrafficReductionTest,
+     BoundarySseSeqAdvanceForceFreshMatchOverrideMutationsAndTtlExpiry) {
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+
+    const std::string kTokA = "octi_bot_e2_bnd_a_11111111111111111111111111111111111111111";
+    const std::string kTokB = "octi_bot_e2_bnd_b_22222222222222222222222222222222222222222";
+    spy.registerBot(kTokA, "ruuid-bnd-a", "bnd_bot_a");
+    spy.registerBot(kTokB, "ruuid-bnd-b", "bnd_bot_b");
+
+    WireSpyOctiServer::RoomRecord r1;
+    r1.roomId = "seq-room-1";
+    r1.hostHandle = "bob";
+    r1.allowRobots = false;
+    spy.upsertRoom(r1);
+
+    auto cfgA = makeTrafficTestConfig(spy.port, "bnd_bot_a", kTokA, "idle", false);
+    TrafficProbeRunnerT<OctiBotRunner> runnerA(std::make_unique<StockAlphaBetaAgent>(cfgA), cfgA);
+    std::string err;
+    CHECK_TRUE(runnerA.connectAndAuthenticate(err));
+    runnerA.start();
+
+    for (int i = 0; i < 100 && spy.connectedLobbyStreamCount() < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CHECK_TRUE(spy.connectedLobbyStreamCount() >= 1);
+
+    spy.broadcastLobbySse("TABLE_UPDATED", 1, {{"room_id", "seq-room-1"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    spy.listTablesHits.store(0);
+
+    auto snap1 = runnerA.probeListTablesCoalesced(false);
+    CHECK_TRUE(snap1.ok);
+    CHECK_EQUAL(static_cast<std::size_t>(1u), snap1.data.size());
+    CHECK_EQUAL(1, spy.listTablesHits.load());
+
+    auto snap1Cached = runnerA.probeListTablesCoalesced(false);
+    CHECK_TRUE(snap1Cached.ok);
+    CHECK_EQUAL(1, spy.listTablesHits.load());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    WireSpyOctiServer::RoomRecord r2;
+    r2.roomId = "seq-room-2";
+    r2.hostHandle = "carol";
+    r2.allowRobots = true;
+    WireSpyOctiServer::RoomRecord::SeatEntry carolSeat;
+    carolSeat.seat = 1;
+    carolSeat.handle = "carol";
+    carolSeat.playerUuid = "puuid-carol";
+    carolSeat.isRobot = false;
+    carolSeat.connected = true;
+    r2.seats.push_back(carolSeat);
+    spy.upsertRoom(r2);
+
+    spy.broadcastLobbySse("TABLE_UPDATED", 2, {{"room_id", "seq-room-2"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    auto snap2 = runnerA.probeListTablesCoalesced(false);
+    CHECK_TRUE(snap2.ok);
+    CHECK_EQUAL(2, spy.listTablesHits.load());
+    CHECK_EQUAL(static_cast<std::size_t>(2u), snap2.data.size());
+
+    auto snapForced = runnerA.probeListTablesCoalesced(true);
+    CHECK_TRUE(snapForced.ok);
+    CHECK_EQUAL(3, spy.listTablesHits.load());
+
+    CreateTableRequest hostReq;
+    hostReq.mode = "2P";
+    hostReq.bases = 3;
+    hostReq.allowRobots = false;
+    std::string hostedId;
+    int hostedSeat = 0;
+    CHECK_TRUE_TEXT(runnerA.hostRoomWithRequest(hostReq, hostedId, hostedSeat, err), err.c_str());
+    auto afterCreate = runnerA.probeListTablesCoalesced(false);
+    CHECK_TRUE(afterCreate.ok);
+    CHECK_EQUAL(4, spy.listTablesHits.load());
+
+    CHECK_TRUE_TEXT(runnerA.leaveRoomById(hostedId, err), err.c_str());
+    auto afterLeave = runnerA.probeListTablesCoalesced(false);
+    CHECK_TRUE(afterLeave.ok);
+    CHECK_EQUAL(5, spy.listTablesHits.load());
+
+    int joinedSeat = 0;
+    CHECK_TRUE_TEXT(runnerA.joinRoomById("seq-room-2", joinedSeat, err), err.c_str());
+    auto afterJoin = runnerA.probeListTablesCoalesced(false);
+    CHECK_TRUE(afterJoin.ok);
+    CHECK_EQUAL(6, spy.listTablesHits.load());
+    CHECK_TRUE_TEXT(runnerA.leaveRoomById("seq-room-2", err), err.c_str());
+    (void) runnerA.probeListTablesCoalesced(false);
+    const int hitsBeforeOverride = spy.listTablesHits.load();
+
+    WireSpyOctiServer::RoomRecord aliceRoom;
+    aliceRoom.roomId = "alice-ov-room";
+    aliceRoom.hostHandle = "alice";
+    aliceRoom.allowRobots = true;
+    WireSpyOctiServer::RoomRecord::SeatEntry aliceSeat;
+    aliceSeat.seat = 1;
+    aliceSeat.handle = "alice";
+    aliceSeat.playerUuid = "puuid-alice";
+    aliceSeat.isRobot = false;
+    aliceSeat.connected = true;
+    aliceRoom.seats.push_back(aliceSeat);
+    spy.upsertRoom(aliceRoom);
+
+    BotMatchOverride ov;
+    ov.active = true;
+    ov.targetPlayerHandle = "alice";
+    std::string ovSummary;
+    CHECK_TRUE_TEXT(runnerA.applyMatchOverride(ov, ovSummary, err), err.c_str());
+    CHECK_EQUAL("alice-ov-room", runnerA.currentRoomId());
+    CHECK_TRUE(spy.listTablesHits.load() > hitsBeforeOverride);
+    runnerA.clearMatchOverride();
+    CHECK_TRUE_TEXT(runnerA.leaveRoomById("alice-ov-room", err), err.c_str());
+
+    (void) runnerA.probeListTablesCoalesced(false);
+    const int hitsBeforeExpiry = spy.listTablesHits.load();
+    CHECK_EQUAL(hitsBeforeExpiry, (runnerA.probeListTablesCoalesced(false), spy.listTablesHits.load()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+    auto afterExpiry = runnerA.probeListTablesCoalesced(false);
+    CHECK_TRUE(afterExpiry.ok);
+    CHECK_EQUAL(hitsBeforeExpiry + 1, spy.listTablesHits.load());
+
+    runnerA.stop();
+
+    auto cfgTour = makeTrafficTestConfig(spy.port, "bnd_bot_b", kTokB, "host_only", /*acceptTournamentMatches=*/true);
+    TrafficProbeRunnerT<OctiBotRunner> runnerTour(std::make_unique<StockAlphaBetaAgent>(cfgTour), cfgTour);
+    CHECK_TRUE(runnerTour.connectAndAuthenticate(err));
+    runnerTour.start();
+
+    bool tourWaiting = false;
+    for (int i = 0; i < 150; ++i) {
+        if (!runnerTour.currentRoomId().empty() &&
+            runnerTour.currentPhase() == "WAITING_FOR_PLAYERS" &&
+            spy.connectedLobbyStreamCount() >= 1) {
+            tourWaiting = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE(tourWaiting);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2150));
+    spy.listTablesHits.store(0);
+    spy.broadcastLobbySse("TABLE_UPDATED", 99, {{"room_id", "seq-room-1"}});
+
+    bool tourFetched = false;
+    for (int i = 0; i < 80; ++i) {
+        if (spy.listTablesHits.load() >= 1) {
+            tourFetched = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE_TEXT(tourFetched,
+                    "host_only runner with accept_tournament_matches=true suppressed table check");
+    runnerTour.stop();
+}
+
+TEST(OctiBotTrafficReductionTest, FaultHttp500ListTablesNeverCachedImmediateRetry) {
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+
+    WireSpyOctiServer::RoomRecord r1;
+    r1.roomId = "fault-room-1";
+    r1.hostHandle = "dave";
+    spy.upsertRoom(r1);
+
+    const std::string kTok = "octi_bot_e2_fault_11111111111111111111111111111111111111111";
+    spy.registerBot(kTok, "ruuid-fault-1", "fault_bot_1");
+    auto cfg = makeTrafficTestConfig(spy.port, "fault_bot_1", kTok, "idle", false);
+    TrafficProbeRunnerT<OctiBotRunner> runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+
+    std::string err;
+    CHECK_TRUE(runner.connectAndAuthenticate(err));
+
+    spy.nextListTablesStatus.store(500);
+    spy.listTablesHits.store(0);
+
+    auto failRes = runner.probeListTablesCoalesced(false);
+    CHECK_FALSE(failRes.ok);
+    CHECK_EQUAL(500, failRes.httpStatus);
+    CHECK_EQUAL(1, spy.listTablesHits.load());
+
+    spy.nextListTablesStatus.store(200);
+    auto okRes = runner.probeListTablesCoalesced(false);
+    CHECK_TRUE(okRes.ok);
+    CHECK_EQUAL(2, spy.listTablesHits.load());
+    CHECK_EQUAL(static_cast<std::size_t>(1u), okRes.data.size());
+}
+
+TEST(OctiBotTrafficReductionTest,
+     NominalInProgressHealthySseZeroPollsAndDisconnectedFastFallback) {
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+
+    const std::string kTok = "octi_bot_e2_inprog_1111111111111111111111111111111111111111";
+    spy.registerBot(kTok, "ruuid-inprog-1", "inprog_bot_1");
+
+    WireSpyOctiServer::RoomRecord activeRoom;
+    activeRoom.roomId = "inprog-room-1";
+    activeRoom.mode = "2P";
+    activeRoom.bases = 3;
+    activeRoom.phase = "IN_PROGRESS";
+    activeRoom.allowRobots = false;
+    activeRoom.hostUuid = "puuid-human-opp";
+    activeRoom.hostHandle = "human_opp";
+    activeRoom.turnSeat = 2;
+    activeRoom.plyCount = 1;
+    {
+        WireSpyOctiServer::RoomRecord::SeatEntry s1;
+        s1.seat = 1;
+        s1.handle = "inprog_bot_1";
+        s1.playerUuid = "ruuid-inprog-1";
+        s1.robotUuid = "ruuid-inprog-1";
+        s1.isRobot = true;
+        s1.connected = true;
+        activeRoom.seats.push_back(s1);
+
+        WireSpyOctiServer::RoomRecord::SeatEntry s2;
+        s2.seat = 2;
+        s2.handle = "human_opp";
+        s2.playerUuid = "puuid-human-opp";
+        s2.isRobot = false;
+        s2.connected = true;
+        activeRoom.seats.push_back(s2);
+    }
+    spy.upsertRoom(activeRoom);
+
+    auto cfg = makeTrafficTestConfig(spy.port, "inprog_bot_1", kTok, "auto", false);
+    OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+
+    std::string err;
+    CHECK_TRUE(runner.connectAndAuthenticate(err));
+    runner.start();
+
+    bool adoptedInProgress = false;
+    for (int i = 0; i < 150; ++i) {
+        if (runner.currentRoomId() == "inprog-room-1" &&
+            runner.currentPhase() == "IN_PROGRESS" &&
+            runner.networkClient().isGameEventStreamActive() &&
+            spy.connectedGameStreamCount("inprog-room-1") >= 1 &&
+            spy.gameViewHits("inprog-room-1") >= 1) {
+            adoptedInProgress = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE_TEXT(adoptedInProgress, "Runner did not adopt IN_PROGRESS room with active game SSE");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int baselinePolls = spy.gameViewHits("inprog-room-1");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+    CHECK_TRUE(runner.networkClient().isGameEventStreamActive());
+    CHECK_EQUAL(baselinePolls, spy.gameViewHits("inprog-room-1"));
+
+    spy.dropGameSseStreams("inprog-room-1");
+    for (int i = 0; i < 100 && runner.networkClient().isGameEventStreamActive(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK_FALSE(runner.networkClient().isGameEventStreamActive());
+
+    const int beforeDropPolls = spy.gameViewHits("inprog-room-1");
+    bool sawFirstFallbackPoll = false;
+    for (int i = 0; i < 130; ++i) {
+        if (spy.gameViewHits("inprog-room-1") > beforeDropPolls) {
+            sawFirstFallbackPoll = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK_TRUE_TEXT(sawFirstFallbackPoll, "Fallback fetchGameView did not fire after game SSE drop");
+
+    const int firstFallbackCount = spy.gameViewHits("inprog-room-1");
+    const auto cadenceStart = std::chrono::steady_clock::now();
+    bool sawSecondFallbackPoll = false;
+    std::int64_t cadenceMs = 9999;
+    for (int i = 0; i < 60; ++i) {
+        if (spy.gameViewHits("inprog-room-1") > firstFallbackCount) {
+            sawSecondFallbackPoll = true;
+            cadenceMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - cadenceStart).count();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK_TRUE_TEXT(sawSecondFallbackPoll,
+                    "Disconnected IN_PROGRESS fallback fetchGameView poll did not fire within 600 ms");
+    CHECK_TRUE_TEXT(cadenceMs <= 500,
+                    "Disconnected IN_PROGRESS fallback fetchGameView interval exceeded 500 ms");
+
+    runner.stop();
 }
 
 int main(int argc, char **argv) {

@@ -45,6 +45,187 @@ static inline std::int64_t nowMs() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+struct EndpointTablesCacheEntry {
+    std::uint64_t requiredLobbySeq = 0;
+    std::uint64_t localMutationEpoch = 0;
+    std::int64_t minFetchStartMs = 0;
+    bool inFlight = false;
+    std::condition_variable cv;
+    bool hasValue = false;
+    ApiResult<std::vector<TableSummaryInfo>> result;
+    std::int64_t fetchStartedAtMs = 0;
+    std::int64_t fetchCompletedAtMs = 0;
+    std::uint64_t satisfiedLobbySeq = 0;
+    std::uint64_t satisfiedMutationEpoch = 0;
+};
+
+static std::mutex s_tablesCacheMutex;
+static std::map<std::string, std::shared_ptr<EndpointTablesCacheEntry>>
+    s_tablesCacheByEndpoint;
+
+static std::shared_ptr<EndpointTablesCacheEntry> getOrCreateTablesCacheEntryLocked(
+    const std::string &endpointKey)
+{
+    auto &slot = s_tablesCacheByEndpoint[endpointKey];
+    if (!slot) {
+        slot = std::make_shared<EndpointTablesCacheEntry>();
+    }
+    return slot;
+}
+
+static void notifyLobbyTableSseEvent(const std::string &endpointKey,
+                                     std::uint64_t seq)
+{
+    if (endpointKey.empty()) {
+        return;
+    }
+    const std::int64_t now = nowMs();
+    std::lock_guard<std::mutex> lock(s_tablesCacheMutex);
+    std::shared_ptr<EndpointTablesCacheEntry> entry =
+        getOrCreateTablesCacheEntryLocked(endpointKey);
+    if (seq > 0) {
+        if (seq > entry->requiredLobbySeq) {
+            entry->requiredLobbySeq = seq;
+        }
+    } else {
+        std::int64_t targetMinMs = now;
+        if (entry->hasValue && entry->fetchStartedAtMs >= targetMinMs) {
+            targetMinMs = entry->fetchStartedAtMs + 1;
+        }
+        if (targetMinMs > entry->minFetchStartMs) {
+            entry->minFetchStartMs = targetMinMs;
+        }
+    }
+}
+
+void OctiBotRunner::clearCoalescedTablesCacheForTest()
+{
+    std::lock_guard<std::mutex> lock(s_tablesCacheMutex);
+    s_tablesCacheByEndpoint.clear();
+}
+
+std::string OctiBotRunner::coalescedTablesEndpointKey() const
+{
+    const int port = _client.port();
+    const bool ssl = (port == 443);
+    return std::string(ssl ? "https://" : "http://") +
+           _client.host() + ":" + std::to_string(port);
+}
+
+void OctiBotRunner::invalidateCoalescedTablesCache() const
+{
+    const std::string epKey = coalescedTablesEndpointKey();
+    if (epKey.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(s_tablesCacheMutex);
+    std::shared_ptr<EndpointTablesCacheEntry> entry =
+        getOrCreateTablesCacheEntryLocked(epKey);
+    ++entry->localMutationEpoch;
+}
+
+bool OctiBotRunner::shouldSkipIdleWaitingLobbyScan(bool ovActive,
+                                                   bool forceLobbyCheckNow) const
+{
+    return !ovActive &&
+           !forceLobbyCheckNow &&
+           !_policy.acceptTournamentMatches() &&
+           _policy.tableBehavior() == "host_only";
+}
+
+ApiResult<std::vector<TableSummaryInfo>> OctiBotRunner::listTablesCoalesced(
+    bool forceFresh) const
+{
+    const std::string epKey = coalescedTablesEndpointKey();
+    if (epKey.empty()) {
+        return const_cast<OctiNetworkClient &>(_client).listTables(false);
+    }
+
+    auto isEntryFreshLocked = [](const EndpointTablesCacheEntry &e,
+                                 std::int64_t checkNowMs) -> bool {
+        return e.hasValue &&
+               (checkNowMs - e.fetchCompletedAtMs < 2000) &&
+               e.satisfiedLobbySeq >= e.requiredLobbySeq &&
+               e.satisfiedMutationEpoch >= e.localMutationEpoch &&
+               e.fetchStartedAtMs >= e.minFetchStartMs;
+    };
+
+    if (forceFresh) {
+        std::uint64_t startSeq = 0;
+        std::uint64_t startMut = 0;
+        std::int64_t startMs = 0;
+        std::shared_ptr<EndpointTablesCacheEntry> entry;
+        {
+            std::lock_guard<std::mutex> lock(s_tablesCacheMutex);
+            entry = getOrCreateTablesCacheEntryLocked(epKey);
+            startSeq = entry->requiredLobbySeq;
+            startMut = entry->localMutationEpoch;
+            startMs = nowMs();
+        }
+        auto res = const_cast<OctiNetworkClient &>(_client).listTables(false);
+        if (res.ok) {
+            const std::int64_t completedMs = nowMs();
+            std::lock_guard<std::mutex> lock(s_tablesCacheMutex);
+            if (startSeq >= entry->satisfiedLobbySeq &&
+                startMut >= entry->satisfiedMutationEpoch &&
+                startMs >= entry->fetchStartedAtMs) {
+                entry->hasValue = true;
+                entry->result = res;
+                entry->fetchStartedAtMs = startMs;
+                entry->fetchCompletedAtMs = completedMs;
+                entry->satisfiedLobbySeq = startSeq;
+                entry->satisfiedMutationEpoch = startMut;
+            }
+        }
+        return res;
+    }
+
+    std::unique_lock<std::mutex> lock(s_tablesCacheMutex);
+    std::shared_ptr<EndpointTablesCacheEntry> entry =
+        getOrCreateTablesCacheEntryLocked(epKey);
+    while (entry->inFlight) {
+        entry->cv.wait(lock);
+    }
+    if (isEntryFreshLocked(*entry, nowMs())) {
+        return entry->result;
+    }
+
+    entry->inFlight = true;
+    const std::uint64_t startSeq = entry->requiredLobbySeq;
+    const std::uint64_t startMut = entry->localMutationEpoch;
+    const std::int64_t startMs = nowMs();
+    lock.unlock();
+
+    ApiResult<std::vector<TableSummaryInfo>> res;
+    try {
+        res = const_cast<OctiNetworkClient &>(_client).listTables(false);
+    } catch (...) {
+        lock.lock();
+        entry->inFlight = false;
+        lock.unlock();
+        entry->cv.notify_all();
+        throw;
+    }
+
+    const std::int64_t completedMs = nowMs();
+    lock.lock();
+    if (res.ok &&
+        startSeq >= entry->satisfiedLobbySeq &&
+        startMut >= entry->satisfiedMutationEpoch &&
+        startMs >= entry->fetchStartedAtMs) {
+        entry->hasValue = true;
+        entry->result = res;
+        entry->fetchStartedAtMs = startMs;
+        entry->fetchCompletedAtMs = completedMs;
+        entry->satisfiedLobbySeq = startSeq;
+        entry->satisfiedMutationEpoch = startMut;
+    }
+    entry->inFlight = false;
+    lock.unlock();
+    entry->cv.notify_all();
+    return res;
+}
+
 void OctiBotRunner::appendStdoutLine(const std::string &line, bool printToConsole) {
     if (printToConsole) {
         std::lock_guard<std::mutex> lock(s_logMutex);
@@ -893,6 +1074,7 @@ bool OctiBotRunner::connectAndAuthenticate(std::string &errorOut) {
             if (isLobbyOnly()) {
                 logMsg(2, "Leaving stale table #" + _identity.activeRoomId + " because robot is lobby_only");
                 _client.leaveTable(_identity.activeRoomId);
+                invalidateCoalescedTablesCache();
                 _identity.activeRoomId.clear();
             } else {
                 std::lock_guard<std::mutex> lock(_stateMutex);
@@ -1054,6 +1236,7 @@ bool OctiBotRunner::reclaimIfUnused(std::string &errorOut) {
     if (!_identity.activeRoomId.empty() && isLobbyOnly()) {
         logMsg(2, "Leaving stale table #" + _identity.activeRoomId + " because robot is lobby_only");
         _client.leaveTable(_identity.activeRoomId);
+        invalidateCoalescedTablesCache();
         _identity.activeRoomId.clear();
     }
 
@@ -1120,6 +1303,7 @@ void OctiBotRunner::run() {
     if (initLobby.ok) {
         if (initLobby.data.latestSeq > 0) {
             initialLobbySeq = static_cast<std::uint64_t>(initLobby.data.latestSeq);
+            notifyLobbyTableSseEvent(coalescedTablesEndpointKey(), initialLobbySeq);
         }
         std::int64_t maxChatSeq = initLobby.data.latestSeq;
         for (const auto &c : initLobby.data.recentChat) {
@@ -1141,6 +1325,7 @@ void OctiBotRunner::run() {
         _pendingSseActions.clear();
         if (isLobbyOnly() && !_currentRoomId.empty()) {
             _client.leaveTable(_currentRoomId);
+            invalidateCoalescedTablesCache();
             _currentRoomId.clear();
         }
         initialRoom = _currentRoomId;
@@ -1282,7 +1467,7 @@ int OctiBotRunner::computeNextWaitMs() const {
         return lobbyStreamOk ? 2000 : 500;
     }
     if (phase == "WAITING_FOR_PLAYERS") {
-        if (_lobbyTablesDirty.load()) {
+        if (!shouldSkipIdleWaitingLobbyScan(ovActive, false) && _lobbyTablesDirty.load()) {
             std::int64_t remThrottle = 2000 - (nowMs() - _lastLobbyTablesFetchMs);
             if (remThrottle <= 25) {
                 return 25;
@@ -2294,6 +2479,7 @@ bool OctiBotRunner::joinRoomByIdImpl(const std::string &rawRoomId,
     if (!joinRes.ok && preferredSeat > 0) {
         joinRes = _client.joinTable(roomId);
     }
+    invalidateCoalescedTablesCache();
     std::string assignedRoomId = roomId;
     int assignedSeat = 0;
     if (joinRes.ok) {
@@ -2421,6 +2607,7 @@ bool OctiBotRunner::hostRoomWithRequestImpl(const CreateTableRequest &req,
         retryReq.seat = dist(rng);
         createRes = _client.createTable(retryReq);
     }
+    invalidateCoalescedTablesCache();
     if (!createRes.ok) {
         if (!pendingKey.empty()) {
             onMatchReleased(pendingKey);
@@ -2534,6 +2721,7 @@ bool OctiBotRunner::standUpFromWaitingRoomWithoutResign(const std::string &rawRo
     bool leftOk = (gvBefore.httpStatus == 404 || gvBefore.httpStatus == 410);
     if (!leftOk) {
         auto r = _client.leaveTable(roomId);
+        invalidateCoalescedTablesCache();
         leftOk = r.ok || r.httpStatus == 404 || r.httpStatus == 410;
     }
 
@@ -2543,15 +2731,18 @@ bool OctiBotRunner::standUpFromWaitingRoomWithoutResign(const std::string &rawRo
             if (gvRes.data.phase == "IN_PROGRESS") {
                 // Microsecond race between gvBefore and leaveTable: re-attach seat and adopt.
                 _client.joinTable(roomId);
+                invalidateCoalescedTablesCache();
                 return adoptInProgressRoom(gvRes.data);
             }
             if (!leftOk) {
                 if (gvRes.data.phase == "WAITING_FOR_PLAYERS") {
                     auto pRes = _client.purgeTable(roomId);
+                    invalidateCoalescedTablesCache();
                     if (pRes.ok) {
                         leftOk = true;
                     } else {
                         auto r2 = _client.leaveTable(roomId);
+                        invalidateCoalescedTablesCache();
                         leftOk = r2.ok || r2.httpStatus == 404 || r2.httpStatus == 410;
                         if (!leftOk) {
                             bool stillSeatedOrHost =
@@ -2574,6 +2765,7 @@ bool OctiBotRunner::standUpFromWaitingRoomWithoutResign(const std::string &rawRo
                            gvRes.data.phase == "GAME_OVER" ||
                            gvRes.data.phase == "ABANDONED") {
                     auto r2 = _client.leaveTable(roomId);
+                    invalidateCoalescedTablesCache();
                     leftOk = r2.ok || r2.httpStatus == 404 || r2.httpStatus == 410;
                 }
             }
@@ -2715,6 +2907,7 @@ LeaveRoomResult OctiBotRunner::leaveRoomWithOptions(const std::string &rawRoomId
         }
         onRoomClosedOrLeft(roomId);
         onMatchReleased(roomId);
+        invalidateCoalescedTablesCache();
         if (clearedCurrent) {
             bool stillEmpty = false;
             {
@@ -2780,6 +2973,7 @@ LeaveRoomResult OctiBotRunner::leaveRoomWithOptions(const std::string &rawRoomId
         }
         auto resRes = _client.resignGame(roomId);
         auto lRes = _client.leaveTable(roomId);
+        invalidateCoalescedTablesCache();
         if (resRes.ok || lRes.ok || lRes.httpStatus == 404 || lRes.httpStatus == 410) {
             return finalizeLocalLeave(
                 resRes.ok ? LeaveRoomMode::RESIGNED_AND_LEFT : LeaveRoomMode::FINISHED_LEFT,
@@ -3404,7 +3598,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
             }
         } else {
             bool foundRoomInList = false;
-            auto tablesRes = _client.listTables(false);
+            auto tablesRes = listTablesCoalesced(true);
             if (tablesRes.ok) {
                 for (const auto &t : tablesRes.data) {
                     if (t.roomId == ov.targetRoomId) {
@@ -3527,7 +3721,7 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
         OctiVariantSpec unsupportedTargetSpec;
         std::string unsupportedTargetReason;
 
-        auto tablesRes = _client.listTables(false);
+        auto tablesRes = listTablesCoalesced(true);
         if (tablesRes.ok) {
             for (const auto &t : tablesRes.data) {
                 bool hasTarget = iequalsStr(t.hostHandle, curTarget);
@@ -3720,6 +3914,10 @@ void OctiBotRunner::pollRecentLobbyChat() {
     auto lobbyRes = _client.fetchLobbyState();
     if (!lobbyRes.ok) {
         return;
+    }
+    if (lobbyRes.data.latestSeq > 0) {
+        notifyLobbyTableSseEvent(coalescedTablesEndpointKey(),
+                                 static_cast<std::uint64_t>(lobbyRes.data.latestSeq));
     }
     for (const auto &c : lobbyRes.data.recentChat) {
         if (c.seq > lastSeq) {
@@ -3926,6 +4124,7 @@ void OctiBotRunner::loopStep() {
         }
         if (!staleRoom.empty()) {
             _client.leaveTable(staleRoom);
+            invalidateCoalescedTablesCache();
             {
                 std::lock_guard<std::mutex> lock(_stateMutex);
                 _currentRoomId.clear();
@@ -4083,7 +4282,7 @@ void OctiBotRunner::loopStep() {
             bool sawUnsupportedTargetTable = false;
             OctiVariantSpec unsupportedTargetSpec;
             std::string unsupportedTargetReason;
-            auto tablesRes = _client.listTables(false);
+            auto tablesRes = listTablesCoalesced(true);
             _lastLobbyTablesFetchMs = nowMs();
             if (tablesRes.ok && !curTarget.empty()) {
                 for (const auto &t : tablesRes.data) {
@@ -4260,7 +4459,7 @@ void OctiBotRunner::loopStep() {
                 std::lock_guard<std::mutex> lock(_stateMutex);
                 _pendingMatchFoundRoomId.clear();
             }
-            auto tablesRes = _client.listTables(false);
+            auto tablesRes = listTablesCoalesced(false);
             _lastLobbyTablesFetchMs = nowMs();
             if (tablesRes.ok) {
                 // Pass 1: Adopt/join any table where we are already seated (prioritizing tournament rooms first)
@@ -4309,6 +4508,7 @@ void OctiBotRunner::loopStep() {
                                         stale.seatsFilled == 0 &&
                                         iequalsStr(stale.hostHandle, _identity.handle)) {
                                         _client.purgeTable(stale.roomId);
+                                        invalidateCoalescedTablesCache();
                                     }
                                 }
                             }
@@ -4384,6 +4584,7 @@ void OctiBotRunner::loopStep() {
                                    " (" + unseatedReason + ")");
                             _client.purgeTable(t.roomId);
                             _client.leaveTable(t.roomId);
+                            invalidateCoalescedTablesCache();
                             continue;
                         }
                         if (!ov.active && (isAutonomousMatchmakingPaused() ||
@@ -4461,6 +4662,7 @@ void OctiBotRunner::loopStep() {
                                             stale.seatsFilled == 0 &&
                                             iequalsStr(stale.hostHandle, _identity.handle)) {
                                             _client.purgeTable(stale.roomId);
+                                            invalidateCoalescedTablesCache();
                                         }
                                     }
                                 }
@@ -4539,6 +4741,7 @@ void OctiBotRunner::loopStep() {
                         _client.resignGame(statusRes.data.matchedRoomId);
                     }
                     _client.leaveTable(statusRes.data.matchedRoomId);
+                    invalidateCoalescedTablesCache();
                     return;
                 }
                 if (gvMatched.ok && gvMatched.data.phase == "IN_PROGRESS") {
@@ -4589,7 +4792,8 @@ void OctiBotRunner::loopStep() {
             std::lock_guard<std::mutex> lock(_stateMutex);
             if (_activeGameView.roomId != roomId || _currentPhase == "IDLE" || _currentPhase.empty()) {
                 needRoomFetch = true;
-            } else if (_currentPhase == "IN_PROGRESS" && (now - _lastRoomFetchMs >= 2000)) {
+            } else if (_currentPhase == "IN_PROGRESS" &&
+                       (now - _lastRoomFetchMs >= (gameStreamOk ? 10000 : 2000))) {
                 needRoomFetch = true;
             }
         }
@@ -4958,6 +5162,7 @@ void OctiBotRunner::loopStep() {
                                    " for assigned tournament match #" + pendingMatchRoom);
                             if (isHost) {
                                 _client.purgeTable(roomId);
+                                invalidateCoalescedTablesCache();
                             }
                             bool transitioned = false;
                             standUpFromWaitingRoomWithoutResign(roomId, transitioned);
@@ -4981,9 +5186,11 @@ void OctiBotRunner::loopStep() {
                 _lobbyTablesDirty.load() || !_client.isLobbyEventStreamActive() || forceLobbyCheckNow;
             const bool throttleElapsed =
                 forceLobbyCheckNow || ov.active || (now - _lastLobbyTablesFetchMs >= 2000);
-            if (!hasValidSeatedOpponent && lobbyDirtyOrUnstreamed && throttleElapsed) {
+            if (shouldSkipIdleWaitingLobbyScan(ov.active, forceLobbyCheckNow)) {
                 _lobbyTablesDirty.store(false);
-                auto tablesRes = _client.listTables(false);
+            } else if (!hasValidSeatedOpponent && lobbyDirtyOrUnstreamed && throttleElapsed) {
+                _lobbyTablesDirty.store(false);
+                auto tablesRes = listTablesCoalesced(false);
                 _lastLobbyTablesFetchMs = nowMs();
                 if (tablesRes.ok) {
                     if (!_activeGameView.isTournamentRoom && _policy.acceptTournamentMatches()) {
@@ -5007,6 +5214,7 @@ void OctiBotRunner::loopStep() {
                                    " for tournament room #" + t.roomId);
                             if (isHost) {
                                 _client.purgeTable(roomId);
+                                invalidateCoalescedTablesCache();
                             }
                             bool transitioned = false;
                             standUpFromWaitingRoomWithoutResign(roomId, transitioned);
@@ -5108,6 +5316,7 @@ void OctiBotRunner::loopStep() {
             }
             if (_currentSeat == 0 && hasValidSeatedOpponent && currentRoomId() == roomId) {
                 auto joinRes = _client.joinTable(roomId, 0);
+                invalidateCoalescedTablesCache();
                 if (joinRes.ok) {
                     {
                         std::lock_guard<std::mutex> lock(_stateMutex);
@@ -5300,6 +5509,7 @@ void OctiBotRunner::loopStep() {
             if (!hasConnectedOpponent) {
                 _client.stopGameEventStream();
                 _client.leaveTable(roomId);
+                invalidateCoalescedTablesCache();
                 {
                     std::lock_guard<std::mutex> lock(_stateMutex);
                     _chatMutedRooms.erase(roomId);
@@ -5350,6 +5560,7 @@ void OctiBotRunner::loopStep() {
 
                 _client.stopGameEventStream();
                 _client.leaveTable(roomId);
+                invalidateCoalescedTablesCache();
                 {
                     std::lock_guard<std::mutex> lock(_stateMutex);
                     _chatMutedRooms.erase(roomId);
@@ -5971,44 +6182,83 @@ void OctiBotRunner::handleLobbySseEvent(const std::string &eventType, const std:
     }
 
     if (eventType == "TABLE_UPDATED" || eventType == "TABLE_CLOSED" || eventType == "MATCH_FOUND") {
-        if (eventType == "MATCH_FOUND") {
-            try {
-                auto j = nlohmann::json::parse(data);
-                std::string evRoom = normalizeHandleOrId(j.value("room_id", ""), '#');
-                std::string evHandle = j.value("handle", "");
-                std::string evRobotUuid = j.value("robot_uuid", "");
-                const bool forSelf =
-                    (evHandle.empty() && evRobotUuid.empty()) ||
-                    (!_identity.handle.empty() && iequalsStr(evHandle, _identity.handle)) ||
-                    (!_identity.robotUuid.empty() && evRobotUuid == _identity.robotUuid);
-                if (forSelf) {
-                    if (!evRoom.empty()) {
-                        std::lock_guard<std::mutex> lock(_stateMutex);
-                        _pendingMatchFoundRoomId = evRoom;
+        std::uint64_t evSeq = 0;
+        bool parsedOk = false;
+        nlohmann::json j;
+        try {
+            j = nlohmann::json::parse(data);
+            if (j.is_object()) {
+                parsedOk = true;
+                if (j.contains("seq") && j["seq"].is_number_unsigned()) {
+                    evSeq = j["seq"].get<std::uint64_t>();
+                } else if (j.contains("seq") && j["seq"].is_number_integer()) {
+                    const std::int64_t rawSeq = j["seq"].get<std::int64_t>();
+                    if (rawSeq > 0) {
+                        evSeq = static_cast<std::uint64_t>(rawSeq);
                     }
+                }
+            }
+        } catch (...) {
+            parsedOk = false;
+        }
+        notifyLobbyTableSseEvent(coalescedTablesEndpointKey(), evSeq);
+
+        if (eventType == "MATCH_FOUND") {
+            if (parsedOk) {
+                try {
+                    std::string evRoom = normalizeHandleOrId(j.value("room_id", ""), '#');
+                    std::string evHandle = j.value("handle", "");
+                    std::string evRobotUuid = j.value("robot_uuid", "");
+                    const bool forSelf =
+                        (evHandle.empty() && evRobotUuid.empty()) ||
+                        (!_identity.handle.empty() && iequalsStr(evHandle, _identity.handle)) ||
+                        (!_identity.robotUuid.empty() && evRobotUuid == _identity.robotUuid);
+                    if (forSelf) {
+                        if (!evRoom.empty()) {
+                            std::lock_guard<std::mutex> lock(_stateMutex);
+                            _pendingMatchFoundRoomId = evRoom;
+                        }
+                        _pendingTournamentPreemptCheck.store(true);
+                    }
+                } catch (...) {
                     _pendingTournamentPreemptCheck.store(true);
                 }
-            } catch (...) {
+            } else {
                 _pendingTournamentPreemptCheck.store(true);
             }
             wakeLoop(true, true);
             return;
         }
-        std::string curRoom = currentRoomId();
+        std::string curRoom;
+        std::string curPhase;
+        bool ovActive = false;
+        {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            curRoom = _currentRoomId;
+            curPhase = _currentPhase;
+            ovActive = _matchOverride.active;
+        }
         if (curRoom.empty()) {
             wakeLoop(false, true);
-        } else {
+        } else if (parsedOk) {
             try {
-                auto j = nlohmann::json::parse(data);
                 std::string evRoom = normalizeHandleOrId(j.value("room_id", ""), '#');
                 if (eventType == "TABLE_CLOSED" && !evRoom.empty() && evRoom == curRoom) {
                     wakeLoop(true, true);
                 } else if (evRoom.empty() || evRoom != curRoom) {
-                    wakeLoop(false, true);
+                    if (!evRoom.empty() &&
+                        curPhase == "WAITING_FOR_PLAYERS" &&
+                        shouldSkipIdleWaitingLobbyScan(ovActive, false)) {
+                        // Unrelated table event while idle in host_only waiting room: skip wakeup.
+                    } else {
+                        wakeLoop(false, true);
+                    }
                 }
             } catch (...) {
                 wakeLoop(eventType == "TABLE_CLOSED", true);
             }
+        } else {
+            wakeLoop(eventType == "TABLE_CLOSED", true);
         }
         return;
     }
