@@ -465,7 +465,7 @@ static std::map<std::string, std::string> buildEffectiveConfigMapImpl(
 
     // 2. Policy defaults
     effectiveDefaults["table_behavior"] = cfg.getString("table_behavior", "auto");
-    effectiveDefaults["accept_modes"] = cfg.getString("accept_modes", "2P, 4P, OFK");
+    effectiveDefaults["accept_modes"] = cfg.getString("accept_modes", "2P, 4P, 4P2, OFK");
     effectiveDefaults["accept_bases"] = cfg.getString("accept_bases", "any");
     effectiveDefaults["accept_super_prongs"] = cfg.getString("accept_super_prongs", "any");
     effectiveDefaults["accept_edgeless"] = cfg.getString("accept_edgeless", "any");
@@ -1841,6 +1841,17 @@ bool normalizeStrictVariantSpec(const OctiVariantSpec &in,
         out.edgeless = in.edgeless;
         return true;
     }
+    if (u == "4P2") {
+        if (in.bases != 0 && in.bases != 1 && in.bases != 3) {
+            outErr = "Unsupported bases count " + std::to_string(in.bases) + " for 4P2.";
+            return false;
+        }
+        out.mode = "4P2";
+        out.bases = 3;
+        out.superProngs = in.superProngs;
+        out.edgeless = in.edgeless;
+        return true;
+    }
     if (u == "4P" || u == "4") {
         if (in.bases != 0 && in.bases != 1 && in.bases != 3) {
             outErr = "Unsupported bases count " + std::to_string(in.bases) + " for 4P.";
@@ -1863,8 +1874,11 @@ bool normalizeStrictVariantSpec(const OctiVariantSpec &in,
     int pb = 3;
     bool psp = false;
     bool ped = false;
-    if (parseOctiVariantCode(u, pm, pb, psp, ped)) {
-        out.mode = (pm == GAME_MODE_4) ? "4P" : ((pm == GAME_MODE_OFK) ? "OFK" : "2P");
+    bool ptp = false;
+    if (parseOctiVariantCode(u, pm, pb, psp, ped, ptp)) {
+        out.mode = (pm == GAME_MODE_4)
+                       ? (ptp ? "4P2" : "4P")
+                       : ((pm == GAME_MODE_OFK) ? "OFK" : "2P");
         out.bases = pb;
         out.superProngs = psp;
         out.edgeless = ped;
@@ -2601,7 +2615,7 @@ bool OctiBotRunner::hostRoomWithRequestImpl(const CreateTableRequest &req,
     auto createRes = _client.createTable(req);
     if (!createRes.ok && req.seat == 0 && createRes.httpStatus == 400) {
         CreateTableRequest retryReq = req;
-        int seatCount = (req.mode == "4P") ? 4 : 2;
+        int seatCount = (req.mode == "4P" && !req.twoPrincipals) ? 4 : 2;
         thread_local std::mt19937 rng(std::random_device{}());
         std::uniform_int_distribution<int> dist(1, seatCount);
         retryReq.seat = dist(rng);
@@ -3338,7 +3352,7 @@ bool OctiBotRunner::checkPolicyAndAgentSupportsVariant(const OctiVariantSpec &sp
         return s;
     };
 
-    std::string rawModes = _config.getString("accept_modes", "2P, 4P, OFK");
+    std::string rawModes = _config.getString("accept_modes", "2P, 4P, 4P2, OFK");
     if (!trimLocal(rawModes).empty()) {
         bool modeMatched = false;
         std::stringstream mss(rawModes);
@@ -3359,7 +3373,8 @@ bool OctiBotRunner::checkPolicyAndAgentSupportsVariant(const OctiVariantSpec &sp
     std::string acceptBases = lowerLocal(trimLocal(_config.getString("accept_bases", "any")));
     if (!acceptBases.empty() && acceptBases != "any") {
         bool basesOk = (std::to_string(normSpec.bases) == acceptBases) ||
-                       ((normSpec.mode == "4P" || normSpec.mode == "OFK") &&
+                       ((normSpec.mode == "4P" || normSpec.mode == "4P2" ||
+                         normSpec.mode == "OFK") &&
                         (acceptBases == "1" || acceptBases == "3"));
         if (!basesOk) {
             outReason = "Policy accept_bases rejects " + formatVariantLabel(normSpec) + ".";
@@ -3395,14 +3410,23 @@ CreateTableRequest OctiBotRunner::buildOverrideHostRequest(
     hostReq.allowRobots = ov.allowRobots;
     if (!ov.hostMode.empty()) {
         hostReq.mode = ov.hostMode;
-        if ((ov.hostMode == "4P" || ov.hostMode == "OFK") && ov.hostBases <= 0) {
+        hostReq.twoPrincipals = iequalsStr(ov.hostMode, "4P2");
+        if (hostReq.twoPrincipals) {
+            hostReq.mode = "4P2";
+            if (ov.hostBases <= 0) {
+                hostReq.bases = 3;
+            }
+        } else if ((iequalsStr(ov.hostMode, "4P") || iequalsStr(ov.hostMode, "OFK")) &&
+                   ov.hostBases <= 0) {
             hostReq.bases = 1;
         }
     }
     if (ov.hostBases > 0) hostReq.bases = ov.hostBases;
     if (ov.hasHostSuperProngs) hostReq.superProngs = ov.hostSuperProngs;
     if (ov.hasHostEdgeless) hostReq.edgeless = ov.hostEdgeless;
-    if (hostReq.mode == "OFK") {
+    if (iequalsStr(hostReq.mode, "OFK")) {
+        hostReq.mode = "OFK";
+        hostReq.twoPrincipals = false;
         hostReq.bases = 1;
         hostReq.superProngs = false;
         hostReq.edgeless = false;
@@ -3418,8 +3442,13 @@ CreateTableRequest OctiBotRunner::buildOverrideHostRequest(
     if (ov.hasHostIncrementMs) {
         hostReq.incrementMs = ov.hostIncrementMs;
     }
+    const int maxSeatsForMode =
+        (hostReq.mode == "4P" && !hostReq.twoPrincipals) ? 4 : 2;
+    if (hostReq.seat > maxSeatsForMode) {
+        hostReq.seat = 1;
+    }
     if (ov.preferredSeat > 0) {
-        hostReq.seat = ov.preferredSeat;
+        hostReq.seat = (ov.preferredSeat <= maxSeatsForMode) ? ov.preferredSeat : 1;
     } else if (ov.allowRobots && (hostReq.seat == 0 || !curTarget.empty())) {
         hostReq.seat = 1;
     }
@@ -3523,9 +3552,12 @@ bool OctiBotRunner::applyMatchOverrideImpl(const BotMatchOverride &rawOv,
             explicitSpec.mode = ov.hostMode.empty() ? _config.getString("host_mode", "2P") : ov.hostMode;
             explicitSpec.bases = (ov.hostBases > 0)
                 ? ov.hostBases
-                : ((explicitSpec.mode == "4P" || explicitSpec.mode == "OFK")
-                       ? 1
-                       : _config.getInt("host_bases", 3));
+                : (iequalsStr(explicitSpec.mode, "4P2")
+                       ? 3
+                       : ((iequalsStr(explicitSpec.mode, "4P") ||
+                           iequalsStr(explicitSpec.mode, "OFK"))
+                              ? 1
+                              : _config.getInt("host_bases", 3)));
             explicitSpec.superProngs = ov.hasHostSuperProngs
                 ? ov.hostSuperProngs
                 : _config.getBool("host_super_prongs", false);
@@ -5396,6 +5428,9 @@ void OctiBotRunner::loopStep() {
                 _lastLoggedPlyCount = _activeGameView.plyCount;
                 std::string latestMove = _activeGameView.moves.empty() ? "(none)" : _activeGameView.moves.back();
                 std::string turnStr = "Seat " + std::to_string(_activeGameView.turnSeat);
+                if (!_activeGameView.boardTurn.empty()) {
+                    turnStr += " [" + _activeGameView.boardTurn + "]";
+                }
                 for (const auto &s : _activeGameView.seats) {
                     if (s.seat == _activeGameView.turnSeat && !s.handle.empty()) {
                         turnStr += " (@" + s.handle + ")";
@@ -5685,18 +5720,28 @@ void OctiBotRunner::playEngineTurn() {
             }
         }
 
-        OctiGameMode m = (mode == "4P" ? GAME_MODE_4 : (mode == "OFK" ? GAME_MODE_OFK : GAME_MODE_2));
+        const bool twoPrincipals =
+            (mode == "4P2" || mode == "4p2") ||
+            (_activeGameView.twoPrincipals &&
+             (mode == "4P" || mode == "4p" || mode == "4"));
+        OctiGameMode m =
+            (twoPrincipals || mode == "4P" || mode == "4p" || mode == "4")
+                ? GAME_MODE_4
+                : ((mode == "OFK" || mode == "ofk") ? GAME_MODE_OFK : GAME_MODE_2);
         OctiGameBases b = (bases == 1 ? GAME_BASES_1 : GAME_BASES_3);
         if (!_activeBoard ||
             _activeBoard->getGameMode() != m ||
+            _activeBoard->isTwoPrincipals() != twoPrincipals ||
             !_activeBoard->getGame() ||
             _activeBoard->getGame()->getBases() != b ||
             _activeBoard->getGame()->useSuperProngs() != superProngs ||
             _activeBoard->getGame()->useEdgelessBoard() != edgeless) {
-            _activeBoard = std::make_unique<OctiBoard>(m, superProngs, edgeless, b);
+            _activeBoard = std::make_unique<OctiBoard>(
+                m, superProngs, edgeless, b, twoPrincipals);
         }
         if (!fen.empty()) {
             _activeBoard->fromPositionString(fen);
+            _activeBoard->setTwoPrincipals(twoPrincipals);
         }
         if (OctiGame *g = _activeBoard->getGame()) {
             g->setNoProgressPlies(_activeGameView.noProgressPlies);
@@ -6078,7 +6123,7 @@ bool OctiBotRunner::tryHandleReadOnlyChatCommand(bool isGameChat,
             formatVariantLabel(OctiVariantSpec::fromHostRequest(hostReq));
         std::ostringstream oss;
         oss << "policy: behavior=" << _policy.tableBehavior()
-            << " | modes=" << _config.getString("accept_modes", "2P, 4P, OFK")
+            << " | modes=" << _config.getString("accept_modes", "2P, 4P, 4P2, OFK")
             << " | bases=" << _config.getString("accept_bases", "any")
             << " | tc=" << _config.getString("accept_time_control", "any")
             << " | filter=" << _policy.opponentFilter();

@@ -70,7 +70,7 @@ bool OctiBotPolicyEngine::parseHostVariants(const std::string &raw,
     if (trimmed.empty()) {
         return true;
     }
-    static const HostVariantSpec kKnownVariants[13] = {
+    static const HostVariantSpec kKnownVariants[17] = {
         {"2P_3B",      "2P",  3, false, false},
         {"2P_3B_SP",   "2P",  3, true,  false},
         {"2P_3B_ED",   "2P",  3, false, true},
@@ -83,6 +83,10 @@ bool OctiBotPolicyEngine::parseHostVariants(const std::string &raw,
         {"4P_SP",      "4P",  1, true,  false},
         {"4P_ED",      "4P",  1, false, true},
         {"4P_SPED",    "4P",  1, true,  true},
+        {"4P2",        "4P2", 3, false, false},
+        {"4P2_SP",     "4P2", 3, true,  false},
+        {"4P2_ED",     "4P2", 3, false, true},
+        {"4P2_SPED",   "4P2", 3, true,  true},
         {"OFK",        "OFK", 1, false, false}
     };
     std::size_t start = 0;
@@ -97,7 +101,7 @@ bool OctiBotPolicyEngine::parseHostVariants(const std::string &raw,
             return false;
         }
         const HostVariantSpec *matched = nullptr;
-        for (std::size_t i = 0; i < 13; ++i) {
+        for (std::size_t i = 0; i < 17; ++i) {
             if (item == kKnownVariants[i].name) {
                 matched = &kKnownVariants[i];
                 break;
@@ -127,7 +131,7 @@ bool OctiBotPolicyEngine::configure(const OctiBotConfigStore &config, std::strin
     errorOut.clear();
 
     _tableBehavior = config.getString("table_behavior", "auto");
-    _acceptModes = splitSet(config.getString("accept_modes", "2P, 4P, OFK"));
+    _acceptModes = splitSet(config.getString("accept_modes", "2P, 4P, 4P2, OFK"));
     _acceptBases = config.getString("accept_bases", "any");
     _acceptSuperProngs = config.getString("accept_super_prongs", "any");
     _acceptEdgeless = config.getString("accept_edgeless", "any");
@@ -235,13 +239,20 @@ bool OctiBotPolicyEngine::isTableCompatible(const TableSummaryInfo &table,
         return false;
     }
 
+    const std::string effectiveMode =
+        (table.twoPrincipals &&
+         (table.mode == "4P" || table.mode == "4p" || table.mode == "4"))
+            ? std::string("4P2")
+            : table.mode;
+
     // Mode filter
-    if (!_acceptModes.empty() && _acceptModes.count(table.mode) == 0) {
+    if (!_acceptModes.empty() && _acceptModes.count(effectiveMode) == 0) {
         return false;
     }
 
-    // Bases filter (only applies to 2P; 4P and OFK have fixed base counts)
-    if (_acceptBases != "any" && table.mode != "OFK" && table.mode != "4P" &&
+    // Bases filter (only applies to 2P; 4P, 4P2, and OFK have fixed base counts)
+    if (_acceptBases != "any" && effectiveMode != "OFK" &&
+        effectiveMode != "4P" && effectiveMode != "4P2" &&
         std::to_string(table.bases) != _acceptBases) {
         return false;
     }
@@ -450,6 +461,10 @@ CreateTableRequest OctiBotPolicyEngine::buildHostTableRequest() const {
         req.superProngs = v.superProngs;
         req.edgeless = v.edgeless;
     }
+    req.twoPrincipals = caseInsensitiveEqual(trim(req.mode), "4P2");
+    if (req.twoPrincipals) {
+        req.mode = "4P2";
+    }
     req.timeControlEnabled = _hostTimeControlEnabled;
     req.initialMs = _hostInitialMs;
     req.incrementMs = _hostIncrementMs;
@@ -482,6 +497,10 @@ MatchmakingRequest OctiBotPolicyEngine::buildMatchmakingRequest() const {
     req.bases = _hostBases;
     req.superProngs = _hostSuperProngs;
     req.edgeless = _hostEdgeless;
+    req.twoPrincipals = caseInsensitiveEqual(trim(req.mode), "4P2");
+    if (req.twoPrincipals) {
+        req.mode = "4P2";
+    }
     req.timeControlEnabled = _hostTimeControlEnabled;
     req.initialMs = _hostInitialMs;
     req.incrementMs = _hostIncrementMs;
@@ -682,14 +701,18 @@ ResolvedVariantClockParams resolveVariantTimedClockParams(
         int vBases = game.bases;
         bool vSuperProngs = game.superProngs;
         bool vEdgeless = game.edgeless;
+        bool vTwoPrincipals = game.twoPrincipals;
         if (!game.variant.empty() && isValidOctiVariantCode(game.variant)) {
             OctiGameMode pm = GAME_MODE_2;
             int pb = 3;
             bool psp = false;
             bool ped = false;
-            if (parseOctiVariantCode(game.variant, pm, pb, psp, ped)) {
-                vMode = (pm == GAME_MODE_4) ? "4P"
-                                            : ((pm == GAME_MODE_OFK) ? "OFK" : "2P");
+            bool ptp = false;
+            if (parseOctiVariantCode(game.variant, pm, pb, psp, ped, ptp)) {
+                vTwoPrincipals = (pm == GAME_MODE_4) && (ptp || game.twoPrincipals);
+                vMode = (pm == GAME_MODE_4)
+                            ? (vTwoPrincipals ? "4P2" : "4P")
+                            : ((pm == GAME_MODE_OFK) ? "OFK" : "2P");
                 vBases = pb;
                 vSuperProngs = psp;
                 vEdgeless = ped;
@@ -697,6 +720,9 @@ ResolvedVariantClockParams resolveVariantTimedClockParams(
         } else {
             for (char &c : vMode) {
                 c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            }
+            if ((vMode == "4P" || vMode == "4") && vTwoPrincipals) {
+                vMode = "4P2";
             }
         }
 
@@ -712,6 +738,7 @@ ResolvedVariantClockParams resolveVariantTimedClockParams(
 
         const int openMaxUpper = std::max(200, baseOpen * 2);
         const int endMaxUpper = std::max(400, baseEnd * 2);
+        const int horizonMaxUpper = (vMode == "4P2") ? 400 : 200;
 
         if (vMode == "OFK") {
             res.openingMaxPly = scalePosInt(baseOpen, 4, 12, 0, openMaxUpper);
@@ -731,6 +758,13 @@ ResolvedVariantClockParams resolveVariantTimedClockParams(
             res.midHorizon = scalePosInt(baseMid, 22, 24, 1, 200);
             res.endMinPly = scalePosInt(baseEnd, 96, 64, 0, endMaxUpper);
             res.endHorizon = scalePosInt(baseEndH, 16, 16, 1, 200);
+        } else if (vMode == "4P2") {
+            // 1 shared principal clock funds 2 moves per 4-ply round (2x 4P move horizons).
+            res.openingMaxPly = scalePosInt(baseOpen, 16, 12, 0, openMaxUpper);
+            res.openingPct = scalePosInt(basePct, 60, 50, 1, 200);
+            res.midHorizon = scalePosInt(baseMid, 44, 24, 1, horizonMaxUpper);
+            res.endMinPly = scalePosInt(baseEnd, 96, 64, 0, endMaxUpper);
+            res.endHorizon = scalePosInt(baseEndH, 32, 16, 1, horizonMaxUpper);
         }
 
         if (vMode != "OFK" && (vSuperProngs || vEdgeless)) {
@@ -740,8 +774,8 @@ ResolvedVariantClockParams resolveVariantTimedClockParams(
             res.openingPct = std::min(std::max(90, basePct), res.openingPct + 15);
         }
 
-        res.midHorizon = std::clamp(res.midHorizon, 1, 200);
-        res.endHorizon = std::clamp(res.endHorizon, 1, 200);
+        res.midHorizon = std::clamp(res.midHorizon, 1, horizonMaxUpper);
+        res.endHorizon = std::clamp(res.endHorizon, 1, horizonMaxUpper);
         res.openingPct = std::clamp(res.openingPct, 1, 200);
         if (baseEnd > baseOpen) {
             res.endMinPly = std::max(res.endMinPly, res.openingMaxPly);
@@ -914,7 +948,12 @@ std::int64_t computeEffectiveRemainingClockMs(
     // On octi-server, liveClockLocked already subtracts turnElapsedMs from seat.clockMs
     // at snapshot generation time. Only deduct turnElapsedMs if a caller supplied an
     // un-decremented full initial bank on a player's opening turn.
-    const int firstTurnPlies = (game.mode == "4P") ? 4 : 2;
+    const bool isFourCornerMode =
+        game.twoPrincipals ||
+        trimmedEqualsLowerToken(game.mode, "4p") ||
+        trimmedEqualsLowerToken(game.mode, "4p2") ||
+        trimmedEqualsLowerToken(game.mode, "4");
+    const int firstTurnPlies = isFourCornerMode ? 4 : 2;
     const std::int64_t turnElapsed = std::max<std::int64_t>(0, game.turnElapsedMs);
     const std::int64_t unaccountedServerTurnElapsedMs =
         (game.plyCount >= 0 && game.plyCount < firstTurnPlies &&

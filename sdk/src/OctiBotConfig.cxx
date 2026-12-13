@@ -596,10 +596,11 @@ bool OctiBotConfigStore::validateHostVariants(const std::string &val, std::strin
     if (trimmed.empty()) {
         return true;
     }
-    static const char *kValidVariants[13] = {
+    static const char *kValidVariants[17] = {
         "2P_3B", "2P_3B_SP", "2P_3B_ED", "2P_3B_SPED",
         "2P_1B", "2P_1B_SP", "2P_1B_ED", "2P_1B_SPED",
         "4P", "4P_SP", "4P_ED", "4P_SPED",
+        "4P2", "4P2_SP", "4P2_ED", "4P2_SPED",
         "OFK"
     };
     std::size_t start = 0;
@@ -613,7 +614,7 @@ bool OctiBotConfigStore::validateHostVariants(const std::string &val, std::strin
             return false;
         }
         bool found = false;
-        for (std::size_t i = 0; i < 13; ++i) {
+        for (std::size_t i = 0; i < 17; ++i) {
             if (item == kValidVariants[i]) {
                 found = true;
                 break;

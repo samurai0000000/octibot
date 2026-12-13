@@ -152,7 +152,7 @@ verbosity = info
 # ==============================================================================
 # Options: auto | join_only | host_only | matchmaking | idle
 table_behavior = auto
-accept_modes = 2P, 4P, OFK
+accept_modes = 2P, 4P, 4P2, OFK
 accept_bases = any
 accept_super_prongs = any
 accept_edgeless = any

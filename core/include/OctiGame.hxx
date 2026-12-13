@@ -108,7 +108,8 @@ public:
                       OctiGameMode mode = GAME_MODE_2,
                       bool useSuperProngs = false,
                       bool useEdgelessBoard = false,
-                      OctiGameBases bases = GAME_BASES_3);
+                      OctiGameBases bases = GAME_BASES_3,
+                      bool twoPrincipals = false);
     ~OctiGame();
 
     OctiGame(const OctiGame &) = delete;
@@ -125,6 +126,12 @@ public:
     int getBasesToWin() const { return static_cast<int>(_bases); }
     bool useSuperProngs() const;
     bool useEdgelessBoard() const;
+    bool isTwoPrincipals() const { return _mode == GAME_MODE_4 && _twoPrincipals; }
+    int getPrincipals() const { return (_mode == GAME_MODE_4) ? (_twoPrincipals ? 2 : 4) : 2; }
+    void setTwoPrincipals(bool twoPrincipals)
+    {
+        _twoPrincipals = (_mode == GAME_MODE_4) ? twoPrincipals : false;
+    }
 
     bool isGameStarted() const;
     bool isGameOver() const;
@@ -272,6 +279,7 @@ private:
     OctiGameBases _bases;
     bool _useSuperProngs;
     bool _useEdgelessBoard;
+    bool _twoPrincipals = false;
 
     bool _gameStarted;
     bool _gameOver;

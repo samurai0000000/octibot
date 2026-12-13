@@ -17,25 +17,28 @@ namespace octi {
 
 OctiBoard::OctiBoard()
     : _mode(GAME_MODE_UNDEF)
+    , _twoPrincipals(false)
     , _width(9)
     , _height(9)
     , _game(nullptr)
     , _suppressNotification(false)
 {
-    setGameMode(GAME_MODE_2, false, false, GAME_BASES_3);
+    setGameMode(GAME_MODE_2, false, false, GAME_BASES_3, false);
 }
 
 OctiBoard::OctiBoard(OctiGameMode mode,
                      bool useSuperProngs,
                      bool useEdgelessBoard,
-                     OctiGameBases bases)
+                     OctiGameBases bases,
+                     bool twoPrincipals)
     : _mode(GAME_MODE_UNDEF)
+    , _twoPrincipals(false)
     , _width(9)
     , _height(9)
     , _game(nullptr)
     , _suppressNotification(false)
 {
-    setGameMode(mode, useSuperProngs, useEdgelessBoard, bases);
+    setGameMode(mode, useSuperProngs, useEdgelessBoard, bases, twoPrincipals);
 }
 
 OctiBoard::~OctiBoard() = default;
@@ -43,13 +46,15 @@ OctiBoard::~OctiBoard() = default;
 void OctiBoard::setGameMode(OctiGameMode mode,
                             bool useSuperProngs,
                             bool useEdgelessBoard,
-                            OctiGameBases bases)
+                            OctiGameBases bases,
+                            bool twoPrincipals)
 {
     if (mode != GAME_MODE_2 && mode != GAME_MODE_4 && mode != GAME_MODE_OFK) {
         throw IllegalMoveException("invalid game mode");
     }
 
     _mode = mode;
+    _twoPrincipals = (_mode == GAME_MODE_4) ? twoPrincipals : false;
     _suppressNotification = false;
 
     if (_mode == GAME_MODE_OFK) {
@@ -105,9 +110,18 @@ void OctiBoard::setGameMode(OctiGameMode mode,
     }
 
     std::unique_ptr<OctiGame> oldGame = std::move(_game);
-    _game = std::make_unique<OctiGame>(this, _mode, useSuperProngs, useEdgelessBoard, bases);
+    _game = std::make_unique<OctiGame>(
+        this, _mode, useSuperProngs, useEdgelessBoard, bases, _twoPrincipals);
     notifyGameChanged(oldGame.get(), _game.get());
     _game->reset();
+}
+
+void OctiBoard::setTwoPrincipals(bool twoPrincipals)
+{
+    _twoPrincipals = (_mode == GAME_MODE_4) ? twoPrincipals : false;
+    if (_game) {
+        _game->setTwoPrincipals(_twoPrincipals);
+    }
 }
 
 void OctiBoard::clear()
@@ -405,7 +419,9 @@ void OctiBoard::fromPositionString(const std::string &pos)
     }
 
     // Configure board grid and reinitialize game engine
-    setGameMode(mode, useSuper, useEdgeless, bases);
+    const bool preserveTwoPrincipals =
+        (mode == GAME_MODE_4 && _mode == GAME_MODE_4 && _twoPrincipals);
+    setGameMode(mode, useSuper, useEdgeless, bases, preserveTwoPrincipals);
     clear();
 
     // 5. Status
@@ -638,14 +654,40 @@ void OctiBoard::deserializeGame(std::istream &in)
 
     std::string modeStr = root.value("mode", "2P");
     OctiGameMode mode = GAME_MODE_2;
+    bool twoPrincipals = false;
     if (modeStr == "2P" || modeStr == "2" || modeStr == "1") {
         mode = GAME_MODE_2;
+    } else if (modeStr == "4P2") {
+        mode = GAME_MODE_4;
+        twoPrincipals = true;
     } else if (modeStr == "4P" || modeStr == "4") {
         mode = GAME_MODE_4;
     } else if (modeStr == "OFK" || modeStr == "3") {
         mode = GAME_MODE_OFK;
     } else {
         throw IllegalMoveSyntaxException("invalid mode: " + modeStr);
+    }
+
+    if (root.contains("principals")) {
+        const nlohmann::json &pv = root["principals"];
+        if (pv.is_boolean() || !pv.is_number_integer()) {
+            throw IllegalMoveSyntaxException("non-integer principals in transcript");
+        }
+        const int pVal = pv.get<int>();
+        if (mode == GAME_MODE_4) {
+            if (pVal == 2) {
+                twoPrincipals = true;
+            } else if (pVal == 4) {
+                if (modeStr == "4P2") {
+                    throw IllegalMoveSyntaxException("mode 4P2 requires principals == 2");
+                }
+                twoPrincipals = false;
+            } else {
+                throw IllegalMoveSyntaxException("invalid principals for 4P mode in transcript");
+            }
+        } else if (pVal != 2) {
+            throw IllegalMoveSyntaxException("invalid principals for 2P/OFK mode in transcript");
+        }
     }
 
     const int noProgressDraw = parseTranscriptRuleLimit(
@@ -713,8 +755,8 @@ void OctiBoard::deserializeGame(std::istream &in)
             OctiPlayerMetadata p;
             p.seat = pObj.value("seat", 1);
             std::string pStr = pObj.value("player", "A");
-            if (pStr == "A") p.player = PLAYER_A;
-            else if (pStr == "B") p.player = PLAYER_B;
+            if (pStr == "A" || pStr == "A+C") p.player = PLAYER_A;
+            else if (pStr == "B" || pStr == "B+D") p.player = PLAYER_B;
             else if (pStr == "C") p.player = PLAYER_C;
             else if (pStr == "D") p.player = PLAYER_D;
             p.type = pObj.value("type", "HUMAN");
@@ -725,7 +767,7 @@ void OctiBoard::deserializeGame(std::istream &in)
         }
     }
 
-    setGameMode(mode, superProngs, edgeless, bases);
+    setGameMode(mode, superProngs, edgeless, bases, twoPrincipals);
     clear();
     _game->reset();
     _game->setNoProgressDrawLimit(noProgressDraw);

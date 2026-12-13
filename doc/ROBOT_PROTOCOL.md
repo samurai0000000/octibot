@@ -147,6 +147,10 @@ bot_token_bot2 = octi_bot_fedcba9876543210...
 
 ### 4.1 Game State, Clocks & Events: `GET /api/v1/games/:id` & `/events`
 - `GET /api/v1/games/:id` returns the authoritative room view, including per-seat live clocks (`seats[].clock_ms`) and `turn_elapsed_ms` (milliseconds elapsed in the current active turn when `phase == "IN_PROGRESS"` and `!paused`, otherwise `0`).
+- **2-Principal 4-Player Mode (`mode: "4P2"`, `principals: 2`, `4P2` / `4P2_SP` / `4P2_ED` / `4P2_SPED`)**:
+  - Uses the 4-corner `GAME_MODE_4` board physics (`A -> B -> C -> D` turn cadence) in a **2-seat room** (`seats_total: 2`, `seats.size() == 2`): Room Seat `1` pilots allied corners `A` & `C`, and Room Seat `2` pilots allied corners `B` & `D`.
+  - Room views and SSE events distinguish principal turn ownership from active board corner: `turn_seat` (`turnSeat` in `1..2`) identifies which room principal owns the current turn, while `board_turn` (`"A" | "B" | "C" | "D"`, `board_turn_seat` in `1..4`) and the `fen` active-turn field identify which corner pod/reserve moves next.
+  - Each principal has **1 shared Fischer clock** (`seats[0].clock_ms` for `A+C`, `seats[1].clock_ms` for `B+D`) that ticks during both of that principal's corners and receives `+increment_ms` on every move submitted by that principal. `4P2*` games are rated as 1v1 duels and are eligible for official 1v1 tournaments alongside `2P_3B*`, `2P_1B*`, and `OFK` (13 tournament variants across 17 official game variants).
 - **Clock Accounting Invariant**: On `octi-server`, `seats[turn_seat].clock_ms` already reflects live turn consumption (`turn_elapsed_ms` has already been subtracted at snapshot generation time). Robot clients should record the local monotonic/wall timestamp when fetching a room view and subtract only the *additional* local milliseconds elapsed between snapshot fetch and search start, avoiding double-subtraction of `turn_elapsed_ms`.
 - `GET /api/v1/games/:id/events`: SSE stream transmitting board updates, turns, clock increments, proposals, and chat messages (also supports polling with `?since_seq=<n>`).
 

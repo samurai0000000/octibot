@@ -255,19 +255,21 @@ inline std::vector<std::string> allOctiVariantCodes()
         "2P_3B",    "2P_3B_SP", "2P_3B_ED", "2P_3B_SPED",
         "2P_1B",    "2P_1B_SP", "2P_1B_ED", "2P_1B_SPED",
         "4P",       "4P_SP",    "4P_ED",    "4P_SPED",
+        "4P2",      "4P2_SP",   "4P2_ED",   "4P2_SPED",
         "OFK"
     };
 }
 
 inline std::string octiVariantCode(OctiGameMode mode, int bases,
-                                   bool superProngs, bool edgeless)
+                                   bool superProngs, bool edgeless,
+                                   bool twoPrincipals = false)
 {
     if (mode == GAME_MODE_OFK) {
         return "OFK";
     }
     std::string code;
     if (mode == GAME_MODE_4) {
-        code = "4P";
+        code = twoPrincipals ? "4P2" : "4P";
     } else {
         code = (bases == 1) ? "2P_1B" : "2P_3B";
     }
@@ -282,16 +284,19 @@ inline std::string octiVariantCode(OctiGameMode mode, int bases,
 }
 
 inline std::string octiVariantCode(OctiGameMode mode, OctiGameBases bases,
-                                   bool superProngs, bool edgeless)
+                                   bool superProngs, bool edgeless,
+                                   bool twoPrincipals = false)
 {
-    return octiVariantCode(mode, static_cast<int>(bases), superProngs, edgeless);
+    return octiVariantCode(mode, static_cast<int>(bases),
+                           superProngs, edgeless, twoPrincipals);
 }
 
 inline bool parseOctiVariantCode(const std::string &code,
                                  OctiGameMode &modeOut,
                                  int &basesOut,
                                  bool &superProngsOut,
-                                 bool &edgelessOut)
+                                 bool &edgelessOut,
+                                 bool &twoPrincipalsOut)
 {
     std::string u = code;
     for (size_t i = 0; i < u.size(); ++i) {
@@ -304,6 +309,15 @@ inline bool parseOctiVariantCode(const std::string &code,
         basesOut = 1;
         superProngsOut = false;
         edgelessOut = false;
+        twoPrincipalsOut = false;
+        return true;
+    }
+    if (u == "4P2" || u == "4P2_SP" || u == "4P2_ED" || u == "4P2_SPED") {
+        modeOut = GAME_MODE_4;
+        basesOut = 3;
+        superProngsOut = (u == "4P2_SP" || u == "4P2_SPED");
+        edgelessOut = (u == "4P2_ED" || u == "4P2_SPED");
+        twoPrincipalsOut = true;
         return true;
     }
     if (u == "4P" || u == "4P_SP" || u == "4P_ED" || u == "4P_SPED") {
@@ -311,6 +325,7 @@ inline bool parseOctiVariantCode(const std::string &code,
         basesOut = 3;
         superProngsOut = (u == "4P_SP" || u == "4P_SPED");
         edgelessOut = (u == "4P_ED" || u == "4P_SPED");
+        twoPrincipalsOut = false;
         return true;
     }
     if (u == "2P_3B" || u == "2P_3B_SP" || u == "2P_3B_ED" || u == "2P_3B_SPED") {
@@ -318,6 +333,7 @@ inline bool parseOctiVariantCode(const std::string &code,
         basesOut = 3;
         superProngsOut = (u == "2P_3B_SP" || u == "2P_3B_SPED");
         edgelessOut = (u == "2P_3B_ED" || u == "2P_3B_SPED");
+        twoPrincipalsOut = false;
         return true;
     }
     if (u == "2P_1B" || u == "2P_1B_SP" || u == "2P_1B_ED" || u == "2P_1B_SPED") {
@@ -325,9 +341,69 @@ inline bool parseOctiVariantCode(const std::string &code,
         basesOut = 1;
         superProngsOut = (u == "2P_1B_SP" || u == "2P_1B_SPED");
         edgelessOut = (u == "2P_1B_ED" || u == "2P_1B_SPED");
+        twoPrincipalsOut = false;
         return true;
     }
     return false;
+}
+
+inline bool parseOctiVariantCode(const std::string &code,
+                                 OctiGameMode &modeOut,
+                                 int &basesOut,
+                                 bool &superProngsOut,
+                                 bool &edgelessOut,
+                                 bool *twoPrincipalsOut)
+{
+    bool tp = false;
+    if (!parseOctiVariantCode(code, modeOut, basesOut, superProngsOut, edgelessOut, tp)) {
+        return false;
+    }
+    if (twoPrincipalsOut != nullptr) {
+        *twoPrincipalsOut = tp;
+    }
+    return true;
+}
+
+inline bool parseOctiVariantCode(const std::string &code,
+                                 OctiGameMode &modeOut,
+                                 int &basesOut,
+                                 bool &superProngsOut,
+                                 bool &edgelessOut)
+{
+    bool tp = false;
+    return parseOctiVariantCode(code, modeOut, basesOut, superProngsOut, edgelessOut, tp);
+}
+
+inline bool parseOctiVariantCode(const std::string &code,
+                                 OctiGameMode &modeOut,
+                                 OctiGameBases &basesOut,
+                                 bool &superProngsOut,
+                                 bool &edgelessOut,
+                                 bool &twoPrincipalsOut)
+{
+    int b = 3;
+    if (!parseOctiVariantCode(code, modeOut, b, superProngsOut, edgelessOut, twoPrincipalsOut)) {
+        return false;
+    }
+    basesOut = (b == 1) ? GAME_BASES_1 : GAME_BASES_3;
+    return true;
+}
+
+inline bool parseOctiVariantCode(const std::string &code,
+                                 OctiGameMode &modeOut,
+                                 OctiGameBases &basesOut,
+                                 bool &superProngsOut,
+                                 bool &edgelessOut,
+                                 bool *twoPrincipalsOut)
+{
+    bool tp = false;
+    if (!parseOctiVariantCode(code, modeOut, basesOut, superProngsOut, edgelessOut, tp)) {
+        return false;
+    }
+    if (twoPrincipalsOut != nullptr) {
+        *twoPrincipalsOut = tp;
+    }
+    return true;
 }
 
 inline bool parseOctiVariantCode(const std::string &code,
@@ -336,12 +412,8 @@ inline bool parseOctiVariantCode(const std::string &code,
                                  bool &superProngsOut,
                                  bool &edgelessOut)
 {
-    int b = 3;
-    if (!parseOctiVariantCode(code, modeOut, b, superProngsOut, edgelessOut)) {
-        return false;
-    }
-    basesOut = (b == 1) ? GAME_BASES_1 : GAME_BASES_3;
-    return true;
+    bool tp = false;
+    return parseOctiVariantCode(code, modeOut, basesOut, superProngsOut, edgelessOut, tp);
 }
 
 inline bool isValidOctiVariantCode(const std::string &code)
@@ -356,7 +428,8 @@ inline bool isValidOctiVariantCode(const std::string &code)
 inline std::string octiVariantCodeFromModeStr(const std::string &modeStr,
                                               int bases,
                                               bool superProngs,
-                                              bool edgeless)
+                                              bool edgeless,
+                                              bool twoPrincipals = false)
 {
     std::string u = modeStr;
     for (size_t i = 0; i < u.size(); ++i) {
@@ -367,8 +440,11 @@ inline std::string octiVariantCodeFromModeStr(const std::string &modeStr,
     if (u == "OFK") {
         return "OFK";
     }
+    if (u == "4P2") {
+        return octiVariantCode(GAME_MODE_4, bases, superProngs, edgeless, true);
+    }
     if (u == "4P" || u == "4") {
-        return octiVariantCode(GAME_MODE_4, bases, superProngs, edgeless);
+        return octiVariantCode(GAME_MODE_4, bases, superProngs, edgeless, twoPrincipals);
     }
     if (u == "2P" || u == "2" || u.empty()) {
         return octiVariantCode(GAME_MODE_2, bases, superProngs, edgeless);
@@ -377,17 +453,90 @@ inline std::string octiVariantCodeFromModeStr(const std::string &modeStr,
     int pb = 3;
     bool psp = false;
     bool ped = false;
-    if (parseOctiVariantCode(u, pm, pb, psp, ped)) {
-        return octiVariantCode(pm, pb, psp, ped);
+    bool ptp = false;
+    if (parseOctiVariantCode(u, pm, pb, psp, ped, ptp)) {
+        return octiVariantCode(pm, pb, psp, ped,
+                               ptp || (pm == GAME_MODE_4 && twoPrincipals));
     }
     return octiVariantCode(GAME_MODE_2, bases, superProngs, edgeless);
+}
+
+#ifndef OCTI_LADDER_RATING_STATS_DEFINED
+#define OCTI_LADDER_RATING_STATS_DEFINED
+
+struct LadderRatingStats {
+    int elo = 1200;
+    int games = 0;
+    int wins = 0;
+    int losses = 0;
+    int draws = 0;
+};
+
+#endif // OCTI_LADDER_RATING_STATS_DEFINED
+
+inline std::vector<std::string> allOctiLadderCodes()
+{
+    std::vector<std::string> out;
+    out.reserve(18);
+    out.push_back("OVERALL");
+    std::vector<std::string> variants = allOctiVariantCodes();
+    out.insert(out.end(), variants.begin(), variants.end());
+    return out;
+}
+
+inline std::string canonicalRatingLadder(const std::string &code)
+{
+    size_t b = 0;
+    while (b < code.size() &&
+           (code[b] == ' ' || code[b] == '\t' ||
+            code[b] == '\r' || code[b] == '\n')) {
+        ++b;
+    }
+    size_t e = code.size();
+    while (e > b &&
+           (code[e - 1] == ' ' || code[e - 1] == '\t' ||
+            code[e - 1] == '\r' || code[e - 1] == '\n')) {
+        --e;
+    }
+    std::string u = code.substr(b, e - b);
+    for (size_t i = 0; i < u.size(); ++i) {
+        if (u[i] >= 'a' && u[i] <= 'z') {
+            u[i] = static_cast<char>(u[i] - 'a' + 'A');
+        }
+    }
+    if (u == "OVERALL") {
+        return "OVERALL";
+    }
+    if (u == "2P") {
+        return "2P_3B";
+    }
+    if (u == "4") {
+        return "4P";
+    }
+    OctiGameMode m = GAME_MODE_2;
+    int bases = 3;
+    bool sp = false;
+    bool ed = false;
+    bool tp = false;
+    if (parseOctiVariantCode(u, m, bases, sp, ed, tp)) {
+        return octiVariantCode(m, bases, sp, ed, tp);
+    }
+    return "";
 }
 
 inline bool isOfficialRatedVariant(OctiGameMode mode, int bases,
                                    bool superProngs, bool edgeless)
 {
-    std::string v = octiVariantCode(mode, bases, superProngs, edgeless);
-    return v == "2P_3B" || v == "2P_1B" || v == "OFK";
+    if (mode == GAME_MODE_OFK) {
+        return !superProngs && !edgeless;
+    }
+    if (mode == GAME_MODE_4) {
+        return true;
+    }
+    if (mode == GAME_MODE_2) {
+        return bases == 1 || bases == 3;
+    }
+    return false;
 }
 
 inline bool isOfficialRatedVariant(OctiGameMode mode, OctiGameBases bases,

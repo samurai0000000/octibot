@@ -25,10 +25,14 @@
 namespace octi {
 
 struct OctiVariantSpec {
-    std::string mode = "2P"; // Canonical e.g. "2P", "4P", "OFK"
+    std::string mode = "2P"; // Canonical e.g. "2P", "4P", "4P2", "OFK"
     int bases = 3;           // 1 or 3 (OFK normalized to 1)
     bool superProngs = false;
     bool edgeless = false;
+
+    bool isTwoPrincipals() const noexcept {
+        return mode == "4P2" || mode == "4p2";
+    }
 
     static OctiVariantSpec fromCode(const std::string &code) {
         OctiVariantSpec spec;
@@ -36,8 +40,11 @@ struct OctiVariantSpec {
         int pb = 3;
         bool psp = false;
         bool ped = false;
-        if (parseOctiVariantCode(code, pm, pb, psp, ped)) {
-            spec.mode = (pm == GAME_MODE_4) ? "4P" : ((pm == GAME_MODE_OFK) ? "OFK" : "2P");
+        bool ptp = false;
+        if (parseOctiVariantCode(code, pm, pb, psp, ped, ptp)) {
+            spec.mode = (pm == GAME_MODE_4)
+                            ? (ptp ? "4P2" : "4P")
+                            : ((pm == GAME_MODE_OFK) ? "OFK" : "2P");
             spec.bases = pb;
             spec.superProngs = psp;
             spec.edgeless = ped;
@@ -52,10 +59,16 @@ struct OctiVariantSpec {
             return fromCode(t.variantCode());
         }
         OctiVariantSpec spec;
-        spec.mode = t.mode;
-        spec.bases = (t.mode == "OFK") ? 1 : t.bases;
-        spec.superProngs = (t.mode == "OFK") ? false : t.superProngs;
-        spec.edgeless = (t.mode == "OFK") ? false : t.edgeless;
+        if (t.twoPrincipals &&
+            (t.mode == "4P" || t.mode == "4p" || t.mode == "4" ||
+             t.mode == "4P2" || t.mode == "4p2")) {
+            spec.mode = "4P2";
+        } else {
+            spec.mode = t.mode;
+        }
+        spec.bases = (spec.mode == "OFK") ? 1 : t.bases;
+        spec.superProngs = (spec.mode == "OFK") ? false : t.superProngs;
+        spec.edgeless = (spec.mode == "OFK") ? false : t.edgeless;
         return spec;
     }
 
@@ -64,10 +77,16 @@ struct OctiVariantSpec {
             return fromCode(gv.variantCode());
         }
         OctiVariantSpec spec;
-        spec.mode = gv.mode;
-        spec.bases = (gv.mode == "OFK") ? 1 : gv.bases;
-        spec.superProngs = (gv.mode == "OFK") ? false : gv.superProngs;
-        spec.edgeless = (gv.mode == "OFK") ? false : gv.edgeless;
+        if (gv.twoPrincipals &&
+            (gv.mode == "4P" || gv.mode == "4p" || gv.mode == "4" ||
+             gv.mode == "4P2" || gv.mode == "4p2")) {
+            spec.mode = "4P2";
+        } else {
+            spec.mode = gv.mode;
+        }
+        spec.bases = (spec.mode == "OFK") ? 1 : gv.bases;
+        spec.superProngs = (spec.mode == "OFK") ? false : gv.superProngs;
+        spec.edgeless = (spec.mode == "OFK") ? false : gv.edgeless;
         return spec;
     }
 
@@ -76,10 +95,16 @@ struct OctiVariantSpec {
             return fromCode(req.variantCode());
         }
         OctiVariantSpec spec;
-        spec.mode = req.mode;
-        spec.bases = (req.mode == "OFK") ? 1 : req.bases;
-        spec.superProngs = (req.mode == "OFK") ? false : req.superProngs;
-        spec.edgeless = (req.mode == "OFK") ? false : req.edgeless;
+        if (req.twoPrincipals &&
+            (req.mode == "4P" || req.mode == "4p" || req.mode == "4" ||
+             req.mode == "4P2" || req.mode == "4p2")) {
+            spec.mode = "4P2";
+        } else {
+            spec.mode = req.mode;
+        }
+        spec.bases = (spec.mode == "OFK") ? 1 : req.bases;
+        spec.superProngs = (spec.mode == "OFK") ? false : req.superProngs;
+        spec.edgeless = (spec.mode == "OFK") ? false : req.edgeless;
         return spec;
     }
 
@@ -88,16 +113,24 @@ struct OctiVariantSpec {
             return fromCode(req.variantCode());
         }
         OctiVariantSpec spec;
-        spec.mode = req.mode;
-        spec.bases = (req.mode == "OFK") ? 1 : req.bases;
-        spec.superProngs = (req.mode == "OFK") ? false : req.superProngs;
-        spec.edgeless = (req.mode == "OFK") ? false : req.edgeless;
+        if (req.twoPrincipals &&
+            (req.mode == "4P" || req.mode == "4p" || req.mode == "4" ||
+             req.mode == "4P2" || req.mode == "4p2")) {
+            spec.mode = "4P2";
+        } else {
+            spec.mode = req.mode;
+        }
+        spec.bases = (spec.mode == "OFK") ? 1 : req.bases;
+        spec.superProngs = (spec.mode == "OFK") ? false : req.superProngs;
+        spec.edgeless = (spec.mode == "OFK") ? false : req.edgeless;
         return spec;
     }
 };
 
 inline std::string formatVariantLabel(const OctiVariantSpec &spec) {
-    return octiVariantCodeFromModeStr(spec.mode, spec.bases, spec.superProngs, spec.edgeless);
+    return octiVariantCodeFromModeStr(
+        spec.mode, spec.bases, spec.superProngs, spec.edgeless,
+        spec.isTwoPrincipals());
 }
 
 struct BotIdentity {

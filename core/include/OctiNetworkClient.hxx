@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -69,6 +70,8 @@ struct ArchivedGameSummary {
     int bases = 3;
     bool superProngs = false;
     bool edgeless = false;
+    bool twoPrincipals = false;
+    int principals = 2;
     std::string variant;
     std::string timeControl;
     std::vector<ArchivedGamePlayer> players;
@@ -86,9 +89,11 @@ struct ArchivedGameSummary {
     std::string variantCode() const
     {
         if (!variant.empty() && isValidOctiVariantCode(variant)) {
-            return octiVariantCodeFromModeStr(variant, bases, superProngs, edgeless);
+            return octiVariantCodeFromModeStr(
+                variant, bases, superProngs, edgeless, twoPrincipals);
         }
-        return octiVariantCodeFromModeStr(mode, bases, superProngs, edgeless);
+        return octiVariantCodeFromModeStr(
+            mode, bases, superProngs, edgeless, twoPrincipals);
     }
 };
 
@@ -133,6 +138,17 @@ struct CrashReportResponse {
     std::string errorMessage;
 };
 
+/* Stats of one ladder from an 18-ladder ratings map; 1200 / 0 games when the
+ * ladder is absent. */
+inline LadderRatingStats ladderStatsFor(
+    const std::map<std::string, LadderRatingStats> &ratings,
+    const std::string &ladder)
+{
+    std::map<std::string, LadderRatingStats>::const_iterator it =
+        ratings.find(ladder);
+    return (it != ratings.end()) ? it->second : LadderRatingStats();
+}
+
 struct PlayerProfileInfo {
     std::string uuid;
     std::string handle;
@@ -144,6 +160,7 @@ struct PlayerProfileInfo {
     int elo2p3b = 1200;
     int elo2p1b = 1200;
     int elo4p = 1200;
+    int elo4p2 = 1200;
     int eloOfk = 1200;
     int gamesPlayed = 0;
     int wins = 0;
@@ -151,11 +168,22 @@ struct PlayerProfileInfo {
     int draws = 0;
     int arenaElo2p3b = 1200;
     int arenaElo2p1b = 1200;
+    int arenaElo4p2 = 1200;
     int arenaEloOfk = 1200;
     int arenaGamesPlayed = 0;
     int arenaWins = 0;
     int arenaLosses = 0;
     int arenaDraws = 0;
+    /* 18 official ladders (OVERALL + 17 variant codes). `ratings` is the
+     * Pool 1 (human-only) map for humans and the Pool 2 map for robots;
+     * `arenaRatings` is Pool 2 (Open Arena). Missing ladders read as
+     * 1200 / 0 games via ladderStatsFor(). */
+    int eloOverall = 1200;
+    int gamesOverall = 0;
+    int arenaEloOverall = 1200;
+    int arenaGamesOverall = 0;
+    std::map<std::string, LadderRatingStats> ratings;
+    std::map<std::string, LadderRatingStats> arenaRatings;
     std::int64_t createdAt = 0;
     std::int64_t lastSeenAt = 0;
     bool isAdmin = false;
@@ -197,11 +225,19 @@ struct LeaderboardRow {
     std::string uuid;
     std::string handle;
     std::string displayName;
+    /* Elo on the requested ladder (1200 when ladderGames == 0). */
     int elo = 1200;
     int gamesPlayed = 0;
     int wins = 0;
     int losses = 0;
     int draws = 0;
+    /* Ladder-scoped: rated games on the requested ladder; `ranked` is true
+     * when ladderGames > 0 (rank 0 / "-" Elo otherwise). */
+    int ladderGames = 0;
+    bool ranked = false;
+    double winRate = 0.0;
+    int eloOverall = 1200;
+    std::map<std::string, LadderRatingStats> ratings;
 };
 
 struct LobbyPlayerInfo {
@@ -296,6 +332,8 @@ struct TableSummaryInfo {
     int bases = 3;
     bool superProngs = false;
     bool edgeless = false;
+    bool twoPrincipals = false;
+    int principals = 2;
     std::string variant;
     bool timeControlEnabled = false;
     std::int64_t initialMs = 0;
@@ -332,9 +370,11 @@ struct TableSummaryInfo {
     std::string variantCode() const
     {
         if (!variant.empty() && isValidOctiVariantCode(variant)) {
-            return octiVariantCodeFromModeStr(variant, bases, superProngs, edgeless);
+            return octiVariantCodeFromModeStr(
+                variant, bases, superProngs, edgeless, twoPrincipals);
         }
-        return octiVariantCodeFromModeStr(mode, bases, superProngs, edgeless);
+        return octiVariantCodeFromModeStr(
+            mode, bases, superProngs, edgeless, twoPrincipals);
     }
 };
 
@@ -350,6 +390,7 @@ struct CreateTableRequest {
     int bases = 3;
     bool superProngs = false;
     bool edgeless = false;
+    bool twoPrincipals = false;
     std::string variant;
     bool timeControlEnabled = false;
     std::int64_t initialMs = 600000;
@@ -367,9 +408,11 @@ struct CreateTableRequest {
     std::string variantCode() const
     {
         if (!variant.empty() && isValidOctiVariantCode(variant)) {
-            return octiVariantCodeFromModeStr(variant, bases, superProngs, edgeless);
+            return octiVariantCodeFromModeStr(
+                variant, bases, superProngs, edgeless, twoPrincipals);
         }
-        return octiVariantCodeFromModeStr(mode, bases, superProngs, edgeless);
+        return octiVariantCodeFromModeStr(
+            mode, bases, superProngs, edgeless, twoPrincipals);
     }
 };
 
@@ -384,11 +427,18 @@ struct JoinTableResponse {
     bool gameStarted = false;
 };
 
+struct PublicDocInfo {
+    std::string slug;
+    std::string title;
+    std::int64_t bytes = 0;
+};
+
 struct MatchmakingRequest {
     std::string mode = "2P";
     int bases = 3;
     bool superProngs = false;
     bool edgeless = false;
+    bool twoPrincipals = false;
     std::string variant;
     bool timeControlEnabled = false;
     std::int64_t initialMs = 0;
@@ -398,9 +448,11 @@ struct MatchmakingRequest {
     std::string variantCode() const
     {
         if (!variant.empty() && isValidOctiVariantCode(variant)) {
-            return octiVariantCodeFromModeStr(variant, bases, superProngs, edgeless);
+            return octiVariantCodeFromModeStr(
+                variant, bases, superProngs, edgeless, twoPrincipals);
         }
-        return octiVariantCodeFromModeStr(mode, bases, superProngs, edgeless);
+        return octiVariantCodeFromModeStr(
+            mode, bases, superProngs, edgeless, twoPrincipals);
     }
 };
 
@@ -449,6 +501,8 @@ struct GameViewData {
     int bases = 3;
     bool superProngs = false;
     bool edgeless = false;
+    bool twoPrincipals = false;
+    int principals = 2;
     std::string variant;
     bool timeControlEnabled = false;
     std::int64_t initialMs = 0;
@@ -468,6 +522,8 @@ struct GameViewData {
     int observerCount = 0;
     std::string fen;
     int turnSeat = 0;
+    std::string boardTurn;
+    int boardTurnSeat = 0;
     int plyCount = 0;
     int noProgressPlies = 0;
     int noProgressDraw = 0;
@@ -502,10 +558,52 @@ struct GameViewData {
     std::string variantCode() const
     {
         if (!variant.empty() && isValidOctiVariantCode(variant)) {
-            return octiVariantCodeFromModeStr(variant, bases, superProngs, edgeless);
+            return octiVariantCodeFromModeStr(
+                variant, bases, superProngs, edgeless, twoPrincipals);
         }
-        return octiVariantCodeFromModeStr(mode, bases, superProngs, edgeless);
+        return octiVariantCodeFromModeStr(
+            mode, bases, superProngs, edgeless, twoPrincipals);
     }
+};
+
+struct GameEventData {
+    std::int64_t seq = 0;
+    std::string type;
+    std::int64_t atMs = 0;
+    std::string mode;
+    bool twoPrincipals = false;
+    int principals = 2;
+    std::string variant;
+    std::string playerUuid;
+    std::string handle;
+    std::string targetUuid;
+    std::string targetHandle;
+    int seat = 0;
+    int turnSeat = 0;
+    std::string boardTurn;
+    int boardTurnSeat = 0;
+    int ply = 0;
+    std::string move;
+    std::int64_t clockMs = -1;
+    std::int64_t elapsedMs = 0;
+    std::string scope;
+    std::string text;
+    std::string detail;
+    std::string proposal;
+    std::string note;
+    std::string reason;
+    std::string observerPolicy;
+    bool muteChat = false;
+    std::string roomId;
+    std::string result;
+    std::string termination;
+    int winnerSeat = 0;
+    bool isRobot = false;
+    std::string robotUuid;
+    std::string robotDescription;
+    std::string ownerUuid;
+    std::string ownerHandle;
+    std::string avatarUrl;
 };
 
 struct RobotConnectData {
@@ -543,8 +641,52 @@ struct RobotDirectoryEntry {
     int elo2p = 1200;
     int elo2p3b = 1200;
     int elo2p1b = 1200;
+    int elo4p2 = 1200;
     int eloOfk = 1200;
+    /* Overall Elo plus the full 18-ladder maps (`ratings` follows the
+     * directory's pool; `arenaRatings` is Pool 2). `ladderGames` is the
+     * server's `ladder_games` (Overall games without a ladder filter). */
+    int eloOverall = 1200;
+    int arenaEloOverall = 1200;
+    int gamesOverall = 0;
+    int ladderGames = 0;
+    std::map<std::string, LadderRatingStats> ratings;
+    std::map<std::string, LadderRatingStats> arenaRatings;
     std::int64_t createdAt = 0;
+};
+
+/* One rated game on a rating-history chart (GET .../rating-history). */
+struct RatingHistoryPointInfo {
+    std::string gameId;
+    std::int64_t endedAt = 0;
+    int eloBefore = 1200;
+    int eloAfter = 1200;
+    int delta = 0;
+};
+
+/* All-time summary of one pool on one ladder (not range-filtered). */
+struct RatingHistorySummaryInfo {
+    int elo = 1200;
+    int peakElo = 1200;
+    int minElo = 1200;
+    int games = 0;
+    int wins = 0;
+    int losses = 0;
+    int draws = 0;
+    double winRate = 0.0;
+};
+
+struct RatingHistoryInfo {
+    std::string ladder = "OVERALL";
+    std::string uuid;
+    std::string handle;
+    bool isRobot = false;
+    std::int64_t fromSec = 0;
+    std::int64_t toSec = 0;
+    RatingHistorySummaryInfo pool1Summary;
+    RatingHistorySummaryInfo pool2Summary;
+    std::vector<RatingHistoryPointInfo> pool1;
+    std::vector<RatingHistoryPointInfo> pool2;
 };
 
 struct MoveTelemetryData {
@@ -717,9 +859,20 @@ public:
         std::string &outContentType);
     ApiResult<PlayerProfileInfo> fetchPlayerProfile(
         const std::string &playerUuid);
+    /* mode: "overall" or any of the 17 variant codes (case-insensitive, "2P"
+     * aliases 2P_3B). playedOnly lists only participants with a rated game
+     * on the ladder (the server always does so for Overall). */
     ApiResult<std::vector<LeaderboardRow>> fetchLeaderboard(
-        const std::string &mode = "2P",
-        int limit = 50);
+        const std::string &mode = "overall",
+        int limit = 50,
+        bool playedOnly = false);
+    /* Rating history of a human (pool=both) or robot (pool=2) on one of the
+     * 18 ladders. fromSec > 0 restricts to games ended at or after it. */
+    ApiResult<RatingHistoryInfo> fetchRatingHistory(
+        const std::string &actorUuid,
+        bool isRobot,
+        const std::string &ladder = "OVERALL",
+        std::int64_t fromSec = 0);
 
     /* ---- 11..22: Lobby, Tables & Matchmaking ---- */
     ApiResult<LobbyStateData> fetchLobbyState();
@@ -742,6 +895,7 @@ public:
     static LobbyPlayerInfo parsePresenceSseEvent(const std::string &dataJson);
     static TableSummaryInfo parseTableSummary(const std::string &dataJson);
     static GameViewData parseGameView(const std::string &dataJson);
+    static GameEventData parseGameEvent(const std::string &dataJson);
     ApiResult<std::int64_t> postLobbyChat(const std::string &text);
     ApiResult<std::vector<TableSummaryInfo>> listTables(
         bool includeFinished = false);
@@ -753,6 +907,9 @@ public:
         const std::string &passcode = "");
     ApiResult<bool> leaveTable(const std::string &roomId,
                                bool abortIfPly0 = false);
+    /* Stand up from a waiting-room seat without closing the table: the
+     * caller becomes an observer and the room id is preserved. */
+    ApiResult<bool> vacateSeat(const std::string &roomId);
     ApiResult<bool> purgeTable(const std::string &roomId);
     ApiResult<bool> kickSeat(
         const std::string &roomId,
@@ -837,17 +994,23 @@ public:
     ApiResult<RobotConnectData> connectRobot(bool ifUnused = false);
     ApiResult<bool> disconnectRobot();
     ApiResult<std::string> exportRobotTokensConf();
+    /* Public documentation served by GET /api/v1/docs (no sign-in needed):
+     * the index, and one Markdown document by slug (rules, rules-ofk,
+     * notation, subsystems, puzzles). */
+    ApiResult<std::vector<PublicDocInfo>> fetchPublicDocs();
+    ApiResult<std::string> fetchPublicDoc(const std::string &slug);
+
     ApiResult<std::vector<RobotDirectoryEntry>> fetchRobotsDirectory(
         const std::string &query = "",
         const std::string &participantType = "all",
-        const std::string &sortField = "elo_2p_3b",
+        const std::string &sortField = "elo_overall",
         bool sortAsc = false,
         int limit = 50,
         int offset = 0);
     ApiResult<std::vector<RobotDirectoryEntry>> listRobotsDirectory(
         const std::string &query = "",
         const std::string &participantType = "all",
-        const std::string &sortField = "elo_2p_3b",
+        const std::string &sortField = "elo_overall",
         bool sortAsc = false,
         int limit = 50,
         int offset = 0)

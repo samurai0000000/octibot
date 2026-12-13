@@ -16641,6 +16641,584 @@ TEST(ParameterizedDrawVarsAndMaxPliesTests, NetworkClientRuleVarsRoundTripAndRap
     CHECK_TRUE(rcNetPassed);
 }
 
+// ---------------------------------------------------------------------------
+// Envelope 1: 4P2 Two-Principal Mode (17 Variants, 18 Ladders, JSON v3.0,
+//             OctiNetworkClient & OctiBotEngine Parity)
+// ---------------------------------------------------------------------------
+
+TEST_GROUP(OctiFourPlayerTwoPrincipalModeTest)
+{
+};
+
+TEST(OctiFourPlayerTwoPrincipalModeTest, VariantAndLadderCodecsAndRapidCheckRoundTrips)
+{
+    IGNORE_ALL_LEAKS_IN_TEST();
+
+    const std::vector<std::string> variants = octi::allOctiVariantCodes();
+    CHECK_EQUAL(17u, variants.size());
+    const std::vector<std::string> ladders = octi::allOctiLadderCodes();
+    CHECK_EQUAL(18u, ladders.size());
+    STRCMP_EQUAL("OVERALL", ladders[0].c_str());
+    for (std::size_t i = 0; i < variants.size(); ++i) {
+        STRCMP_EQUAL(variants[i].c_str(), ladders[i + 1].c_str());
+        CHECK_TRUE(octi::isValidOctiVariantCode(variants[i]));
+        CHECK_TRUE(octi::isOfficialRatedVariantCode(variants[i]));
+        STRCMP_EQUAL(variants[i].c_str(),
+                     octi::canonicalRatingLadder(variants[i]).c_str());
+    }
+
+    // Explicit 4P2* variant encoding
+    STRCMP_EQUAL("4P2",
+                 octi::octiVariantCode(octi::GAME_MODE_4, 3, false, false, true).c_str());
+    STRCMP_EQUAL("4P2_SP",
+                 octi::octiVariantCode(octi::GAME_MODE_4, 3, true, false, true).c_str());
+    STRCMP_EQUAL("4P2_ED",
+                 octi::octiVariantCode(octi::GAME_MODE_4, 3, false, true, true).c_str());
+    STRCMP_EQUAL("4P2_SPED",
+                 octi::octiVariantCode(octi::GAME_MODE_4, octi::GAME_BASES_3, true, true, true).c_str());
+
+    // Default 4-arg calls remain 4P*
+    STRCMP_EQUAL("4P",
+                 octi::octiVariantCode(octi::GAME_MODE_4, 3, false, false).c_str());
+    STRCMP_EQUAL("4P_SPED",
+                 octi::octiVariantCode(octi::GAME_MODE_4, octi::GAME_BASES_3, true, true).c_str());
+
+    // parseOctiVariantCode 6-arg (reference & pointer) and 5-arg overloads
+    {
+        octi::OctiGameMode m = octi::GAME_MODE_2;
+        int b = 1;
+        bool sp = false;
+        bool ed = false;
+        bool tp = false;
+        CHECK_TRUE(octi::parseOctiVariantCode("4p2_sped", m, b, sp, ed, tp));
+        CHECK_EQUAL(octi::GAME_MODE_4, m);
+        CHECK_EQUAL(3, b);
+        CHECK_TRUE(sp);
+        CHECK_TRUE(ed);
+        CHECK_TRUE(tp);
+
+        octi::OctiGameBases be = octi::GAME_BASES_1;
+        bool tpPtr = false;
+        CHECK_TRUE(octi::parseOctiVariantCode("4P2_SP", m, be, sp, ed, &tpPtr));
+        CHECK_EQUAL(octi::GAME_MODE_4, m);
+        CHECK_EQUAL(octi::GAME_BASES_3, be);
+        CHECK_TRUE(sp);
+        CHECK_FALSE(ed);
+        CHECK_TRUE(tpPtr);
+
+        CHECK_TRUE(octi::parseOctiVariantCode("4P_ED", m, b, sp, ed, &tpPtr));
+        CHECK_EQUAL(octi::GAME_MODE_4, m);
+        CHECK_FALSE(sp);
+        CHECK_TRUE(ed);
+        CHECK_FALSE(tpPtr);
+
+        // 5-arg legacy overload still parses 4P2* into GAME_MODE_4
+        CHECK_TRUE(octi::parseOctiVariantCode("4P2_ED", m, b, sp, ed));
+        CHECK_EQUAL(octi::GAME_MODE_4, m);
+        CHECK_EQUAL(3, b);
+        CHECK_FALSE(sp);
+        CHECK_TRUE(ed);
+    }
+
+    // octiVariantCodeFromModeStr preserves SP/ED modifiers when modeStr == "4P2"
+    STRCMP_EQUAL("4P2",
+                 octi::octiVariantCodeFromModeStr("4P2", 3, false, false).c_str());
+    STRCMP_EQUAL("4P2_SP",
+                 octi::octiVariantCodeFromModeStr("4P2", 3, true, false).c_str());
+    STRCMP_EQUAL("4P2_ED",
+                 octi::octiVariantCodeFromModeStr("4P2", 3, false, true).c_str());
+    STRCMP_EQUAL("4P2_SPED",
+                 octi::octiVariantCodeFromModeStr("4p2", 3, true, true).c_str());
+    STRCMP_EQUAL("4P2_SP",
+                 octi::octiVariantCodeFromModeStr("4P2_SP", 3, false, false).c_str());
+    STRCMP_EQUAL("4P2_ED",
+                 octi::octiVariantCodeFromModeStr("4P", 3, false, true, true).c_str());
+    STRCMP_EQUAL("4P_ED",
+                 octi::octiVariantCodeFromModeStr("4P", 3, false, true, false).c_str());
+
+    // canonicalRatingLadder partitioning
+    STRCMP_EQUAL("4P2", octi::canonicalRatingLadder("4P2").c_str());
+    STRCMP_EQUAL("4P2_SPED", octi::canonicalRatingLadder("  4p2_sped \n").c_str());
+    STRCMP_EQUAL("4P", octi::canonicalRatingLadder("4P").c_str());
+    STRCMP_EQUAL("4P", octi::canonicalRatingLadder("4").c_str());
+    STRCMP_EQUAL("2P_3B", octi::canonicalRatingLadder("2P").c_str());
+    STRCMP_EQUAL("OVERALL", octi::canonicalRatingLadder(" overall ").c_str());
+    STRCMP_EQUAL("", octi::canonicalRatingLadder("4P3").c_str());
+
+    const bool rcPassed = rc::check(
+        "All 17 variant codes round-trip across octiVariantCode, parseOctiVariantCode, and canonicalRatingLadder",
+        []() {
+            const int modePick = *rc::gen::inRange(0, 3);
+            const octi::OctiGameMode mode =
+                (modePick == 0) ? octi::GAME_MODE_2
+                : (modePick == 1) ? octi::GAME_MODE_4
+                                  : octi::GAME_MODE_OFK;
+            const int rawBases = *rc::gen::element(1, 3);
+            const bool rawSp = *rc::gen::arbitrary<bool>();
+            const bool rawEd = *rc::gen::arbitrary<bool>();
+            const bool rawTp = *rc::gen::arbitrary<bool>();
+
+            const std::string code =
+                octi::octiVariantCode(mode, rawBases, rawSp, rawEd, rawTp);
+            std::string noisy = code;
+            for (std::size_t i = 0; i < noisy.size(); ++i) {
+                if ((i % 2u) == 1u && noisy[i] >= 'A' && noisy[i] <= 'Z') {
+                    noisy[i] = static_cast<char>(noisy[i] - 'A' + 'a');
+                }
+            }
+
+            octi::OctiGameMode pm = octi::GAME_MODE_UNDEF;
+            int pb = 0;
+            bool psp = false;
+            bool ped = false;
+            bool ptp = false;
+            RC_ASSERT(octi::parseOctiVariantCode(noisy, pm, pb, psp, ped, ptp));
+            RC_ASSERT(pm == mode);
+
+            const bool expTp = (mode == octi::GAME_MODE_4) && rawTp;
+            const int expBases = (mode == octi::GAME_MODE_OFK) ? 1
+                               : (mode == octi::GAME_MODE_4)   ? 3
+                                                               : rawBases;
+            const bool expSp = (mode == octi::GAME_MODE_OFK) ? false : rawSp;
+            const bool expEd = (mode == octi::GAME_MODE_OFK) ? false : rawEd;
+
+            RC_ASSERT(pb == expBases);
+            RC_ASSERT(psp == expSp);
+            RC_ASSERT(ped == expEd);
+            RC_ASSERT(ptp == expTp);
+            RC_ASSERT(octi::canonicalRatingLadder(" " + noisy + " ") == code);
+
+            if (mode == octi::GAME_MODE_4) {
+                const std::string fromModeStr = octi::octiVariantCodeFromModeStr(
+                    expTp ? "4P2" : "4P", 3, expSp, expEd);
+                RC_ASSERT(fromModeStr == code);
+            }
+        });
+    CHECK_TRUE(rcPassed);
+}
+
+TEST(OctiFourPlayerTwoPrincipalModeTest, BoardAndGamePrincipalsCanonicalIdAndJsonV3Serialization)
+{
+    IGNORE_ALL_LEAKS_IN_TEST();
+    using Json = nlohmann::json;
+
+    // 1. Non-4P modes normalize twoPrincipals to false while keeping principals == 2
+    {
+        octi::OctiBoard b2(octi::GAME_MODE_2, false, false, octi::GAME_BASES_3, true);
+        CHECK_EQUAL(octi::GAME_MODE_2, b2.getGameMode());
+        CHECK_EQUAL(2, b2.getNumPlayers());
+        CHECK_FALSE(b2.isTwoPrincipals());
+        CHECK_EQUAL(2, b2.getPrincipals());
+        CHECK_FALSE(b2.getGame()->isTwoPrincipals());
+        CHECK_EQUAL(2, b2.getGame()->getPrincipals());
+
+        octi::OctiBoard bofk(octi::GAME_MODE_OFK, false, false, octi::GAME_BASES_1, true);
+        CHECK_FALSE(bofk.isTwoPrincipals());
+        CHECK_EQUAL(2, bofk.getPrincipals());
+    }
+
+    // 2. 4P vs 4P2 board properties, canonical ID separation, and JSON v3.0 schema
+    octi::OctiBoard b4p(octi::GAME_MODE_4, true, false, octi::GAME_BASES_3, false);
+    octi::OctiBoard b4p2(octi::GAME_MODE_4, true, false, octi::GAME_BASES_3, true);
+
+    CHECK_EQUAL(octi::GAME_MODE_4, b4p.getGameMode());
+    CHECK_EQUAL(octi::GAME_MODE_4, b4p2.getGameMode());
+    CHECK_EQUAL(4, b4p.getNumPlayers());
+    CHECK_EQUAL(4, b4p2.getNumPlayers());
+    CHECK_FALSE(b4p.isTwoPrincipals());
+    CHECK_EQUAL(4, b4p.getPrincipals());
+    CHECK_TRUE(b4p2.isTwoPrincipals());
+    CHECK_EQUAL(2, b4p2.getPrincipals());
+    CHECK_FALSE(b4p.getGame()->isTwoPrincipals());
+    CHECK_EQUAL(4, b4p.getGame()->getPrincipals());
+    CHECK_TRUE(b4p2.getGame()->isTwoPrincipals());
+    CHECK_EQUAL(2, b4p2.getGame()->getPrincipals());
+
+    b4p.getGame()->start(octi::PLAYER_A);
+    b4p2.getGame()->start(octi::PLAYER_A);
+
+    for (const char *mv : { "33+a!", "37+e", "77+e!", "73+a" }) {
+        b4p.getGame()->move(mv);
+        b4p2.getGame()->move(mv);
+    }
+
+    // Identical board physics & OCTI-FEN token "4", strictly distinct canonical IDs
+    STRCMP_EQUAL(b4p.toPositionString().c_str(), b4p2.toPositionString().c_str());
+    CHECK_TRUE(b4p2.toPositionString().rfind("4:", 0) == 0);
+    const std::string id4p = b4p.computeCanonicalGameId();
+    const std::string id4p2 = b4p2.computeCanonicalGameId();
+    CHECK_EQUAL(64u, id4p.size());
+    CHECK_EQUAL(64u, id4p2.size());
+    CHECK_TRUE(id4p != id4p2);
+
+    // fromPositionString on an existing 4P2 board preserves twoPrincipals
+    {
+        octi::OctiBoard fenBoard(octi::GAME_MODE_4, false, false, octi::GAME_BASES_3, true);
+        fenBoard.fromPositionString(b4p2.toPositionString());
+        CHECK_TRUE(fenBoard.isTwoPrincipals());
+        CHECK_EQUAL(2, fenBoard.getPrincipals());
+        CHECK_TRUE(fenBoard.getGame()->isTwoPrincipals());
+    }
+
+    // Default serializeJson(): 4P2 emits mode="4P2", principals=2, and 2-entry players[]
+    const std::string json4p2 = b4p2.serializeJson();
+    const Json parsed4p2 = Json::parse(json4p2);
+    STRCMP_EQUAL("4P2", parsed4p2["mode"].get<std::string>().c_str());
+    CHECK_EQUAL(2, parsed4p2["principals"].get<int>());
+    STRCMP_EQUAL(id4p2.c_str(), parsed4p2["gameId"].get<std::string>().c_str());
+    CHECK_TRUE(parsed4p2["players"].is_array());
+    CHECK_EQUAL(2u, parsed4p2["players"].size());
+    CHECK_EQUAL(1, parsed4p2["players"][0]["seat"].get<int>());
+    STRCMP_EQUAL("A", parsed4p2["players"][0]["player"].get<std::string>().c_str());
+    CHECK_EQUAL(2, parsed4p2["players"][1]["seat"].get<int>());
+    STRCMP_EQUAL("B", parsed4p2["players"][1]["player"].get<std::string>().c_str());
+
+    // 4P emits mode="4P", principals=4, and 4-entry players[]
+    const Json parsed4p = Json::parse(b4p.serializeJson());
+    STRCMP_EQUAL("4P", parsed4p["mode"].get<std::string>().c_str());
+    CHECK_EQUAL(4, parsed4p["principals"].get<int>());
+    CHECK_EQUAL(4u, parsed4p["players"].size());
+
+    // Round-trip deserializeGame() on 4P2 transcript
+    {
+        octi::OctiBoard replay;
+        replay.deserializeGame(json4p2);
+        CHECK_EQUAL(octi::GAME_MODE_4, replay.getGameMode());
+        CHECK_EQUAL(4, replay.getNumPlayers());
+        CHECK_TRUE(replay.isTwoPrincipals());
+        CHECK_EQUAL(2, replay.getPrincipals());
+        CHECK_TRUE(replay.getGame()->isTwoPrincipals());
+        CHECK_EQUAL(2, replay.getGame()->getPrincipals());
+        CHECK_EQUAL(4, replay.getGame()->getNumMoves());
+        CHECK_EQUAL(2u, replay.getGame()->getGameMetadata().players.size());
+        STRCMP_EQUAL(id4p2.c_str(), replay.computeCanonicalGameId().c_str());
+        STRCMP_EQUAL(b4p2.toPositionString().c_str(), replay.toPositionString().c_str());
+    }
+
+    // Alternate form: mode="4P" with principals=2 -> twoPrincipals=true
+    {
+        Json alt = parsed4p2;
+        alt["mode"] = "4P";
+        alt["principals"] = 2;
+        octi::OctiBoard replayAlt;
+        replayAlt.deserializeGame(alt.dump());
+        CHECK_TRUE(replayAlt.isTwoPrincipals());
+        CHECK_EQUAL(2, replayAlt.getPrincipals());
+        STRCMP_EQUAL(id4p2.c_str(), replayAlt.computeCanonicalGameId().c_str());
+    }
+
+    // Legacy 4P form without principals -> twoPrincipals=false
+    {
+        Json leg = parsed4p;
+        leg.erase("principals");
+        octi::OctiBoard replayLeg;
+        replayLeg.deserializeGame(leg.dump());
+        CHECK_FALSE(replayLeg.isTwoPrincipals());
+        CHECK_EQUAL(4, replayLeg.getPrincipals());
+        STRCMP_EQUAL(id4p.c_str(), replayLeg.computeCanonicalGameId().c_str());
+    }
+
+    // Backward-compatible 4-entry players[] tolerance on mode="4P2"
+    {
+        Json fourEntry4p2 = parsed4p2;
+        fourEntry4p2["players"] = parsed4p["players"];
+        octi::OctiBoard replay4Ent;
+        replay4Ent.deserializeGame(fourEntry4p2.dump());
+        CHECK_TRUE(replay4Ent.isTwoPrincipals());
+        CHECK_EQUAL(2, replay4Ent.getPrincipals());
+        CHECK_EQUAL(4u, replay4Ent.getGame()->getGameMetadata().players.size());
+    }
+
+    // Contradictory or non-integer principals rejected
+    {
+        Json bad1 = parsed4p2;
+        bad1["mode"] = "4P2";
+        bad1["principals"] = 4;
+        octi::OctiBoard rb;
+        CHECK_THROWS(octi::IllegalMoveSyntaxException, rb.deserializeGame(bad1.dump()));
+
+        Json bad2 = parsed4p2;
+        bad2["principals"] = true;
+        CHECK_THROWS(octi::IllegalMoveSyntaxException, rb.deserializeGame(bad2.dump()));
+    }
+
+    // RapidCheck property: random 4P vs 4P2 trajectories keep identical FEN, distinct canonical IDs, and lossless JSON round-trips
+    const bool rcTranscriptPassed = rc::check(
+        "4P vs 4P2 trajectories maintain identical FEN, distinct canonical IDs, and lossless JSON v3.0 round-trip",
+        []() {
+            const bool sp = *rc::gen::arbitrary<bool>();
+            const bool ed = *rc::gen::arbitrary<bool>();
+            const int targetPlies = *rc::gen::inRange(0, 7);
+
+            octi::OctiBoard g4(octi::GAME_MODE_4, sp, ed, octi::GAME_BASES_3, false);
+            octi::OctiBoard g4p2(octi::GAME_MODE_4, sp, ed, octi::GAME_BASES_3, true);
+            g4.getGame()->start(octi::PLAYER_A);
+            g4p2.getGame()->start(octi::PLAYER_A);
+
+            for (int ply = 0; ply < targetPlies && !g4.getGame()->isGameOver(); ++ply) {
+                const std::vector<octi::OctiMove> moves4 = g4.getGame()->generateLegalMoves();
+                const std::vector<octi::OctiMove> moves4p2 = g4p2.getGame()->generateLegalMoves();
+                RC_ASSERT(moves4.size() == moves4p2.size());
+                if (moves4.empty()) {
+                    break;
+                }
+                const std::size_t pick =
+                    *rc::gen::inRange<std::size_t>(0, moves4.size());
+                g4.getGame()->move(moves4[pick]);
+                g4p2.getGame()->move(moves4p2[pick]);
+            }
+
+            RC_ASSERT(g4.toPositionString() == g4p2.toPositionString());
+            RC_ASSERT(g4.computeCanonicalGameId() != g4p2.computeCanonicalGameId());
+
+            octi::OctiBoard restored;
+            restored.deserializeGame(g4p2.serializeJson());
+            RC_ASSERT(restored.isTwoPrincipals());
+            RC_ASSERT(restored.getPrincipals() == 2);
+            RC_ASSERT(restored.getNumPlayers() == 4);
+            RC_ASSERT(restored.toPositionString() == g4p2.toPositionString());
+            RC_ASSERT(restored.computeCanonicalGameId() == g4p2.computeCanonicalGameId());
+            RC_ASSERT(restored.getGame()->getGameMetadata().players.size() == 2u);
+        });
+    CHECK_TRUE(rcTranscriptPassed);
+}
+
+TEST(OctiFourPlayerTwoPrincipalModeTest, NetworkClient4P2ParsingAndEmission)
+{
+    IGNORE_ALL_LEAKS_IN_TEST();
+    using Json = nlohmann::json;
+
+    // 1. parseTableSummary & parseGameView for 4P2*
+    {
+        const octi::TableSummaryInfo ts = octi::OctiNetworkClient::parseTableSummary(
+            R"({"room_id":"r-4p2","mode":"4P2","bases":3,"super_prongs":true,"edgeless":false,"seats_total":2})");
+        CHECK_TRUE(ts.twoPrincipals);
+        CHECK_EQUAL(2, ts.principals);
+        STRCMP_EQUAL("4P2_SP", ts.variant.c_str());
+        STRCMP_EQUAL("4P2_SP", ts.variantCode().c_str());
+        CHECK_EQUAL(60, ts.noProgressDraw);
+        CHECK_EQUAL(2, ts.seatsTotal);
+
+        const octi::GameViewData gv = octi::OctiNetworkClient::parseGameView(
+            R"({"room_id":"r-4p2","mode":"4P2","principals":2,"bases":3,"super_prongs":false,"edgeless":true,"phase":"IN_PROGRESS","viewer_seat":1,"turn_seat":1,"board_turn":"C","board_turn_seat":3})");
+        CHECK_TRUE(gv.twoPrincipals);
+        CHECK_EQUAL(2, gv.principals);
+        STRCMP_EQUAL("4P2_ED", gv.variant.c_str());
+        STRCMP_EQUAL("4P2_ED", gv.variantCode().c_str());
+        CHECK_EQUAL(60, gv.noProgressDraw);
+        CHECK_EQUAL(1, gv.turnSeat);
+        STRCMP_EQUAL("C", gv.boardTurn.c_str());
+        CHECK_EQUAL(3, gv.boardTurnSeat);
+
+        // FEN turn derivation when board_turn is omitted
+        const octi::GameViewData gvFen = octi::OctiNetworkClient::parseGameView(
+            R"({"room_id":"r-4p2-fen","mode":"4P","principals":2,"phase":"IN_PROGRESS","turn_seat":2,"fen":"4:3:0:0:P:D:-:0:3,0,12,0:3,0,12,0:3,0,12,0:3,0,12,0:A33,B37,C77,D73"})");
+        CHECK_TRUE(gvFen.twoPrincipals);
+        CHECK_EQUAL(2, gvFen.principals);
+        STRCMP_EQUAL("4P2", gvFen.variantCode().c_str());
+        CHECK_EQUAL(2, gvFen.turnSeat);
+        STRCMP_EQUAL("D", gvFen.boardTurn.c_str());
+        CHECK_EQUAL(4, gvFen.boardTurnSeat);
+
+        // GameEventData parsing
+        const octi::GameEventData ev = octi::OctiNetworkClient::parseGameEvent(
+            R"({"seq":12,"type":"MOVE","mode":"4P2","principals":2,"seat":1,"turn_seat":2,"board_turn":"D","ply":3,"move":"77+e","clock_ms":595000,"elapsed_ms":2100})");
+        CHECK_EQUAL(12, ev.seq);
+        STRCMP_EQUAL("MOVE", ev.type.c_str());
+        CHECK_TRUE(ev.twoPrincipals);
+        CHECK_EQUAL(2, ev.principals);
+        CHECK_EQUAL(1, ev.seat);
+        CHECK_EQUAL(2, ev.turnSeat);
+        STRCMP_EQUAL("D", ev.boardTurn.c_str());
+        CHECK_EQUAL(4, ev.boardTurnSeat);
+        CHECK_EQUAL(3, ev.ply);
+        STRCMP_EQUAL("77+e", ev.move.c_str());
+        CHECK_EQUAL(595000, ev.clockMs);
+        CHECK_EQUAL(2100, ev.elapsedMs);
+    }
+
+    // 2. Loopback HTTP verification for createTable, enqueueMatchmaking, fetchMyProfile, listArchivedGames
+    std::mutex mtx;
+    std::vector<Json> createBodies;
+    std::vector<Json> mmBodies;
+    std::vector<std::string> archiveQueries;
+
+    httplib::Server srv;
+    srv.Post("/api/v1/tables", [&](const httplib::Request &req, httplib::Response &res) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            createBodies.push_back(Json::parse(req.body));
+        }
+        res.status = 201;
+        res.set_content(R"({"ok":true,"room_id":"r-4p2-new","seat":1})", "application/json");
+    });
+    srv.Post("/api/v1/matchmaking/enqueue", [&](const httplib::Request &req, httplib::Response &res) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            mmBodies.push_back(Json::parse(req.body));
+        }
+        res.status = 200;
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+    srv.Get("/api/v1/profile/me", [](const httplib::Request &, httplib::Response &res) {
+        res.status = 200;
+        res.set_content(
+            R"({"uuid":"u-1","handle":"alice","elo_4p":1280,"elo_4p2":1415,"arena_elo_4p2":1490,"ratings":{"4P2":{"elo":1415,"games":6,"wins":4,"losses":2,"draws":0},"4P2_SP":{"elo":1320,"games":2,"wins":2,"losses":0,"draws":0}},"arena_ratings":{"4P2":{"elo":1490,"games":8,"wins":6,"losses":2,"draws":0}}})",
+            "application/json");
+    });
+    srv.Get("/api/v1/archive/games", [&](const httplib::Request &req, httplib::Response &res) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            std::string q;
+            if (req.has_param("mode")) q += "mode=" + req.get_param_value("mode");
+            if (req.has_param("variant")) {
+                if (!q.empty()) q += "&";
+                q += "variant=" + req.get_param_value("variant");
+            }
+            archiveQueries.push_back(q);
+        }
+        res.status = 200;
+        res.set_content(
+            R"({"total":1,"limit":20,"offset":0,"games":[{"game_id":"g-4p2-1","mode":"4P2","principals":2,"bases":3,"super_prongs":true,"edgeless":false,"players":[{"seat":1,"handle":"alice"},{"seat":2,"handle":"bob"}],"result":"P1_WIN","winner_seat":1,"termination":"BASE_OCCUPATION","ply_count":24}]})",
+            "application/json");
+    });
+
+    const int port = srv.bind_to_any_port("127.0.0.1");
+    CHECK_TRUE(port > 0);
+    std::thread srvThread([&srv]() { srv.listen_after_bind(); });
+
+    std::unique_ptr<octi::OctiNetworkClient> client =
+        octi::OctiNetworkClient::createForLoopbackTest(port);
+
+    octi::CreateTableRequest ct1;
+    ct1.mode = "4P";
+    ct1.twoPrincipals = true;
+    ct1.superProngs = true;
+    CHECK_EQUAL(std::string("4P2_SP"), ct1.variantCode());
+    CHECK_TRUE(client->createTable(ct1).ok);
+
+    octi::CreateTableRequest ct2;
+    ct2.variant = "4P2_ED";
+    CHECK_EQUAL(std::string("4P2_ED"), ct2.variantCode());
+    CHECK_TRUE(client->createTable(ct2).ok);
+
+    octi::MatchmakingRequest mm1;
+    mm1.mode = "4P";
+    mm1.twoPrincipals = true;
+    mm1.edgeless = true;
+    CHECK_EQUAL(std::string("4P2_ED"), mm1.variantCode());
+    CHECK_TRUE(client->enqueueMatchmaking(mm1).ok);
+
+    octi::MatchmakingRequest mm2;
+    mm2.variant = "4P2_SPED";
+    CHECK_EQUAL(std::string("4P2_SPED"), mm2.variantCode());
+    CHECK_TRUE(client->enqueueMatchmaking(mm2).ok);
+
+    const auto profRes = client->fetchMyProfile();
+    CHECK_TRUE(profRes.ok);
+    CHECK_EQUAL(1280, profRes.data.elo4p);
+    CHECK_EQUAL(1415, profRes.data.elo4p2);
+    CHECK_EQUAL(1490, profRes.data.arenaElo4p2);
+    CHECK_EQUAL(1415, octi::ladderStatsFor(profRes.data.ratings, "4P2").elo);
+    CHECK_EQUAL(1320, octi::ladderStatsFor(profRes.data.ratings, "4P2_SP").elo);
+    CHECK_EQUAL(1490, octi::ladderStatsFor(profRes.data.arenaRatings, "4P2").elo);
+
+    const auto archVarRes = client->listArchivedGames("4P2_SP");
+    CHECK_TRUE(archVarRes.ok);
+    CHECK_EQUAL(1u, archVarRes.data.games.size());
+    CHECK_TRUE(archVarRes.data.games[0].twoPrincipals);
+    STRCMP_EQUAL("4P2_SP", archVarRes.data.games[0].variantCode().c_str());
+
+    const auto archAllRes = client->listArchivedGames("4P2_ALL");
+    CHECK_TRUE(archAllRes.ok);
+
+    srv.stop();
+    if (srvThread.joinable()) {
+        srvThread.join();
+    }
+
+    CHECK_EQUAL(2u, createBodies.size());
+    STRCMP_EQUAL("4P2", createBodies[0]["mode"].get<std::string>().c_str());
+    CHECK_EQUAL(2, createBodies[0]["principals"].get<int>());
+    CHECK_TRUE(createBodies[0]["super_prongs"].get<bool>());
+    STRCMP_EQUAL("4P2", createBodies[1]["mode"].get<std::string>().c_str());
+    CHECK_EQUAL(2, createBodies[1]["principals"].get<int>());
+    STRCMP_EQUAL("4P2_ED", createBodies[1]["variant"].get<std::string>().c_str());
+    CHECK_TRUE(createBodies[1]["edgeless"].get<bool>());
+
+    CHECK_EQUAL(2u, mmBodies.size());
+    STRCMP_EQUAL("4P2", mmBodies[0]["mode"].get<std::string>().c_str());
+    CHECK_EQUAL(2, mmBodies[0]["principals"].get<int>());
+    CHECK_TRUE(mmBodies[0]["edgeless"].get<bool>());
+    STRCMP_EQUAL("4P2", mmBodies[1]["mode"].get<std::string>().c_str());
+    CHECK_EQUAL(2, mmBodies[1]["principals"].get<int>());
+    STRCMP_EQUAL("4P2_SPED", mmBodies[1]["variant"].get<std::string>().c_str());
+    CHECK_TRUE(mmBodies[1]["super_prongs"].get<bool>());
+    CHECK_TRUE(mmBodies[1]["edgeless"].get<bool>());
+
+    CHECK_EQUAL(2u, archiveQueries.size());
+    STRCMP_EQUAL("variant=4P2_SP", archiveQueries[0].c_str());
+    STRCMP_EQUAL("mode=4P2", archiveQueries[1].c_str());
+}
+
+TEST(OctiFourPlayerTwoPrincipalModeTest, BotEngine4P2MoveGenerationAcrossAllTurnsAndVariants)
+{
+    octi::OctiBotEngine bot(octi::BotDifficulty::CASUAL, 0x4B22026ULL);
+    octi::BotTuningProfile prof = bot.tuningProfile();
+    prof.useOpeningBook = false;
+    prof.rootScoreJitter = 0;
+    prof.lazySmpThreads = 1;
+    prof.maxSearchDepth = 2;
+    prof.timeBudgetMs = 200;
+    bot.setTuningProfile(prof);
+
+    for (bool sp : { false, true }) {
+        for (bool ed : { false, true }) {
+            octi::OctiBoard b4p2(octi::GAME_MODE_4, sp, ed, octi::GAME_BASES_3, true);
+            b4p2.getGame()->start(octi::PLAYER_A);
+
+            // Opening book probe works on 4P2 identically to 4P
+            octi::OctiBotEngine bookBot(octi::BotDifficulty::MASTER, 0x5EEDULL);
+            std::string bookMv;
+            CHECK_TRUE(bookBot.probeOpeningBook(b4p2, bookMv));
+            CHECK_FALSE(bookMv.empty());
+
+            // Search-generated moves work across all 4 board turns A -> B -> C -> D
+            const octi::OctiPlayer expectedOrder[4] = {
+                octi::PLAYER_A, octi::PLAYER_B, octi::PLAYER_C, octi::PLAYER_D
+            };
+            for (int i = 0; i < 4; ++i) {
+                CHECK_EQUAL(expectedOrder[i], b4p2.getGame()->getTurn());
+                octi::BotSearchStats st;
+                const std::string mv = bot.chooseMove(b4p2, &st);
+                CHECK_FALSE(mv.empty());
+                CHECK_TRUE(st.nodesVisited > 0ULL);
+                b4p2.getGame()->move(mv);
+                CHECK_TRUE(b4p2.isTwoPrincipals());
+                CHECK_EQUAL(2, b4p2.getPrincipals());
+            }
+            CHECK_EQUAL(octi::PLAYER_A, b4p2.getGame()->getTurn());
+        }
+    }
+}
+
+TEST(OctiFourPlayerTwoPrincipalModeTest, Rulebook17VariantsAnd18LaddersAcrossAll16Locales)
+{
+    const std::string enHtml = octi::buildDesktopRulebookHtml(false, "en");
+    CHECK_TRUE(enHtml.find("17-Variant") != std::string::npos);
+    CHECK_TRUE(enHtml.find("18 independent ladders") != std::string::npos);
+    CHECK_TRUE(enHtml.find("13-Variant") == std::string::npos);
+    CHECK_TRUE(enHtml.find("14 independent ladders") == std::string::npos);
+
+    for (const std::string &lang : octi::rulebookSupportedLanguages()) {
+        const std::string html = octi::buildDesktopRulebookHtml(false, lang);
+        for (const char *code : { "4P2", "4P2_SP", "4P2_ED", "4P2_SPED" }) {
+            CHECK_TRUE_TEXT(html.find(code) != std::string::npos,
+                            (lang + " missing " + code).c_str());
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     MemoryLeakWarningPlugin::turnOffNewDeleteOverloads();

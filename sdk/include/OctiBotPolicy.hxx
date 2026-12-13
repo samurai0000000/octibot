@@ -92,7 +92,7 @@ public:
 private:
     mutable std::mutex _mutex;
     std::string _tableBehavior = "auto";
-    std::set<std::string> _acceptModes = {"2P", "4P", "OFK"};
+    std::set<std::string> _acceptModes = {"2P", "4P", "4P2", "OFK"};
     std::string _acceptBases = "any";
     std::string _acceptSuperProngs = "any";
     std::string _acceptEdgeless = "any";

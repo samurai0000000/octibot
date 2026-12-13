@@ -63,12 +63,14 @@ OctiGame::OctiGame(OctiBoard *board,
                    OctiGameMode mode,
                    bool useSuperProngs,
                    bool useEdgelessBoard,
-                   OctiGameBases bases)
+                   OctiGameBases bases,
+                   bool twoPrincipals)
     : _board(board)
     , _mode(mode)
     , _bases(mode == GAME_MODE_OFK ? GAME_BASES_1 : bases)
     , _useSuperProngs(mode == GAME_MODE_OFK ? false : useSuperProngs)
     , _useEdgelessBoard(mode == GAME_MODE_OFK ? false : useEdgelessBoard)
+    , _twoPrincipals(mode == GAME_MODE_4 ? twoPrincipals : false)
     , _gameStarted(false)
     , _gameOver(false)
     , _gameResigned(false)
@@ -4313,7 +4315,7 @@ std::string OctiGame::computeCanonicalGameId() const
     std::ostringstream ss;
     ss << "mode=";
     if (_mode == GAME_MODE_2) ss << "2P";
-    else if (_mode == GAME_MODE_4) ss << "4P";
+    else if (_mode == GAME_MODE_4) ss << (_twoPrincipals ? "4P2" : "4P");
     else ss << "OFK";
     ss << ";bases=" << static_cast<int>(_bases);
     ss << ";superProngs=" << (_useSuperProngs ? "1" : "0");
@@ -4384,7 +4386,8 @@ std::string OctiGame::serializeJson(const OctiGameMetadata &meta) const
     if (_mode == GAME_MODE_2) {
         root["mode"] = "2P";
     } else if (_mode == GAME_MODE_4) {
-        root["mode"] = "4P";
+        root["mode"] = _twoPrincipals ? "4P2" : "4P";
+        root["principals"] = _twoPrincipals ? 2 : 4;
     } else {
         root["mode"] = "OFK";
     }
@@ -4528,7 +4531,7 @@ std::string OctiGame::serializeJson(const OctiGameMetadata &meta) const
     nlohmann::json playersArr = nlohmann::json::array();
     std::vector<OctiPlayerMetadata> players = meta.players;
     if (players.empty()) {
-        int count = (_mode == GAME_MODE_4) ? 4 : 2;
+        int count = (_mode == GAME_MODE_4 && !_twoPrincipals) ? 4 : 2;
         for (int i = 0; i < count; ++i) {
             OctiPlayerMetadata p;
             p.seat = i + 1;

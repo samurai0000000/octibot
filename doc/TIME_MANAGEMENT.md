@@ -2,7 +2,7 @@
 
 Copyright (C) 2026, Charles Chiou
 
-This guide explains how the `octibot` SDK paces search budgets across untimed games, timed sudden-death games (`15m+0s`, `5m+0s`), Fischer-increment games (`3m+20s`, `5m+3s`), and all **13 OCTI game variants** (`2P_3B*`, `2P_1B*`, `4P*`, and `OFK`).
+This guide explains how the `octibot` SDK paces search budgets across untimed games, timed sudden-death games (`15m+0s`, `5m+0s`), Fischer-increment games (`3m+20s`, `5m+3s`), and all **17 OCTI game variants** (`2P_3B*`, `2P_1B*`, `4P*`, `4P2*`, and `OFK`).
 
 ---
 
@@ -27,7 +27,7 @@ Define these keys at **global scope** in `octibot.conf` so all slim `[profile]` 
 | Key | Default | Range / Type | Description |
 | :--- | :---: | :---: | :--- |
 | `timed_auto_pace` | `true` | `bool` | When `true`, timed moves scale dynamically up to `effectiveTimedTimeBudgetMaxMs(policy, game)`. When `false`, the soft upper cap stays at the profile's `time_budget_ms` (hard safety ceiling still protects against flagging). |
-| `timed_variant_aware` | `true` | `bool` | When `true`, proportionally scales opening ply cutoffs, opening taper %, and midgame/endgame horizons across all 13 OCTI variants from the global `2P_3B` baseline. When `false`, applies literal global keys to every variant. |
+| `timed_variant_aware` | `true` | `bool` | When `true`, proportionally scales opening ply cutoffs, opening taper %, and midgame/endgame horizons across all 17 OCTI variants from the global `2P_3B` baseline. When `false`, applies literal global keys to every variant. |
 | `timed_soft_stop` | `true` | `bool` | Enables iterative-deepening soft-stop (skipping doomed `d + 1` passes) and stable-PV easy-move early exits during timed games (inactive in untimed games and in max-effort timed games; resolved per game by `effectiveTimedSoftStop(policy, game)`). |
 | `timed_max_effort_mode` | `auto` | `auto` \| `always` \| `never` | Selects max-effort timed games (Section 2.1): `auto` = official tournament rooms (`game.isTournamentRoom`) **or** bot-to-bot games (`isBotToBotGame(game)`), `always` = every timed game, `never` = no game. Max-effort games use `tournament_timed_time_budget_max_ms` and skip `timed_soft_stop`. Parsing trims whitespace and ignores case; invalid values in `octibot.conf` fall back to `auto`, and invalid runtime updates are rejected. |
 | `timed_time_budget_min_ms` | `250` | `int` (`>= 10` ms) | Minimum soft move budget (unless the hard safety ceiling forces a smaller emergency budget). |
@@ -123,7 +123,7 @@ For any timed move:
 
 ---
 
-## 4. Proportional 13-Variant Pacing Matrix (`resolveVariantTimedClockParams`)
+## 4. Proportional 17-Variant Pacing Matrix (`resolveVariantTimedClockParams`)
 
 When `timed_variant_aware = true` (default), the global keys act as the **`2P_3B`** baseline and every other variant scales proportionally in **raw `currentPly`** via `resolveVariantTimedClockParams()` (with round-to-nearest integer math, a `>= 1` floor for any positive configured baseline, `0` preserved when `timed_opening_taper_max_ply = 0`, and `endMinPly >= openingMaxPly` guaranteed when `baseEnd > baseOpen`):
 
@@ -131,11 +131,12 @@ When `timed_variant_aware = true` (default), the global keys act as the **`2P_3B
   - **`2P_3B*`**: `1:1` (baseline)
   - **`2P_1B*`**: `openingMaxPly * 8/12`, `openingPct * 55/50`, `midHorizon * 20/24`, `endMinPly * 40/64`, `endHorizon * 14/16`
   - **`4P*`**: `openingMaxPly * 16/12`, `openingPct * 60/50`, `midHorizon * 22/24`, `endMinPly * 96/64`, `endHorizon * 16/16` (scaled directly in raw plies, where 4 plies = 1 full round)
+  - **`4P2*`**: `openingMaxPly * 16/12`, `openingPct * 60/50`, `midHorizon * 44/24`, `endMinPly * 96/64`, `endHorizon * 32/16` (`4P` ply cutoffs with `2x` move horizons because 1 shared principal clock funds 2 moves per 4-ply round)
   - **`OFK`**: `openingMaxPly * 4/12`, `openingPct * 75/50`, `midHorizon * 14/24`, `endMinPly * 20/64`, `endHorizon * 10/16`
 - **SuperProng (`SP`) / Edgeless (`ED`) Tactical Modifier** (non-`OFK` variants with `superProngs || edgeless`):
   - Shortens opening ramp (`openingMaxPly = max(1, round(openingMaxPly * 3/4))` when `openingMaxPly > 0`) and lifts starting `openingPct` by `+15` (capped at `max(90, basePct)`) because long-range jumps and wrap-around threats appear earlier.
 
-With default globals (`20`, `25%`, `24`, `64`, `16`, `no_inc_scale = 135%`), the effective table across all 13 variants is:
+With default globals (`20`, `25%`, `24`, `64`, `16`, `no_inc_scale = 135%`), the effective table across all 17 variants is:
 
 | Variant | Opening Cutoff (ply) | Opening Start (%) | Mid Horizon (inc / 0-inc) | Endgame Onset (ply) | End Horizon (inc / 0-inc) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -145,6 +146,8 @@ With default globals (`20`, `25%`, `24`, `64`, `16`, `no_inc_scale = 135%`), the
 | `2P_1B_SP`, `2P_1B_ED`, `2P_1B_SPED` | `< 10` | `43%` | `20` / `27` | `>= 40` | `14` / `18` |
 | `4P` | `< 27` | `30%` | `22` / `29` | `>= 96` | `16` / `21` |
 | `4P_SP`, `4P_ED`, `4P_SPED` | `< 20` | `45%` | `22` / `29` | `>= 96` | `16` / `21` |
+| `4P2` | `< 27` | `30%` | `44` / `59` | `>= 96` | `32` / `43` |
+| `4P2_SP`, `4P2_ED`, `4P2_SPED` | `< 20` | `45%` | `44` / `59` | `>= 96` | `32` / `43` |
 | `OFK` | `< 7` | `38%` | `14` / `18` | `>= 20` | `10` / `13` |
 
 Unrecognized or empty `game.mode` strings fall back safely to `2P_3B`.
@@ -259,10 +262,10 @@ timed_auto_pace = false
 ```
 
 ### Human-Friendly Timed Hosting + Automatic Friendly (~20s) vs. Max-Effort (35s) Split
-To give human opponents unhurried clocks on bot-hosted tables (`2P`: `20m+20s`, `4P`: `15m+20s`, `OFK`: `10m+20s`) while keeping friendly bot moves snappy (`<= 20s`) and automatically unlocking full `35s` base search budgets in max-effort timed games (official tournament rooms with `game.isTournamentRoom == true`, plus bot-to-bot games under `timed_max_effort_mode = auto`):
+To give human opponents unhurried clocks on bot-hosted tables (`2P` / `4P2`: `20m+20s`, `4P`: `15m+20s`, `OFK`: `10m+20s`) while keeping friendly bot moves snappy (`<= 20s`) and automatically unlocking full `35s` base search budgets in max-effort timed games (official tournament rooms with `game.isTournamentRoom == true`, plus bot-to-bot games under `timed_max_effort_mode = auto`):
 ```ini
 host_time_control_enabled = true
-host_initial_ms = 1200000                        # 2P default: 20m+20s (4P override: 900000 = 15m+20s; OFK override: 600000 = 10m+20s)
+host_initial_ms = 1200000                        # 2P / 4P2 default: 20m+20s (4P override: 900000 = 15m+20s; OFK override: 600000 = 10m+20s)
 host_increment_ms = 20000
 accept_pause = friends_only
 max_initial_time_sec = 2700                      # Tournament rooms are automatically exempt

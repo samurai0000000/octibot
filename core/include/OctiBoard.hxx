@@ -35,7 +35,8 @@ public:
     explicit OctiBoard(OctiGameMode mode,
                        bool useSuperProngs = false,
                        bool useEdgelessBoard = false,
-                       OctiGameBases bases = GAME_BASES_3);
+                       OctiGameBases bases = GAME_BASES_3,
+                       bool twoPrincipals = false);
     ~OctiBoard();
 
     OctiBoard(const OctiBoard &) = delete;
@@ -44,7 +45,8 @@ public:
     void setGameMode(OctiGameMode mode,
                      bool useSuperProngs = false,
                      bool useEdgelessBoard = false,
-                     OctiGameBases bases = GAME_BASES_3);
+                     OctiGameBases bases = GAME_BASES_3,
+                     bool twoPrincipals = false);
 
     void clear();
 
@@ -57,6 +59,18 @@ public:
     {
         return (_mode == GAME_MODE_4) ? 4 : 2;
     }
+
+    bool isTwoPrincipals() const
+    {
+        return _mode == GAME_MODE_4 && _twoPrincipals;
+    }
+
+    int getPrincipals() const
+    {
+        return (_mode == GAME_MODE_4) ? (_twoPrincipals ? 2 : 4) : 2;
+    }
+
+    void setTwoPrincipals(bool twoPrincipals);
 
     int getBoardWidth() const
     {
@@ -127,6 +141,7 @@ private:
 
     OctiSquare _boardSquares[9][9];
     OctiGameMode _mode;
+    bool _twoPrincipals = false;
     int _width;
     int _height;
     std::unique_ptr<OctiGame> _game;

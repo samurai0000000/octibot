@@ -9151,6 +9151,516 @@ TEST(OctiBotTrafficReductionTest,
     runner.stop();
 }
 
+// ============================================================================
+// Envelope 6: 4P2 Two-Principal Mode SDK Tests (17 Variants, Shared Clock & Dual Corners)
+// ============================================================================
+
+namespace {
+
+struct Observed4P2Turn {
+    OctiGameMode boardMode = GAME_MODE_UNDEF;
+    bool boardTwoPrincipals = false;
+    int boardPrincipals = 0;
+    OctiGameBases boardBases = GAME_BASES_3;
+    bool boardSuperProngs = false;
+    bool boardEdgeless = false;
+    OctiPlayer boardTurn = PLAYER_UNDEF;
+    std::string viewMode;
+    std::string viewVariant;
+    std::string viewBoardTurn;
+    int viewTurnSeat = 0;
+    int mySeat = 0;
+    int plyCount = 0;
+    std::int64_t remainingClockMs = -1;
+    std::string chosenMove;
+};
+
+class FourPlayerTwoPrincipalSpyAgent : public StockAlphaBetaAgent {
+public:
+    explicit FourPlayerTwoPrincipalSpyAgent(const OctiBotConfigStore &cfg)
+        : StockAlphaBetaAgent(cfg)
+    {
+    }
+
+    std::string computeMove(const OctiBoard &board,
+                            const GameViewData &game,
+                            int mySeat,
+                            std::int64_t remainingClockMs,
+                            BotMoveTelemetry *outTelemetry = nullptr) override
+    {
+        Observed4P2Turn rec;
+        rec.boardMode = board.getGameMode();
+        rec.boardTwoPrincipals = board.isTwoPrincipals();
+        rec.boardPrincipals = board.getPrincipals();
+        if (const OctiGame *g = board.getGame()) {
+            rec.boardBases = g->getBases();
+            rec.boardSuperProngs = g->useSuperProngs();
+            rec.boardEdgeless = g->useEdgelessBoard();
+            rec.boardTurn = g->getTurn();
+        }
+        rec.viewMode = game.mode;
+        rec.viewVariant = game.variant;
+        rec.viewBoardTurn = game.boardTurn;
+        rec.viewTurnSeat = game.turnSeat;
+        rec.mySeat = mySeat;
+        rec.plyCount = game.plyCount;
+        rec.remainingClockMs = remainingClockMs;
+        rec.chosenMove = StockAlphaBetaAgent::computeMove(
+            board, game, mySeat, remainingClockMs, outTelemetry);
+        {
+            std::lock_guard<std::mutex> lock(_mu);
+            _turns.push_back(rec);
+        }
+        return rec.chosenMove;
+    }
+
+    std::vector<Observed4P2Turn> snapshotTurns() const
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        return _turns;
+    }
+
+private:
+    mutable std::mutex _mu;
+    std::vector<Observed4P2Turn> _turns;
+};
+
+} // namespace
+
+TEST_GROUP(OctiBotFourPlayerTwoPrincipalTest) {
+    std::unique_ptr<TestServerEnv> env;
+
+    void setup() {
+        env = std::make_unique<TestServerEnv>();
+    }
+
+    void teardown() {
+        env.reset();
+    }
+};
+
+TEST(OctiBotFourPlayerTwoPrincipalTest,
+     PolicyMatchingHostVariantsAndSeatCountAcross17Variants) {
+    struct ExpectedVariant17 {
+        const char *name;
+        const char *mode;
+        int bases;
+        bool superProngs;
+        bool edgeless;
+        bool twoPrincipals;
+        int seatsTotal;
+    };
+    static const ExpectedVariant17 kAll17[17] = {
+        {"2P_3B",      "2P",  3, false, false, false, 2},
+        {"2P_3B_SP",   "2P",  3, true,  false, false, 2},
+        {"2P_3B_ED",   "2P",  3, false, true,  false, 2},
+        {"2P_3B_SPED", "2P",  3, true,  true,  false, 2},
+        {"2P_1B",      "2P",  1, false, false, false, 2},
+        {"2P_1B_SP",   "2P",  1, true,  false, false, 2},
+        {"2P_1B_ED",   "2P",  1, false, true,  false, 2},
+        {"2P_1B_SPED", "2P",  1, true,  true,  false, 2},
+        {"4P",         "4P",  1, false, false, false, 4},
+        {"4P_SP",      "4P",  1, true,  false, false, 4},
+        {"4P_ED",      "4P",  1, false, true,  false, 4},
+        {"4P_SPED",    "4P",  1, true,  true,  false, 4},
+        {"4P2",        "4P2", 3, false, false, true,  2},
+        {"4P2_SP",     "4P2", 3, true,  false, true,  2},
+        {"4P2_ED",     "4P2", 3, false, true,  true,  2},
+        {"4P2_SPED",   "4P2", 3, true,  true,  true,  2},
+        {"OFK",        "OFK", 1, false, false, false, 2}
+    };
+
+    const std::string confText =
+        "host_variants = 2P_3B, 2P_3B_SP, 2P_3B_ED, 2P_3B_SPED, "
+        "2P_1B, 2P_1B_SP, 2P_1B_ED, 2P_1B_SPED, "
+        "4P, 4P_SP, 4P_ED, 4P_SPED, "
+        "4P2, 4P2_SP, 4P2_ED, 4P2_SPED, OFK\n";
+
+    OctiBotConfigStore cfg;
+    std::string err;
+    CHECK_TRUE_TEXT(cfg.parseString(confText, err), err.c_str());
+
+    OctiBotPolicyEngine policy;
+    CHECK_TRUE_TEXT(policy.configure(cfg, err), err.c_str());
+    CHECK_EQUAL(17u, policy.hostVariants().size());
+
+    // Round-robin across all 17 variants (2 cycles = 34 hosted requests)
+    for (int step = 0; step < 34; ++step) {
+        const ExpectedVariant17 &exp = kAll17[step % 17];
+        CreateTableRequest req = policy.buildHostTableRequest();
+        CHECK_EQUAL_TEXT(std::string(exp.mode), req.mode, exp.name);
+        CHECK_EQUAL_TEXT(exp.bases, req.bases, exp.name);
+        CHECK_EQUAL_TEXT(exp.superProngs, req.superProngs, exp.name);
+        CHECK_EQUAL_TEXT(exp.edgeless, req.edgeless, exp.name);
+        CHECK_EQUAL_TEXT(exp.twoPrincipals, req.twoPrincipals, exp.name);
+        CHECK_EQUAL_TEXT(std::string(exp.name), req.variantCode(), exp.name);
+    }
+
+    // Default accept_modes ("2P, 4P, 4P2, OFK") accepts all 17 variants
+    for (int i = 0; i < 17; ++i) {
+        const ExpectedVariant17 &exp = kAll17[i];
+        TableSummaryInfo t;
+        t.roomId = "r17_" + std::to_string(i);
+        t.mode = exp.mode;
+        t.bases = exp.bases;
+        t.superProngs = exp.superProngs;
+        t.edgeless = exp.edgeless;
+        t.twoPrincipals = exp.twoPrincipals;
+        t.variant = exp.name;
+        t.allowRobots = true;
+        t.phase = "WAITING_FOR_PLAYERS";
+        t.seatsTotal = exp.seatsTotal;
+        t.seatsFilled = 1;
+        CHECK_TRUE_TEXT(policy.isTableCompatible(t, "owner", "stock"), exp.name);
+
+        OctiVariantSpec fromCodeSpec = OctiVariantSpec::fromCode(exp.name);
+        CHECK_EQUAL_TEXT(std::string(exp.mode), fromCodeSpec.mode, exp.name);
+        CHECK_EQUAL_TEXT(exp.superProngs, fromCodeSpec.superProngs, exp.name);
+        CHECK_EQUAL_TEXT(exp.edgeless, fromCodeSpec.edgeless, exp.name);
+        CHECK_EQUAL_TEXT(std::string(exp.name), formatVariantLabel(fromCodeSpec), exp.name);
+
+        OctiVariantSpec fromTableSpec = OctiVariantSpec::fromTable(t);
+        CHECK_EQUAL_TEXT(std::string(exp.mode), fromTableSpec.mode, exp.name);
+        CHECK_EQUAL_TEXT(std::string(exp.name), formatVariantLabel(fromTableSpec), exp.name);
+    }
+
+    // Explicit accept_modes without 4P2 rejects 4P2 tables while keeping 4P accepted
+    {
+        OctiBotConfigStore no4p2Cfg;
+        no4p2Cfg.set("accept_modes", "2P, 4P, OFK");
+        OctiBotPolicyEngine no4p2Policy(no4p2Cfg);
+
+        TableSummaryInfo t4p2;
+        t4p2.roomId = "room_4p2";
+        t4p2.mode = "4P2";
+        t4p2.bases = 3;
+        t4p2.twoPrincipals = true;
+        t4p2.allowRobots = true;
+        t4p2.phase = "WAITING_FOR_PLAYERS";
+        t4p2.seatsTotal = 2;
+        t4p2.seatsFilled = 1;
+        CHECK_FALSE(no4p2Policy.isTableCompatible(t4p2, "owner", "stock"));
+
+        TableSummaryInfo t4p = t4p2;
+        t4p.mode = "4P";
+        t4p.twoPrincipals = false;
+        t4p.seatsTotal = 4;
+        CHECK_TRUE(no4p2Policy.isTableCompatible(t4p, "owner", "stock"));
+    }
+
+    // accept_bases = 1 and accept_bases = 3 both exempt 4P2* in PolicyEngine and Runner
+    for (const char *ab : {"1", "3"}) {
+        OctiBotConfigStore basesCfg;
+        basesCfg.set("accept_bases", ab);
+        OctiBotPolicyEngine basesPol(basesCfg);
+
+        TableSummaryInfo t4p2;
+        t4p2.roomId = "room_4p2_bases";
+        t4p2.mode = "4P2";
+        t4p2.bases = 3;
+        t4p2.superProngs = true;
+        t4p2.edgeless = true;
+        t4p2.twoPrincipals = true;
+        t4p2.allowRobots = true;
+        t4p2.phase = "WAITING_FOR_PLAYERS";
+        t4p2.seatsTotal = 2;
+        t4p2.seatsFilled = 1;
+        CHECK_TRUE(basesPol.isTableCompatible(t4p2, "owner", "stock"));
+
+        OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(basesCfg), basesCfg);
+        std::string reason;
+        CHECK_TRUE_TEXT(
+            runner.checkPolicyAndAgentSupportsVariant(OctiVariantSpec::fromCode("4P2_SPED"), reason),
+            reason.c_str());
+        CHECK_EQUAL(std::string("2P, 4P, 4P2, OFK"),
+                    runner.buildEffectiveConfigMap()["accept_modes"]);
+    }
+
+    // 4P2 table hosting seatCount == 2 (host_seat = 3 or 4 clamps into 1..2; 1/2/wait_for_human honored)
+    {
+        OctiBotConfigStore seatCfg;
+        seatCfg.set("host_mode", "4P2");
+        seatCfg.set("host_seat", "3");
+        OctiBotPolicyEngine seatPol(seatCfg);
+        for (int k = 0; k < 20; ++k) {
+            CreateTableRequest req = seatPol.buildHostTableRequest();
+            CHECK_EQUAL("4P2", req.mode);
+            CHECK_TRUE(req.twoPrincipals);
+            CHECK_TRUE(req.seat == 1 || req.seat == 2);
+        }
+
+        seatPol.setHostSeat("2");
+        CHECK_EQUAL(2, seatPol.buildHostTableRequest().seat);
+        seatPol.setHostSeat("wait_for_human");
+        CHECK_EQUAL(0, seatPol.buildHostTableRequest().seat);
+    }
+
+    // MatchSpec parser distinguishes 4P2* from 4P*
+    {
+        const MatchSpecParseResult ms = parseMatchSpecText("let's play 4P2_SPED 10m+5s");
+        CHECK_TRUE(ms.ok);
+        CHECK_TRUE(ms.hasVariant);
+        CHECK_EQUAL("4P2", ms.variant.mode);
+        CHECK_EQUAL(3, ms.variant.bases);
+        CHECK_TRUE(ms.variant.superProngs);
+        CHECK_TRUE(ms.variant.edgeless);
+
+        const MatchSpecParseResult conflict = parseMatchSpecText("4P 4P2");
+        CHECK_FALSE(conflict.ok);
+    }
+}
+
+TEST(OctiBotFourPlayerTwoPrincipalTest,
+     VariantTimedClockParamsDoublesHorizonsAndFirstTurnPliesFor4P2) {
+    TimedClockBudgetPolicy pol;
+
+    auto makeVariantGame = [](const std::string &variantCode, std::int64_t incMs) {
+        GameViewData gv;
+        gv.variant = variantCode;
+        OctiVariantSpec spec = OctiVariantSpec::fromCode(variantCode);
+        gv.mode = spec.mode;
+        gv.bases = spec.bases;
+        gv.superProngs = spec.superProngs;
+        gv.edgeless = spec.edgeless;
+        gv.twoPrincipals = (spec.mode == "4P2");
+        gv.principals = (spec.mode == "4P") ? 4 : 2;
+        gv.timeControlEnabled = true;
+        gv.initialMs = 900000;
+        gv.incrementMs = incMs;
+        return gv;
+    };
+
+    struct Expected4P2Params {
+        const char *code;
+        int openPly;
+        int openPct;
+        int midInc;
+        int midNoInc;
+        int endPly;
+        int endInc;
+        int endNoInc;
+    };
+    static const Expected4P2Params kExpected4P2[4] = {
+        {"4P2",      27, 30, 44, 59, 96, 32, 43},
+        {"4P2_SP",   20, 45, 44, 59, 96, 32, 43},
+        {"4P2_ED",   20, 45, 44, 59, 96, 32, 43},
+        {"4P2_SPED", 20, 45, 44, 59, 96, 32, 43}
+    };
+
+    for (const auto &ev : kExpected4P2) {
+        const GameViewData gvInc = makeVariantGame(ev.code, 5000);
+        const ResolvedVariantClockParams rv = resolveVariantTimedClockParams(pol, gvInc);
+        CHECK_EQUAL_TEXT(ev.openPly, rv.openingMaxPly, ev.code);
+        CHECK_EQUAL_TEXT(ev.openPct, rv.openingPct, ev.code);
+        CHECK_EQUAL_TEXT(ev.midInc, rv.midHorizon, ev.code);
+        CHECK_EQUAL_TEXT(ev.endPly, rv.endMinPly, ev.code);
+        CHECK_EQUAL_TEXT(ev.endInc, rv.endHorizon, ev.code);
+
+        const auto bdMidInc = computeClockManagedMoveBudget(pol, 1500, gvInc, 900000, 40, 0);
+        const auto bdEndInc = computeClockManagedMoveBudget(pol, 1500, gvInc, 450000, 96, 0);
+        CHECK_EQUAL_TEXT(ev.midInc, bdMidInc.horizonMoves, ev.code);
+        CHECK_EQUAL_TEXT(ev.endInc, bdEndInc.horizonMoves, ev.code);
+
+        const GameViewData gvNoInc = makeVariantGame(ev.code, 0);
+        const auto bdMidNoInc = computeClockManagedMoveBudget(pol, 1500, gvNoInc, 900000, 40, 0);
+        const auto bdEndNoInc = computeClockManagedMoveBudget(pol, 1500, gvNoInc, 450000, 96, 0);
+        CHECK_EQUAL_TEXT(ev.midNoInc, bdMidNoInc.horizonMoves, ev.code);
+        CHECK_EQUAL_TEXT(ev.endNoInc, bdEndNoInc.horizonMoves, ev.code);
+    }
+
+    // Also resolve cleanly when game.variant is empty and only mode="4P2" is set
+    {
+        GameViewData gvModeOnly;
+        gvModeOnly.mode = "4P2";
+        gvModeOnly.bases = 3;
+        gvModeOnly.twoPrincipals = true;
+        gvModeOnly.timeControlEnabled = true;
+        gvModeOnly.initialMs = 900000;
+        gvModeOnly.incrementMs = 0;
+        const ResolvedVariantClockParams rv = resolveVariantTimedClockParams(pol, gvModeOnly);
+        CHECK_EQUAL(27, rv.openingMaxPly);
+        CHECK_EQUAL(30, rv.openingPct);
+        CHECK_EQUAL(44, rv.midHorizon);
+        CHECK_EQUAL(96, rv.endMinPly);
+        CHECK_EQUAL(32, rv.endHorizon);
+    }
+
+    // firstTurnPlies == 4 for both 4P and 4P2 in computeEffectiveRemainingClockMs
+    {
+        GameViewData gv = makeVariantGame("4P2", 5000);
+        gv.phase = "IN_PROGRESS";
+        gv.turnSeat = 1;
+        gv.plyCount = 2; // Corner C's first turn (3rd ply of round 1)
+        gv.turnElapsedMs = 1200;
+        GameSeatInfo s1;
+        s1.seat = 1;
+        s1.clockMs = 900000; // >= initialMs
+        gv.seats.push_back(s1);
+
+        const std::int64_t remPly2 =
+            computeEffectiveRemainingClockMs(gv, 1, 10000, 10100);
+        CHECK_EQUAL(900000 - 1200 - 100, remPly2);
+
+        gv.plyCount = 4; // Round 2: server snapshot already subtracted turnElapsedMs
+        const std::int64_t remPly4 =
+            computeEffectiveRemainingClockMs(gv, 1, 10000, 10100);
+        CHECK_EQUAL(900000 - 100, remPly4);
+    }
+}
+
+TEST(OctiBotFourPlayerTwoPrincipalTest,
+     RunnerHostsAndExecutesTurnsForBothDualCornersOnRealServer) {
+    CHECK_TRUE(env != nullptr && env->port > 0);
+
+    auto loginRes = loginTestHuman(*env, "sub-4p2-e6-owner", "owner_4p2");
+    CHECK_TRUE(loginRes.profile.playerId > 0);
+
+    auto r1 = env->store.createRobot(loginRes.profile.playerId, "bot_4p2_p1", "4P2 Principal 1 Bot");
+    auto r2 = env->store.createRobot(loginRes.profile.playerId, "bot_4p2_p2", "4P2 Principal 2 Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r1.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(r2.status));
+
+    auto makeBotCfg = [&](const std::string &name,
+                          const std::string &token,
+                          const std::string &behavior) {
+        OctiBotConfigStore c;
+        c.set("server_host", "127.0.0.1");
+        c.set("server_port", std::to_string(env->port));
+        c.set("server_use_ssl", "false");
+        c.set("robot_name", name);
+        c.set("bot_token", token);
+        c.set("table_behavior", behavior);
+        c.set("opponent_filter", "any");
+        c.set("host_allow_robots", "true");
+        c.set("time_budget_ms", "40");
+        c.set("max_search_depth", "2");
+        c.set("lazy_smp_threads", "1");
+        c.set("timed_auto_pace", "false");
+        c.set("announce_move_search_chat", "false");
+        c.set("verbosity", "quiet");
+        return c;
+    };
+
+    OctiBotConfigStore cfg1 = makeBotCfg("bot_4p2_p1", r1.rawToken, "host_only");
+    cfg1.set("host_mode", "4P2");
+    cfg1.set("host_bases", "3");
+    cfg1.set("host_super_prongs", "true");
+    cfg1.set("host_edgeless", "false");
+    cfg1.set("host_seat", "1");
+    cfg1.set("host_time_control_enabled", "true");
+    cfg1.set("host_initial_ms", "600000");
+    cfg1.set("host_increment_ms", "5000");
+
+    OctiBotConfigStore cfg2 = makeBotCfg("bot_4p2_p2", r2.rawToken, "join_only");
+
+    auto agent1UPtr = std::make_unique<FourPlayerTwoPrincipalSpyAgent>(cfg1);
+    auto agent2UPtr = std::make_unique<FourPlayerTwoPrincipalSpyAgent>(cfg2);
+    FourPlayerTwoPrincipalSpyAgent *spy1 = agent1UPtr.get();
+    FourPlayerTwoPrincipalSpyAgent *spy2 = agent2UPtr.get();
+
+    OctiBotRunner runner1(std::move(agent1UPtr), cfg1);
+    OctiBotRunner runner2(std::move(agent2UPtr), cfg2);
+
+    std::string err;
+    CHECK_TRUE_TEXT(runner1.connectAndAuthenticate(err), err.c_str());
+    CHECK_TRUE_TEXT(runner2.connectAndAuthenticate(err), err.c_str());
+
+    runner1.start();
+
+    std::string hostedRoomId;
+    for (int i = 0; i < 200; ++i) {
+        if (!runner1.currentRoomId().empty() &&
+            runner1.currentPhase() == "WAITING_FOR_PLAYERS") {
+            hostedRoomId = runner1.currentRoomId();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_FALSE_TEXT(hostedRoomId.empty(), "runner1 did not host 4P2_SP waiting table");
+    CHECK_EQUAL(1, runner1.currentSeat());
+
+    // Verify server table metadata has mode="4P2", variant="4P2_SP", seatsTotal==2
+    auto gvWait = runner1.networkClient().fetchGameView(hostedRoomId);
+    CHECK_TRUE(gvWait.ok);
+    CHECK_EQUAL("4P2", gvWait.data.mode);
+    CHECK_EQUAL("4P2_SP", gvWait.data.variant);
+    CHECK_TRUE(gvWait.data.twoPrincipals);
+    CHECK_EQUAL(2, gvWait.data.principals);
+    CHECK_EQUAL(2u, gvWait.data.seats.size());
+
+    // Start runner2 (default accept_modes must match 4P2 and join Seat 2)
+    runner2.start();
+
+    bool completedFullFourCornerRound = false;
+    for (int i = 0; i < 400; ++i) {
+        auto gvLive = runner1.networkClient().fetchGameView(hostedRoomId);
+        if (gvLive.ok && gvLive.data.plyCount >= 4) {
+            completedFullFourCornerRound = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    runner2.stop();
+    runner1.stop();
+
+    CHECK_TRUE_TEXT(completedFullFourCornerRound,
+                    "4P2 runners did not complete A -> B -> C -> D four-corner round");
+
+    const std::vector<Observed4P2Turn> turns1 = spy1->snapshotTurns();
+    const std::vector<Observed4P2Turn> turns2 = spy2->snapshotTurns();
+    CHECK_TRUE(turns1.size() >= 2u);
+    CHECK_TRUE(turns2.size() >= 2u);
+
+    bool sawSeat1CornerA = false;
+    bool sawSeat1CornerC = false;
+    for (const auto &t : turns1) {
+        CHECK_EQUAL(static_cast<int>(GAME_MODE_4), static_cast<int>(t.boardMode));
+        CHECK_TRUE(t.boardTwoPrincipals);
+        CHECK_EQUAL(2, t.boardPrincipals);
+        CHECK_TRUE(t.boardSuperProngs);
+        CHECK_FALSE(t.boardEdgeless);
+        CHECK_EQUAL("4P2", t.viewMode);
+        CHECK_EQUAL("4P2_SP", t.viewVariant);
+        CHECK_EQUAL(1, t.mySeat);
+        CHECK_EQUAL(1, t.viewTurnSeat);
+        CHECK_FALSE(t.chosenMove.empty());
+        if (t.boardTurn == PLAYER_A) {
+            CHECK_EQUAL("A", t.viewBoardTurn);
+            sawSeat1CornerA = true;
+        } else if (t.boardTurn == PLAYER_C) {
+            CHECK_EQUAL("C", t.viewBoardTurn);
+            sawSeat1CornerC = true;
+        }
+    }
+    CHECK_TRUE_TEXT(sawSeat1CornerA, "Seat 1 runner did not execute corner A turn");
+    CHECK_TRUE_TEXT(sawSeat1CornerC, "Seat 1 runner did not execute corner C turn");
+
+    bool sawSeat2CornerB = false;
+    bool sawSeat2CornerD = false;
+    for (const auto &t : turns2) {
+        CHECK_EQUAL(static_cast<int>(GAME_MODE_4), static_cast<int>(t.boardMode));
+        CHECK_TRUE(t.boardTwoPrincipals);
+        CHECK_EQUAL(2, t.boardPrincipals);
+        CHECK_TRUE(t.boardSuperProngs);
+        CHECK_FALSE(t.boardEdgeless);
+        CHECK_EQUAL("4P2", t.viewMode);
+        CHECK_EQUAL("4P2_SP", t.viewVariant);
+        CHECK_EQUAL(2, t.mySeat);
+        CHECK_EQUAL(2, t.viewTurnSeat);
+        CHECK_FALSE(t.chosenMove.empty());
+        if (t.boardTurn == PLAYER_B) {
+            CHECK_EQUAL("B", t.viewBoardTurn);
+            sawSeat2CornerB = true;
+        } else if (t.boardTurn == PLAYER_D) {
+            CHECK_EQUAL("D", t.viewBoardTurn);
+            sawSeat2CornerD = true;
+        }
+    }
+    CHECK_TRUE_TEXT(sawSeat2CornerB, "Seat 2 runner did not execute corner B turn");
+    CHECK_TRUE_TEXT(sawSeat2CornerD, "Seat 2 runner did not execute corner D turn");
+}
+
 int main(int argc, char **argv) {
 #if !defined(_WIN32)
     ::signal(SIGPIPE, SIG_IGN);

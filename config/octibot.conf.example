@@ -13,7 +13,7 @@ verbosity = verbose              # verbose (3), info (2), error (1), quiet (0)
 
 # Table & Match Policy
 table_behavior = auto            # Options: auto, join_only, host_only, matchmaking, idle
-accept_modes = 2P, 4P, OFK
+accept_modes = 2P, 4P, 4P2, OFK
 accept_bases = any               # any, 1, 3
 accept_super_prongs = any        # any, true, false
 accept_edgeless = any            # any, true, false
@@ -30,8 +30,8 @@ min_increment_sec = 0
 # host_initial_ms = 600000
 # host_increment_ms = 5000
 # host_allow_robots = true
-# host_seat = wait_for_human     # wait_for_human (0), 1..4, a..d, or random
-# host_variants = 2P_3B, 2P_3B_SP, 2P_3B_ED, 2P_3B_SPED, 2P_1B, 2P_1B_SP, 2P_1B_ED, 2P_1B_SPED, 4P, 4P_SP, 4P_ED, 4P_SPED, OFK
+# host_seat = wait_for_human     # wait_for_human (0), 1..4 (1..2 for 2P/4P2/OFK), a..d, or random
+# host_variants = 2P_3B, 2P_3B_SP, 2P_3B_ED, 2P_3B_SPED, 2P_1B, 2P_1B_SP, 2P_1B_ED, 2P_1B_SPED, 4P, 4P_SP, 4P_ED, 4P_SPED, 4P2, 4P2_SP, 4P2_ED, 4P2_SPED, OFK
 
 # Social & Opponent Policies
 # friend_list = alice, bob
@@ -41,9 +41,9 @@ opponent_filter = any            # any, humans_only, robots_only, owner_only
 
 # Timed Clock Pacing & Safety Margins (17 keys; used when time_control.enabled = true;
 # untimed club games always use each profile's time_budget_ms unchanged.
-# See doc/TIME_MANAGEMENT.md for worked tables, 13-variant scaling, and presets.)
+# See doc/TIME_MANAGEMENT.md for worked tables, 17-variant scaling, and presets.)
 timed_auto_pace = true                # Scale move budgets from clock bank + increment up to effectiveTimedTimeBudgetMaxMs
-timed_variant_aware = true            # Proportionally scale opening/endgame cutoffs & horizons across all 13 OCTI variants
+timed_variant_aware = true            # Proportionally scale opening/endgame cutoffs & horizons across all 17 OCTI variants
 timed_soft_stop = true                # Bank unused clock in timed games on doomed d+1 passes or stable-PV easy moves (never in max-effort games)
 timed_max_effort_mode = auto          # auto (tournament rooms + bot-to-bot games), always, or never: max-effort timed games use
                                       # tournament_timed_time_budget_max_ms and skip timed_soft_stop

@@ -69,6 +69,148 @@ std::string toLowerAscii(const std::string &s)
     return out;
 }
 
+std::string toUpperAscii(const std::string &s)
+{
+    std::string out = s;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<char>(
+            std::toupper(static_cast<unsigned char>(out[i])));
+    }
+    return out;
+}
+
+bool parseTwoPrincipalsFromJson(const Json &j,
+                                const Json *cfg,
+                                const std::string &modeStr,
+                                const std::string &variantStr)
+{
+    const std::string um = toUpperAscii(modeStr);
+    const std::string uv = toUpperAscii(variantStr);
+    if (um == "4P2" || uv == "4P2" || uv.rfind("4P2_", 0) == 0) {
+        return true;
+    }
+    if (j.contains("two_principals") && j["two_principals"].is_boolean() &&
+        j["two_principals"].get<bool>()) {
+        return (um == "4P" || um == "4" || um == "4P2" || uv.rfind("4P", 0) == 0);
+    }
+    if (cfg != nullptr && cfg->contains("two_principals") &&
+        (*cfg)["two_principals"].is_boolean() &&
+        (*cfg)["two_principals"].get<bool>()) {
+        return true;
+    }
+    const bool isFourMode =
+        (um == "4P" || um == "4" || um == "4P2" || uv.rfind("4P", 0) == 0 ||
+         (cfg != nullptr && cfg->contains("mode") && (*cfg)["mode"].is_string() &&
+          (toUpperAscii((*cfg)["mode"].get<std::string>()) == "4P" ||
+           toUpperAscii((*cfg)["mode"].get<std::string>()) == "4P2" ||
+           toUpperAscii((*cfg)["mode"].get<std::string>()) == "4")));
+    if (isFourMode) {
+        if (j.contains("principals") && !j["principals"].is_boolean() &&
+            j["principals"].is_number_integer() &&
+            j["principals"].get<int>() == 2) {
+            return true;
+        }
+        if (cfg != nullptr && cfg->contains("principals") &&
+            !(*cfg)["principals"].is_boolean() &&
+            (*cfg)["principals"].is_number_integer() &&
+            (*cfg)["principals"].get<int>() == 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int playerLetterToSeat(const std::string &s)
+{
+    if (s == "A" || s == "a") return 1;
+    if (s == "B" || s == "b") return 2;
+    if (s == "C" || s == "c") return 3;
+    if (s == "D" || s == "d") return 4;
+    return 0;
+}
+
+std::string seatToPlayerLetter(int seat)
+{
+    switch (seat) {
+    case 1: return "A";
+    case 2: return "B";
+    case 3: return "C";
+    case 4: return "D";
+    default: return "";
+    }
+}
+
+void deriveBoardTurnFields(const Json &j,
+                           const std::string &fen,
+                           bool twoPrincipals,
+                           int turnSeat,
+                           std::string &outBoardTurn,
+                           int &outBoardTurnSeat)
+{
+    outBoardTurn.clear();
+    outBoardTurnSeat = 0;
+
+    if (j.contains("board_turn") && j["board_turn"].is_string()) {
+        std::string bt = toUpperAscii(j["board_turn"].get<std::string>());
+        if (playerLetterToSeat(bt) > 0) {
+            outBoardTurn = bt;
+        }
+    } else if (j.contains("boardTurn") && j["boardTurn"].is_string()) {
+        std::string bt = toUpperAscii(j["boardTurn"].get<std::string>());
+        if (playerLetterToSeat(bt) > 0) {
+            outBoardTurn = bt;
+        }
+    }
+
+    if (j.contains("board_turn_seat") && !j["board_turn_seat"].is_boolean() &&
+        j["board_turn_seat"].is_number_integer()) {
+        int bts = j["board_turn_seat"].get<int>();
+        if (bts >= 1 && bts <= 4) {
+            outBoardTurnSeat = bts;
+        }
+    } else if (j.contains("boardTurnSeat") && !j["boardTurnSeat"].is_boolean() &&
+               j["boardTurnSeat"].is_number_integer()) {
+        int bts = j["boardTurnSeat"].get<int>();
+        if (bts >= 1 && bts <= 4) {
+            outBoardTurnSeat = bts;
+        }
+    }
+
+    if (!outBoardTurn.empty() && outBoardTurnSeat == 0) {
+        outBoardTurnSeat = playerLetterToSeat(outBoardTurn);
+    } else if (outBoardTurnSeat >= 1 && outBoardTurnSeat <= 4 && outBoardTurn.empty()) {
+        outBoardTurn = seatToPlayerLetter(outBoardTurnSeat);
+    }
+
+    if (outBoardTurn.empty() && outBoardTurnSeat == 0 && !fen.empty()) {
+        // OCTI-FEN token 5 is active turn (mode:bases:super:edgeless:status:turn:...)
+        std::size_t colons = 0;
+        std::size_t start = 0;
+        for (std::size_t i = 0; i < fen.size(); ++i) {
+            if (fen[i] == ':') {
+                ++colons;
+                if (colons == 5) {
+                    start = i + 1;
+                } else if (colons == 6) {
+                    std::string tok = toUpperAscii(fen.substr(start, i - start));
+                    int s = playerLetterToSeat(tok);
+                    if (s > 0) {
+                        outBoardTurn = tok;
+                        outBoardTurnSeat = s;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (outBoardTurn.empty() && outBoardTurnSeat == 0 &&
+        !twoPrincipals && turnSeat >= 1 && turnSeat <= 4) {
+        outBoardTurnSeat = turnSeat;
+        outBoardTurn = seatToPlayerLetter(turnSeat);
+    }
+}
+
 std::string defaultActivityForStatus(const std::string &status)
 {
     if (status == "PLAYING" || status == "PLAYING_ONLINE") {
@@ -199,12 +341,17 @@ ArchivedGameSummary parseArchivedGameSummary(const Json &j)
     g.superProngs = j.value("super_prongs", false);
     g.edgeless = j.value("edgeless", false);
     g.variant = j.value("variant", "");
+    g.twoPrincipals = parseTwoPrincipalsFromJson(j, nullptr, g.mode, g.variant);
+    const std::string gModeUp = toUpperAscii(g.mode);
+    const bool gIs4P = (gModeUp == "4P" || gModeUp == "4P2" || gModeUp == "4" ||
+                        toUpperAscii(g.variant).rfind("4P", 0) == 0);
+    g.principals = gIs4P ? (g.twoPrincipals ? 2 : 4) : 2;
     if (g.variant.empty() || !isValidOctiVariantCode(g.variant)) {
         g.variant = octiVariantCodeFromModeStr(
-            g.mode, g.bases, g.superProngs, g.edgeless);
+            g.mode, g.bases, g.superProngs, g.edgeless, g.twoPrincipals);
     } else {
         g.variant = octiVariantCodeFromModeStr(
-            g.variant, g.bases, g.superProngs, g.edgeless);
+            g.variant, g.bases, g.superProngs, g.edgeless, g.twoPrincipals);
     }
     if (j.contains("time_control") && j["time_control"].is_string()) {
         g.timeControl = j["time_control"].get<std::string>();
@@ -245,6 +392,69 @@ ArchivedGameSummary parseArchivedGameSummary(const Json &j)
     return g;
 }
 
+/* Parses a 14-ladder map {"OVERALL": {elo, games, wins, losses, draws}, ...}.
+ * Non-object input or malformed ladders are skipped. */
+std::map<std::string, LadderRatingStats> parseLadderRatings(const Json &j)
+{
+    std::map<std::string, LadderRatingStats> out;
+    if (!j.is_object()) {
+        return out;
+    }
+    for (Json::const_iterator it = j.begin(); it != j.end(); ++it) {
+        if (!it.value().is_object()) {
+            continue;
+        }
+        const Json &r = it.value();
+        LadderRatingStats st;
+        st.elo = r.value("elo", 1200);
+        st.games = r.value("games", 0);
+        st.wins = r.value("wins", 0);
+        st.losses = r.value("losses", 0);
+        st.draws = r.value("draws", 0);
+        out[it.key()] = st;
+    }
+    return out;
+}
+
+RatingHistorySummaryInfo parseRatingHistorySummary(const Json &j)
+{
+    RatingHistorySummaryInfo s;
+    if (!j.is_object()) {
+        return s;
+    }
+    s.elo = j.value("elo", 1200);
+    s.peakElo = j.value("peak_elo", s.elo);
+    s.minElo = j.value("min_elo", s.elo);
+    s.games = j.value("games", 0);
+    s.wins = j.value("wins", 0);
+    s.losses = j.value("losses", 0);
+    s.draws = j.value("draws", 0);
+    s.winRate = j.value("win_rate", 0.0);
+    return s;
+}
+
+std::vector<RatingHistoryPointInfo> parseRatingHistoryPoints(const Json &j)
+{
+    std::vector<RatingHistoryPointInfo> out;
+    if (!j.is_array()) {
+        return out;
+    }
+    out.reserve(j.size());
+    for (std::size_t i = 0; i < j.size(); ++i) {
+        if (!j[i].is_object()) {
+            continue;
+        }
+        RatingHistoryPointInfo p;
+        p.gameId = j[i].value("game_id", "");
+        p.endedAt = j[i].value("ended_at", static_cast<std::int64_t>(0));
+        p.eloAfter = j[i].value("elo_after", 1200);
+        p.delta = j[i].value("delta", 0);
+        p.eloBefore = j[i].value("elo_before", p.eloAfter - p.delta);
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
 PlayerProfileInfo parsePlayerProfile(const Json &j)
 {
     PlayerProfileInfo p;
@@ -261,6 +471,7 @@ PlayerProfileInfo parsePlayerProfile(const Json &j)
     p.elo2p3b = j.value("elo_2p_3b", p.elo2p);
     p.elo2p1b = j.value("elo_2p_1b", 1200);
     p.elo4p = j.value("elo_4p", 1200);
+    p.elo4p2 = j.value("elo_4p2", 1200);
     p.eloOfk = j.value("elo_ofk", 1200);
     p.gamesPlayed = j.value("games_played", 0);
     p.wins = j.value("wins", 0);
@@ -272,11 +483,36 @@ PlayerProfileInfo parsePlayerProfile(const Json &j)
     p.isRobot = j.value("is_robot", false);
     p.arenaElo2p3b = j.value("arena_elo_2p_3b", p.isRobot ? p.elo2p3b : 1200);
     p.arenaElo2p1b = j.value("arena_elo_2p_1b", p.isRobot ? p.elo2p1b : 1200);
+    p.arenaElo4p2 = j.value("arena_elo_4p2", p.isRobot ? p.elo4p2 : 1200);
     p.arenaEloOfk = j.value("arena_elo_ofk", p.isRobot ? p.eloOfk : 1200);
     p.arenaGamesPlayed = j.value("arena_games_played", p.isRobot ? p.gamesPlayed : 0);
     p.arenaWins = j.value("arena_wins", p.isRobot ? p.wins : 0);
     p.arenaLosses = j.value("arena_losses", p.isRobot ? p.losses : 0);
     p.arenaDraws = j.value("arena_draws", p.isRobot ? p.draws : 0);
+    p.eloOverall = j.value("elo_overall", 1200);
+    p.gamesOverall = j.value("games_overall", 0);
+    p.arenaEloOverall =
+        j.value("arena_elo_overall", p.isRobot ? p.eloOverall : 1200);
+    p.arenaGamesOverall =
+        j.value("arena_games_overall", p.isRobot ? p.gamesOverall : 0);
+    if (j.contains("ratings")) {
+        p.ratings = parseLadderRatings(j["ratings"]);
+    }
+    if (j.contains("arena_ratings")) {
+        p.arenaRatings = parseLadderRatings(j["arena_ratings"]);
+    } else if (p.isRobot) {
+        p.arenaRatings = p.ratings;
+    }
+    if (!j.contains("elo_4p2") && p.ratings.count("4P2") > 0) {
+        p.elo4p2 = p.ratings["4P2"].elo;
+    }
+    if (!j.contains("arena_elo_4p2")) {
+        if (p.arenaRatings.count("4P2") > 0) {
+            p.arenaElo4p2 = p.arenaRatings["4P2"].elo;
+        } else if (p.isRobot) {
+            p.arenaElo4p2 = p.elo4p2;
+        }
+    }
     p.robotUuid = j.value("robot_uuid", "");
     p.description = j.value("description", j.value("robot_description", ""));
     p.ownerUuid = j.value("owner_uuid", "");
@@ -334,10 +570,12 @@ int parseClampedRuleInt(const Json &j,
 OctiGameMode parsedModeForRuleDefault(const std::string &modeStr,
                                       const std::string &variantStr)
 {
-    if (modeStr == "4P" || modeStr == "4" || variantStr.rfind("4P", 0) == 0) {
+    const std::string um = toUpperAscii(modeStr);
+    const std::string uv = toUpperAscii(variantStr);
+    if (um == "4P" || um == "4P2" || um == "4" || uv.rfind("4P", 0) == 0) {
         return GAME_MODE_4;
     }
-    if (modeStr == "OFK" || variantStr == "OFK") {
+    if (um == "OFK" || uv == "OFK") {
         return GAME_MODE_OFK;
     }
     return GAME_MODE_2;
@@ -349,19 +587,33 @@ TableSummaryInfo parseTableSummaryJson(const Json &j)
     if (!j.is_object()) {
         return t;
     }
+    const Json *cfg =
+        (j.contains("config") && j["config"].is_object()) ? &j["config"] : nullptr;
     t.roomId = j.value("room_id", "");
-    t.mode = j.value("mode", "2P");
-    t.bases = j.value("bases", 3);
-    t.superProngs = j.value("super_prongs", false);
-    t.edgeless = j.value("edgeless", false);
-    t.variant = j.value("variant", "");
+    if (j.contains("mode") && j["mode"].is_string()) {
+        t.mode = j["mode"].get<std::string>();
+    } else if (cfg != nullptr && cfg->contains("mode") && (*cfg)["mode"].is_string()) {
+        t.mode = (*cfg)["mode"].get<std::string>();
+    } else {
+        t.mode = "2P";
+    }
+    t.bases = j.value("bases", (cfg != nullptr) ? cfg->value("bases", 3) : 3);
+    t.superProngs = j.value("super_prongs",
+                            (cfg != nullptr) ? cfg->value("super_prongs", false) : false);
+    t.edgeless = j.value("edgeless",
+                         (cfg != nullptr) ? cfg->value("edgeless", false) : false);
+    t.variant = j.value("variant",
+                        (cfg != nullptr) ? cfg->value("variant", std::string("")) : std::string(""));
+    t.twoPrincipals = parseTwoPrincipalsFromJson(j, cfg, t.mode, t.variant);
     if (t.variant.empty() || !isValidOctiVariantCode(t.variant)) {
         t.variant = octiVariantCodeFromModeStr(
-            t.mode, t.bases, t.superProngs, t.edgeless);
+            t.mode, t.bases, t.superProngs, t.edgeless, t.twoPrincipals);
     } else {
         t.variant = octiVariantCodeFromModeStr(
-            t.variant, t.bases, t.superProngs, t.edgeless);
+            t.variant, t.bases, t.superProngs, t.edgeless, t.twoPrincipals);
     }
+    const OctiGameMode tModeEarly = parsedModeForRuleDefault(t.mode, t.variant);
+    t.principals = (tModeEarly == GAME_MODE_4) ? (t.twoPrincipals ? 2 : 4) : 2;
     if (j.contains("time_control") && j["time_control"].is_object()) {
         const Json &tc = j["time_control"];
         t.timeControlEnabled = tc.value("enabled", false);
@@ -460,8 +712,6 @@ TableSummaryInfo parseTableSummaryJson(const Json &j)
     }
     t.observerCount = j.value(
         "observer_count", static_cast<int>(t.observerHandles.size()));
-    const Json *cfg =
-        (j.contains("config") && j["config"].is_object()) ? &j["config"] : nullptr;
     const OctiGameMode tMode = parsedModeForRuleDefault(t.mode, t.variant);
     t.noProgressDraw = parseClampedRuleInt(
         j, cfg, "no_progress_draw",
@@ -526,20 +776,34 @@ GameViewData parseGameViewJson(const Json &j)
     if (!j.is_object()) {
         return v;
     }
+    const Json *cfg =
+        (j.contains("config") && j["config"].is_object()) ? &j["config"] : nullptr;
     v.live = j.value("live", true);
     v.roomId = j.value("room_id", j.value("game_id", ""));
-    v.mode = j.value("mode", "2P");
-    v.bases = j.value("bases", 3);
-    v.superProngs = j.value("super_prongs", false);
-    v.edgeless = j.value("edgeless", false);
-    v.variant = j.value("variant", "");
+    if (j.contains("mode") && j["mode"].is_string()) {
+        v.mode = j["mode"].get<std::string>();
+    } else if (cfg != nullptr && cfg->contains("mode") && (*cfg)["mode"].is_string()) {
+        v.mode = (*cfg)["mode"].get<std::string>();
+    } else {
+        v.mode = "2P";
+    }
+    v.bases = j.value("bases", (cfg != nullptr) ? cfg->value("bases", 3) : 3);
+    v.superProngs = j.value("super_prongs",
+                            (cfg != nullptr) ? cfg->value("super_prongs", false) : false);
+    v.edgeless = j.value("edgeless",
+                         (cfg != nullptr) ? cfg->value("edgeless", false) : false);
+    v.variant = j.value("variant",
+                        (cfg != nullptr) ? cfg->value("variant", std::string("")) : std::string(""));
+    v.twoPrincipals = parseTwoPrincipalsFromJson(j, cfg, v.mode, v.variant);
     if (v.variant.empty() || !isValidOctiVariantCode(v.variant)) {
         v.variant = octiVariantCodeFromModeStr(
-            v.mode, v.bases, v.superProngs, v.edgeless);
+            v.mode, v.bases, v.superProngs, v.edgeless, v.twoPrincipals);
     } else {
         v.variant = octiVariantCodeFromModeStr(
-            v.variant, v.bases, v.superProngs, v.edgeless);
+            v.variant, v.bases, v.superProngs, v.edgeless, v.twoPrincipals);
     }
+    const OctiGameMode vModeEarly = parsedModeForRuleDefault(v.mode, v.variant);
+    v.principals = (vModeEarly == GAME_MODE_4) ? (v.twoPrincipals ? 2 : 4) : 2;
     if (j.contains("time_control") && j["time_control"].is_object()) {
         const Json &tc = j["time_control"];
         v.timeControlEnabled = tc.value("enabled", false);
@@ -618,6 +882,8 @@ GameViewData parseGameViewJson(const Json &j)
         static_cast<int>(std::max(v.observers.size(), v.observerHandles.size())));
     v.fen = j.value("fen", "");
     v.turnSeat = j.value("turn_seat", 0);
+    deriveBoardTurnFields(
+        j, v.fen, v.twoPrincipals, v.turnSeat, v.boardTurn, v.boardTurnSeat);
     v.plyCount = j.value("ply_count", 0);
     v.noProgressPlies = j.value("no_progress_plies", 0);
     if (j.contains("moves") && j["moves"].is_array()) {
@@ -670,8 +936,6 @@ GameViewData parseGameViewJson(const Json &j)
     v.idleMs = j.value("idle_ms", static_cast<std::int64_t>(0));
     v.ttlRemainingMs =
         j.value("ttl_remaining_ms", static_cast<std::int64_t>(-1));
-    const Json *cfg =
-        (j.contains("config") && j["config"].is_object()) ? &j["config"] : nullptr;
     const OctiGameMode vMode = parsedModeForRuleDefault(v.mode, v.variant);
     v.noProgressDraw = parseClampedRuleInt(
         j, cfg, "no_progress_draw",
@@ -801,6 +1065,54 @@ GameViewData parseGameViewJson(const Json &j)
             (v.isTournamentRoom && v.disconnectGraceMs == 0);
     }
     return v;
+}
+
+GameEventData parseGameEventJson(const Json &j)
+{
+    GameEventData e;
+    if (!j.is_object()) {
+        return e;
+    }
+    e.seq = j.value("seq", static_cast<std::int64_t>(0));
+    e.type = j.value("type", "");
+    e.atMs = j.value("at_ms", j.value("created_at_ms", static_cast<std::int64_t>(0)));
+    e.mode = j.value("mode", "");
+    e.variant = j.value("variant", "");
+    e.twoPrincipals = parseTwoPrincipalsFromJson(j, nullptr, e.mode, e.variant);
+    const OctiGameMode eMode = parsedModeForRuleDefault(e.mode, e.variant);
+    e.principals = (eMode == GAME_MODE_4) ? (e.twoPrincipals ? 2 : 4) : 2;
+    e.playerUuid = j.value("player_uuid", "");
+    e.handle = j.value("handle", "");
+    e.targetUuid = j.value("target_uuid", "");
+    e.targetHandle = j.value("target_handle", "");
+    e.seat = j.value("seat", 0);
+    e.turnSeat = j.value("turn_seat", 0);
+    deriveBoardTurnFields(
+        j, j.value("fen", ""), e.twoPrincipals, e.turnSeat,
+        e.boardTurn, e.boardTurnSeat);
+    e.ply = j.value("ply", 0);
+    e.move = j.value("move", "");
+    e.clockMs = j.value("clock_ms", static_cast<std::int64_t>(-1));
+    e.elapsedMs = j.value("elapsed_ms", static_cast<std::int64_t>(0));
+    e.scope = j.value("scope", "");
+    e.text = j.value("text", "");
+    e.detail = j.value("detail", "");
+    e.proposal = j.value("proposal", "");
+    e.note = j.value("note", "");
+    e.reason = j.value("reason", "");
+    e.observerPolicy = j.value("observer_policy", "");
+    e.muteChat = j.value("mute_chat", false);
+    e.roomId = j.value("room_id", "");
+    e.result = j.value("result", "");
+    e.termination = j.value("termination", "");
+    e.winnerSeat = j.value("winner_seat", 0);
+    e.isRobot = j.value("is_robot", false);
+    e.robotUuid = j.value("robot_uuid", "");
+    e.robotDescription = j.value("robot_description", j.value("description", ""));
+    e.ownerUuid = j.value("owner_uuid", "");
+    e.ownerHandle = j.value("owner_handle", "");
+    e.avatarUrl = j.value("avatar_url", "");
+    return e;
 }
 
 } // namespace
@@ -2964,11 +3276,16 @@ ApiResult<PlayerProfileInfo> OctiNetworkClient::fetchPlayerProfile(
 
 ApiResult<std::vector<LeaderboardRow>> OctiNetworkClient::fetchLeaderboard(
     const std::string &mode,
-    int limit)
+    int limit,
+    bool playedOnly)
 {
     ApiResult<std::vector<LeaderboardRow>> res;
-    std::string path = "/api/v1/leaderboard?mode=" + urlEncode(mode) +
+    std::string path = "/api/v1/leaderboard?mode=" +
+                       urlEncode(mode.empty() ? std::string("overall") : mode) +
                        "&limit=" + std::to_string(limit);
+    if (playedOnly) {
+        path += "&played_only=1";
+    }
     Impl::RawResponse raw = _impl->doGet(path);
     if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
         Impl::populateError(raw, res);
@@ -2992,8 +3309,69 @@ ApiResult<std::vector<LeaderboardRow>> OctiNetworkClient::fetchLeaderboard(
             row.wins = arr[i].value("wins", 0);
             row.losses = arr[i].value("losses", 0);
             row.draws = arr[i].value("draws", 0);
+            row.ladderGames = arr[i].value("ladder_games", 0);
+            row.ranked = arr[i].value("ranked", row.ladderGames > 0);
+            row.winRate = arr[i].value("win_rate", 0.0);
+            row.eloOverall = arr[i].value("elo_overall", 1200);
+            if (arr[i].contains("ratings")) {
+                row.ratings = parseLadderRatings(arr[i]["ratings"]);
+            }
             res.data.push_back(row);
         }
+    }
+    return res;
+}
+
+ApiResult<RatingHistoryInfo> OctiNetworkClient::fetchRatingHistory(
+    const std::string &actorUuid,
+    bool isRobot,
+    const std::string &ladder,
+    std::int64_t fromSec)
+{
+    ApiResult<RatingHistoryInfo> res;
+    if (actorUuid.empty()) {
+        res.errorMessage = "actor uuid is empty";
+        return res;
+    }
+    std::string path = std::string(isRobot ? "/api/v1/robots/"
+                                           : "/api/v1/users/") +
+                       urlEncode(actorUuid) + "/rating-history?ladder=" +
+                       urlEncode(ladder.empty() ? std::string("OVERALL")
+                                                : ladder) +
+                       "&pool=" + (isRobot ? "2" : "both");
+    if (fromSec > 0) {
+        path += "&from=" + std::to_string(fromSec);
+    }
+    Impl::RawResponse raw = _impl->doGet(path);
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    const Json &j = raw.json;
+    RatingHistoryInfo &d = res.data;
+    d.ladder = j.value("ladder", std::string("OVERALL"));
+    d.uuid = j.value("uuid", "");
+    d.handle = j.value("handle", "");
+    d.isRobot = j.value("is_robot", isRobot);
+    d.fromSec = j.value("from", static_cast<std::int64_t>(0));
+    d.toSec = j.value("to", static_cast<std::int64_t>(0));
+    if (j.contains("pool1_summary")) {
+        d.pool1Summary = parseRatingHistorySummary(j["pool1_summary"]);
+    }
+    if (j.contains("pool2_summary")) {
+        d.pool2Summary = parseRatingHistorySummary(j["pool2_summary"]);
+    } else if (j.contains("summary")) {
+        d.pool2Summary = parseRatingHistorySummary(j["summary"]);
+    }
+    if (j.contains("pool1")) {
+        d.pool1 = parseRatingHistoryPoints(j["pool1"]);
+    }
+    if (j.contains("pool2")) {
+        d.pool2 = parseRatingHistoryPoints(j["pool2"]);
+    } else if (j.contains("history")) {
+        d.pool2 = parseRatingHistoryPoints(j["history"]);
     }
     return res;
 }
@@ -3195,6 +3573,19 @@ GameViewData OctiNetworkClient::parseGameView(
     return parseGameViewJson(j);
 }
 
+GameEventData OctiNetworkClient::parseGameEvent(
+    const std::string &dataJson)
+{
+    if (dataJson.empty()) {
+        return GameEventData();
+    }
+    Json j = Json::parse(dataJson, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        return GameEventData();
+    }
+    return parseGameEventJson(j);
+}
+
 ApiResult<std::int64_t> OctiNetworkClient::postLobbyChat(
     const std::string &text)
 {
@@ -3243,24 +3634,43 @@ ApiResult<CreateTableResponse> OctiNetworkClient::createTable(
     int bases = req.bases;
     bool sp = req.superProngs;
     bool ed = req.edgeless;
+    bool tp = req.twoPrincipals;
+    {
+        const std::string um = toUpperAscii(mode);
+        if (um == "4P2") {
+            tp = true;
+            mode = "4P2";
+            bases = 3;
+        } else if ((um == "4P" || um == "4") && tp) {
+            mode = "4P2";
+            bases = 3;
+        } else if (um != "4P" && um != "4" && um != "4P2") {
+            tp = false;
+        }
+    }
     if (!req.variant.empty()) {
         OctiGameMode vm = GAME_MODE_2;
         int vb = 3;
         bool vsp = false;
         bool ved = false;
-        if (parseOctiVariantCode(req.variant, vm, vb, vsp, ved)) {
+        bool vtp = false;
+        if (parseOctiVariantCode(req.variant, vm, vb, vsp, ved, vtp)) {
+            tp = (vm == GAME_MODE_4) && (vtp || req.twoPrincipals);
             mode = (vm == GAME_MODE_OFK) ? "OFK"
-                 : (vm == GAME_MODE_4)   ? "4P"
+                 : (vm == GAME_MODE_4)   ? (tp ? "4P2" : "4P")
                                          : "2P";
             bases = vb;
             sp = vsp;
             ed = ved;
-            body["variant"] = octiVariantCode(vm, vb, vsp, ved);
+            body["variant"] = octiVariantCode(vm, vb, vsp, ved, tp);
         } else {
             body["variant"] = req.variant;
         }
     }
     body["mode"] = mode;
+    if (tp) {
+        body["principals"] = 2;
+    }
     body["bases"] = bases;
     body["super_prongs"] = sp;
     body["edgeless"] = ed;
@@ -3333,6 +3743,21 @@ ApiResult<bool> OctiNetworkClient::leaveTable(const std::string &roomId,
     Json body = abortIfPly0 ? Json{{"abort_if_ply0", true}} : Json::object();
     Impl::RawResponse raw = _impl->doPost(
         "/api/v1/tables/" + urlEncode(roomId) + "/leave", body);
+    if (!raw.transportOk || raw.status != 200) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data = true;
+    return res;
+}
+
+ApiResult<bool> OctiNetworkClient::vacateSeat(const std::string &roomId)
+{
+    ApiResult<bool> res;
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/tables/" + urlEncode(roomId) + "/vacate", Json::object());
     if (!raw.transportOk || raw.status != 200) {
         Impl::populateError(raw, res);
         return res;
@@ -3444,24 +3869,43 @@ ApiResult<bool> OctiNetworkClient::enqueueMatchmaking(
     int bases = req.bases;
     bool sp = req.superProngs;
     bool ed = req.edgeless;
+    bool tp = req.twoPrincipals;
+    {
+        const std::string um = toUpperAscii(mode);
+        if (um == "4P2") {
+            tp = true;
+            mode = "4P2";
+            bases = 3;
+        } else if ((um == "4P" || um == "4") && tp) {
+            mode = "4P2";
+            bases = 3;
+        } else if (um != "4P" && um != "4" && um != "4P2") {
+            tp = false;
+        }
+    }
     if (!req.variant.empty()) {
         OctiGameMode vm = GAME_MODE_2;
         int vb = 3;
         bool vsp = false;
         bool ved = false;
-        if (parseOctiVariantCode(req.variant, vm, vb, vsp, ved)) {
+        bool vtp = false;
+        if (parseOctiVariantCode(req.variant, vm, vb, vsp, ved, vtp)) {
+            tp = (vm == GAME_MODE_4) && (vtp || req.twoPrincipals);
             mode = (vm == GAME_MODE_OFK) ? "OFK"
-                 : (vm == GAME_MODE_4)   ? "4P"
+                 : (vm == GAME_MODE_4)   ? (tp ? "4P2" : "4P")
                                          : "2P";
             bases = vb;
             sp = vsp;
             ed = ved;
-            body["variant"] = octiVariantCode(vm, vb, vsp, ved);
+            body["variant"] = octiVariantCode(vm, vb, vsp, ved, tp);
         } else {
             body["variant"] = req.variant;
         }
     }
     body["mode"] = mode;
+    if (tp) {
+        body["principals"] = 2;
+    }
     body["bases"] = bases;
     body["super_prongs"] = sp;
     body["edgeless"] = ed;
@@ -3745,12 +4189,15 @@ ApiResult<ArchivedGamesPage> OctiNetworkClient::listArchivedGames(
         int pb = 3;
         bool psp = false;
         bool ped = false;
+        bool ptp = false;
         if (u == "2P" || u == "2P_ALL") {
             path += "&mode=2P";
         } else if (u == "4P_ALL") {
             path += "&mode=4P";
-        } else if (parseOctiVariantCode(u, pm, pb, psp, ped)) {
-            path += "&variant=" + urlEncode(octiVariantCode(pm, pb, psp, ped));
+        } else if (u == "4P2_ALL") {
+            path += "&mode=4P2";
+        } else if (parseOctiVariantCode(u, pm, pb, psp, ped, ptp)) {
+            path += "&variant=" + urlEncode(octiVariantCode(pm, pb, psp, ped, ptp));
         } else {
             path += "&mode=" + urlEncode(mode);
         }
@@ -4035,6 +4482,58 @@ ApiResult<std::string> OctiNetworkClient::exportRobotTokensConf()
     return res;
 }
 
+ApiResult<std::vector<PublicDocInfo>> OctiNetworkClient::fetchPublicDocs()
+{
+    ApiResult<std::vector<PublicDocInfo>> res;
+    res.data = std::vector<PublicDocInfo>();
+    Impl::RawResponse raw = _impl->doGet("/api/v1/docs");
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object() ||
+        !raw.json.contains("docs") || !raw.json["docs"].is_array()) {
+        Impl::populateError(raw, res);
+        if (res.errorCode.empty()) {
+            res.errorCode = "INVALID_RESPONSE";
+            res.errorMessage = "docs index response is malformed";
+        }
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    for (const auto &item : raw.json["docs"]) {
+        if (!item.is_object()) {
+            continue;
+        }
+        PublicDocInfo info;
+        info.slug = item.value("slug", "");
+        info.title = item.value("title", "");
+        info.bytes = item.value("bytes", static_cast<std::int64_t>(0));
+        if (!info.slug.empty()) {
+            res.data.push_back(std::move(info));
+        }
+    }
+    return res;
+}
+
+ApiResult<std::string> OctiNetworkClient::fetchPublicDoc(
+    const std::string &slug)
+{
+    ApiResult<std::string> res;
+    Impl::RawResponse raw = _impl->doGet(
+        "/api/v1/docs/" + urlEncode(slug) + "?format=json");
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object() ||
+        !raw.json.contains("content") || !raw.json["content"].is_string()) {
+        Impl::populateError(raw, res);
+        if (res.errorCode.empty()) {
+            res.errorCode = "INVALID_RESPONSE";
+            res.errorMessage = "docs response is malformed";
+        }
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data = raw.json["content"].get<std::string>();
+    return res;
+}
+
 ApiResult<std::vector<RobotDirectoryEntry>> OctiNetworkClient::fetchRobotsDirectory(
     const std::string &query,
     const std::string &participantType,
@@ -4046,7 +4545,7 @@ ApiResult<std::vector<RobotDirectoryEntry>> OctiNetworkClient::fetchRobotsDirect
     ApiResult<std::vector<RobotDirectoryEntry>> res;
     res.data = std::vector<RobotDirectoryEntry>();
     std::string pType = participantType.empty() ? "all" : participantType;
-    std::string sField = sortField.empty() ? "elo_2p_3b" : sortField;
+    std::string sField = sortField.empty() ? "elo_overall" : sortField;
     int clampedLimit = limit < 1 ? 1 : (limit > 100 ? 100 : limit);
     int clampedOffset = offset < 0 ? 0 : offset;
     std::string path = "/api/v1/robots/directory?participant_type=" + urlEncode(pType) +
@@ -4098,8 +4597,19 @@ ApiResult<std::vector<RobotDirectoryEntry>> OctiNetworkClient::fetchRobotsDirect
             ent.elo2p3b = item.value(
                 "elo_2p_3b", item.value("elo_2p", item.value("elo", 1200)));
             ent.elo2p1b = item.value("elo_2p_1b", 1200);
+            ent.elo4p2 = item.value("elo_4p2", 1200);
             ent.eloOfk = item.value("elo_ofk", 1200);
             ent.elo2p = ent.elo2p3b;
+            ent.eloOverall = item.value("elo_overall", 1200);
+            ent.arenaEloOverall = item.value("arena_elo_overall", 1200);
+            ent.gamesOverall = item.value("games_overall", 0);
+            ent.ladderGames = item.value("ladder_games", ent.gamesOverall);
+            if (item.contains("ratings")) {
+                ent.ratings = parseLadderRatings(item["ratings"]);
+            }
+            if (item.contains("arena_ratings")) {
+                ent.arenaRatings = parseLadderRatings(item["arena_ratings"]);
+            }
             ent.createdAt = item.value("created_at", static_cast<std::int64_t>(0));
             res.data.push_back(std::move(ent));
         }
