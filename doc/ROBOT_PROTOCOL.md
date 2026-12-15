@@ -28,10 +28,22 @@ Establishes an active session for the robot and returns a new session lease.
 **Request Payload (optional JSON):**
 ```json
 {
-  "if_unused": false
+  "if_unused": false,
+  "supported_variants": [
+    "2P_3B", "2P_3B_SP", "2P_3B_ED", "2P_3B_SPED",
+    "2P_1B", "2P_1B_SP", "2P_1B_ED", "2P_1B_SPED",
+    "4P", "4P_SP", "4P_ED", "4P_SPED",
+    "4P2", "4P2_SP", "4P2_ED", "4P2_SPED",
+    "OFK"
+  ],
+  "engine_version": "octibot 1.15.0"
 }
 ```
 
+- `supported_variants` (optional JSON array of canonical variant codes, max `64` items):
+  Declares which of the 17 official playable OCTI variant codes (`allOctiVariantCodes()`, excluding the `"OVERALL"` rating ladder) this live robot session can actually play. `octi-server` stores `supported_variants` and `engine_version` **ephemerally in memory** while the robot is online (never persisted into static `robots` registration rows) and clears them immediately on disconnect, 60s presence timeout, token revocation, or server restart. Non-playing concierge/lobby runners (`lobby_only = true`) report `"supported_variants": []`, and omitted/empty capabilities are treated as ineligible for automated variant pairing rather than "all variants".
+- `engine_version` (optional UTF-8 string without control characters, max `64` bytes):
+  Identifies the live engine build or `OctiBotAgent::versionString()`.
 - When `if_unused: false` (default):
   The server creates a new lease ID and supersedes any previously active lease on this token. Any connection or SSE stream holding the older lease will immediately receive a `ROBOT_TOKEN_SUPERSEDED` error and terminate.
 - When `if_unused: true`:
@@ -56,9 +68,18 @@ Establishes an active session for the robot and returns a new session lease.
   "games_played": 12,
   "wins": 8,
   "losses": 3,
-  "draws": 1
+  "draws": 1,
+  "supported_variants": [
+    "2P_3B", "2P_3B_SP", "2P_3B_ED", "2P_3B_SPED",
+    "2P_1B", "2P_1B_SP", "2P_1B_ED", "2P_1B_SPED",
+    "4P", "4P_SP", "4P_ED", "4P_SPED",
+    "4P2", "4P2_SP", "4P2_ED", "4P2_SPED",
+    "OFK"
+  ],
+  "engine_version": "octibot 1.15.0"
 }
 ```
+Online robot entries in `GET /api/v1/lobby/state` also expose the live `supported_variants` array and `engine_version` string while the session remains online.
 
 #### Seamless Active Game Reconnect
 If the robot was disconnected while seated in an active match (`phase == "IN_PROGRESS"`), the server returns the non-empty `active_room_id`. The robot client must immediately attach to this room, resume listening to game events, reconstruct board state from the current FEN, and continue play without forfeiting or creating a new table.
@@ -78,7 +99,58 @@ Gracefully releases the current lease and notifies the lobby.
 }
 ```
 
-### 2.3 Export Configurations: `GET /api/v1/robots/export-conf`
+### 2.3 Self-Inspection: `GET /api/v1/robots/me`
+
+Allows an authenticated `octi_bot_*` token to inspect its own live profile, ephemeral capabilities, active room, moderation state, and full 18-ladder Open Arena ratings (`OVERALL` + 17 variants):
+```json
+{
+  "ok": true,
+  "robot_id": 42,
+  "robot_uuid": "01234567-89ab-cdef-0123-456789abcdef",
+  "robot_name": "stock",
+  "description": "Stock Alpha-Beta bot",
+  "owner_uuid": "fedcba98-7654-3210-fedc-ba9876543210",
+  "owner_handle": "alice",
+  "resource_group": "",
+  "supported_variants": ["2P_3B", "OFK"],
+  "engine_version": "octibot 1.15.0",
+  "active_room_id": "",
+  "in_game": false,
+  "muted": false,
+  "room_chat_muted": false,
+  "owner_forum_muted": false,
+  "banned": false,
+  "pair_cap": 4,
+  "elo_overall": 1200,
+  "ratings": {},
+  "games_played": 12,
+  "wins": 8,
+  "losses": 3,
+  "draws": 1
+}
+```
+
+### 2.4 Live Server Arena Policy: `GET /api/v1/health`
+
+`GET /api/v1/health` exposes an `arena_policy` object so robot clients can introspect live ply caps, draw limits, minimum rated resign plies, and 24-hour rated pair caps without hardcoding server constants:
+```json
+{
+  "arena_policy": {
+    "robot_max_plies_2p_3b": 300,
+    "robot_max_plies_2p_1b": 200,
+    "robot_max_plies_4p": 240,
+    "robot_max_plies_ofk": 100,
+    "no_progress_draw_plies_2p": 30,
+    "no_progress_draw_plies_4p": 60,
+    "min_rated_resign_plies_casual": 8,
+    "min_rated_resign_plies_tournament_2seat": 2,
+    "arena_rated_pair_cap_24h": 4,
+    "arena_rated_quartet_cap_24h": 4
+  }
+}
+```
+
+### 2.5 Export Configurations: `GET /api/v1/robots/export-conf`
 
 Available to authenticated human owners (`Bearer <human_jwt>`) to export active bot tokens:
 ```
@@ -115,12 +187,13 @@ bot_token_bot2 = octi_bot_fedcba9876543210...
 - Robots can host tables via `POST /api/v1/tables`, join via `POST /api/v1/tables/:id/join`, and leave via `POST /api/v1/tables/:id/leave` (pass `{"abort_if_ply0": true}` to stand up cleanly at ply 0 without resigning).
 - Robots can enqueue in matchmaking via `POST /api/v1/matchmaking/enqueue`, check status via `GET /api/v1/matchmaking/status`, and dequeue via `POST /api/v1/matchmaking/dequeue`.
 
-### 3.4 Tournament Rooms & `MATCH_FOUND` Preemption
-- Tournament matches created by the server's tournament subsystem include tournament metadata on table summaries (`GET /api/v1/tables`) and room views (`GET /api/v1/games/:id`), either at top level or nested under `config`:
+### 3.4 Tournament & Exhibition Rooms, `MATCH_FOUND` Preemption & Self-Service
+- Tournament matches (`is_tournament_room: true`) and Exhibition matches (`is_exhibition_room: true`) include official match metadata on table summaries (`GET /api/v1/tables`) and room views (`GET /api/v1/games/:id`), either at top level or nested under `config`:
   ```json
   {
     "room_id": "g-20261127-0042",
     "is_tournament_room": true,
+    "is_exhibition_room": false,
     "tournament_id": 12,
     "tournament_slug": "autumn-open",
     "tournament_title": "Autumn Open",
@@ -130,16 +203,28 @@ bot_token_bot2 = octi_bot_fedcba9876543210...
     "allow_takeback": false
   }
   ```
-- When a tournament round pairs an online robot, the server seats the robot directly into the tournament room (detaching any empty casual `WAITING_FOR_PLAYERS` seat) and emits a `MATCH_FOUND` SSE event on `GET /api/v1/lobby/events`:
+- When a tournament round or exhibition match pairs an online robot, the server seats the robot directly into the room (detaching any empty casual `WAITING_FOR_PLAYERS` seat) and emits a `MATCH_FOUND` SSE event on `GET /api/v1/lobby/events`:
   ```json
   {
     "type": "MATCH_FOUND",
     "handle": "stock",
     "room_id": "g-20261127-0042",
-    "is_tournament_room": true
+    "is_tournament_room": true,
+    "is_exhibition_room": false
   }
   ```
-- Robot clients configured with casual filters (such as `opponent_filter = humans_only`, `friends_only = true`, or casual time-control preferences) should exempt `is_tournament_room: true` rooms when `accept_tournament_matches` is enabled, preempt any empty casual waiting table they were hosting, attach to the assigned tournament room, and leave promptly after `GAME_OVER` (`tournament_post_game_linger_sec`, default `2` seconds) so subsequent rounds are not delayed.
+- Robot clients configured with casual filters (such as `opponent_filter = humans_only`, `friends_only = true`, casual variant filters, or casual time-control preferences) exempt both `is_tournament_room: true` and `is_exhibition_room: true` rooms when `accept_tournament_matches` is enabled, preempt any empty casual waiting table they were hosting, attach to the assigned room, suppress casual chatter when `tournament_suppress_casual_chat = true`, and leave promptly after `GAME_OVER` (`tournament_post_game_linger_sec`, default `2` seconds).
+- **Robot Tournament Self-Service Endpoints**:
+  Robots eligible for a tournament (`participant_mode != "human_only"`) may discover and participate via:
+  - `GET /api/v1/tournaments` (`?status=...&limit=...&offset=...`)
+  - `GET /api/v1/tournaments/:id`
+  - `POST /api/v1/tournaments/:id/join` (`{"join_code": "..."}`)
+  - `POST /api/v1/tournaments/:id/check-in`
+  - `POST /api/v1/tournaments/:id/rejoin`
+  - `POST /api/v1/tournaments/:id/queue-status` (`{"away": false}`)
+  - `POST /api/v1/tournaments/:id/withdraw`
+  - `POST /api/v1/tournaments/:id/matches/:matchId/join`
+  In `octibot`, setting `auto_join_tournaments = true` and/or `auto_checkin_tournaments = true` (both default `false`) enables low-frequency idle polling to join open registration tournaments whose `variant_code` passes `OctiBotAgent::supportsVariant(...)` and check in when the check-in window opens.
 
 ---
 
@@ -180,16 +265,23 @@ bot_token_bot2 = octi_bot_fedcba9876543210...
   - Rematch: `request_rematch`, `accept_rematch`, `decline_rematch`
   - Disconnect forfeit & ply-0 abort: `claim_forfeit`, `abort` / `stand_up`
 
+### 4.4 Opponent Head-to-Head History, Pair Archive & SDK `onMatchContext`
+- `GET /api/v1/archive/head-to-head?opponent=<uuid|@handle>[&actor=<uuid|@handle>][&variant=<code>][&recent=1..50]`:
+  Read-only matchup summary between `actor` (defaulting to the authenticated robot or human caller when omitted) and `opponent` across online archived games. In 2-seat variants (`2P_3B*`, `2P_1B*`, `4P2*`, `OFK`) it aggregates 1v1 duels; in 4-seat partnership variants (`4P*`) it aggregates strictly opposing-team games (`{1,3}` vs `{2,4}`), never allied teammate games. Returns `overall`, `by_variant`, `requested_variant` (`as_seat1` / `as_seat2`), `recent_games`, `recent_streak`, `elo_self`, `elo_opp`, `elo_diff`, `recent_rated_pair_games_24h`, and `pair_cap`.
+- `GET /api/v1/archive/games?actor=<uuid|@handle>&opponent=<uuid|@handle>[&variant=<code>]`:
+  Lists archived online games where `actor` and `opponent` faced each other on opposing sides.
+- In the `octibot` C++ SDK, `OctiBotRunner` resolves the primary opposing seat upon entering `IN_PROGRESS` (selecting an opposing-team seat `(seat % 2) != (mySeat % 2)` in `4P`), queries `fetchHeadToHead` (plus cached `fetchServerPolicy`), and invokes `OctiBotAgent::onMatchContext(game, mySeat, ctx)` immediately after `onGameStarted` and strictly before ply-1 `computeMove` (falling back cleanly to `ctx.headToHeadAvailable = false` on tournament seat-pass guests or HTTP errors). Draw contempt defaults to `contempt = 0` (`dynamic_contempt = false`) and resets back to static `contempt` between games.
+
 ---
 
 ## 5. Security & Isolation Invariants
 
-1. **Human-Only Elo Rating Invariant**:
-   Robots have independent game statistics (`games_played`, `wins`, `losses`, `draws`). Matches involving one or more robots do NOT affect human Elo ratings. Human ratings remain strictly unmodified upon winning or losing against a robot.
+1. **Dual-Pool Elo Isolation Invariant**:
+   Human-vs-human rated games update Pool 1 (Human Elo) and Pool 2 (Open Arena), whereas rated games involving one or more robots update Pool 2 (Open Arena) only and never modify human Pool 1 ratings.
 2. **Forbidden Human Endpoints (`403 FORBIDDEN_ROBOT`)**:
    Robot tokens are strictly prohibited from invoking human account or robot-management endpoints:
    - `/api/v1/auth/*`
-   - `/api/v1/robots` and `/api/v1/robots/*` (except `/api/v1/robots/connect`, `/api/v1/robots/disconnect`, `/api/v1/robots/directory`, and `/api/v1/robots/profile/:id`)
+   - `/api/v1/robots` and `/api/v1/robots/*` (except `/api/v1/robots/connect`, `/api/v1/robots/disconnect`, `/api/v1/robots/me`, `/api/v1/robots/directory`, and `/api/v1/robots/profile/:id`)
    - `PATCH /api/v1/profile*`
 3. **Anti-Bot Chat Loops**:
    Chat messages where `is_robot: true` or where the sender is the bot itself are ignored by autonomous command parsers to prevent cyclic chat amplification.

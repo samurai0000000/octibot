@@ -2666,6 +2666,8 @@ struct OctiBotEngine::SearchThreadState {
     std::array<std::array<std::int32_t, HISTORY_SIZE>, 5> history{};
     BotSearchDiagnostics diag{};
     const std::atomic<long> *sharedDeadlineMs = nullptr;
+    OctiPlayer rootTurn = PLAYER_UNDEF;
+    int contemptCp = 0;
 };
 
 template <typename ThreadStatePtr>
@@ -2950,6 +2952,8 @@ OctiBotEngine::OctiBotEngine(const OctiBotEngine &other)
     , _ttSizeLog2(other._ttSizeLog2)
     , _ttMask(other._ttMask)
     , _tt(other._tt)
+    , _lastSearchRootTeam(other._lastSearchRootTeam)
+    , _ttClearGen(other._ttClearGen)
     , _lastDiagnostics(other._lastDiagnostics)
     , _leafEvaluator(other._leafEvaluator)
     , _stopSearch(false)
@@ -2970,6 +2974,8 @@ OctiBotEngine &OctiBotEngine::operator=(const OctiBotEngine &other)
         _ttSizeLog2 = other._ttSizeLog2;
         _ttMask = other._ttMask;
         _tt = other._tt;
+        _lastSearchRootTeam = other._lastSearchRootTeam;
+        _ttClearGen = other._ttClearGen;
         _lastDiagnostics = other._lastDiagnostics;
         _leafEvaluator = other._leafEvaluator;
         _stopSearch.store(false, std::memory_order_relaxed);
@@ -2988,6 +2994,8 @@ void OctiBotEngine::resetSearchState(std::uint64_t rngSeed)
     _ttSizeLog2 = clampTtSizeLog2(_profile.ttSizeLog2);
     _ttMask = (std::size_t{1} << _ttSizeLog2) - 1;
     _tt.assign(std::size_t{1} << _ttSizeLog2, TranspositionEntry{});
+    _lastSearchRootTeam = -1;
+    ++_ttClearGen;
     _lastDiagnostics = BotSearchDiagnostics();
     _stopSearch.store(false, std::memory_order_relaxed);
     _liveDepthReached.store(0, std::memory_order_relaxed);
@@ -3234,7 +3242,30 @@ void OctiBotEngine::ensureTranspositionTableSize()
         _tt.assign(desiredSize, TranspositionEntry{});
         _ttSizeLog2 = clampedLog2;
         _ttMask = desiredSize - 1;
+        _lastSearchRootTeam = -1;
+        ++_ttClearGen;
     }
+}
+
+void OctiBotEngine::clearTranspositionTable()
+{
+    ensureTranspositionTableSize();
+    if (!_tt.empty()) {
+        _tt.assign(_tt.size(), TranspositionEntry{});
+    }
+    _lastSearchRootTeam = -1;
+    ++_ttClearGen;
+}
+
+std::size_t OctiBotEngine::transpositionTablePopulatedCount() const noexcept
+{
+    std::size_t count = 0;
+    for (const auto &e : _tt) {
+        if (e.key != 0ULL) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 std::uint64_t OctiBotEngine::lookupTranspositionBestMoveKey(const OctiBoard &board) const
@@ -3275,6 +3306,7 @@ std::uint64_t OctiBotEngine::lookupTranspositionBestMoveKey(const OctiBoard &boa
 
 void OctiBotEngine::setDifficulty(BotDifficulty d)
 {
+    const int oldContempt = _profile.contemptCp;
     _difficulty = d;
     int oldBudget = _timeBudgetMs;
     bool wasCustom = _customTimeBudget;
@@ -3287,6 +3319,9 @@ void OctiBotEngine::setDifficulty(BotDifficulty d)
         _timeBudgetMs = _profile.timeBudgetMs;
     }
     ensureTranspositionTableSize();
+    if (_profile.contemptCp != oldContempt) {
+        clearTranspositionTable();
+    }
 }
 
 BotDifficulty OctiBotEngine::difficulty() const
@@ -3296,9 +3331,14 @@ BotDifficulty OctiBotEngine::difficulty() const
 
 void OctiBotEngine::setTuningProfile(const BotTuningProfile &profile)
 {
+    const int oldContempt = _profile.contemptCp;
     _profile = profile;
-    _timeBudgetMs = profile.timeBudgetMs;
+    _profile.contemptCp = std::clamp(_profile.contemptCp, -500, 500);
+    _timeBudgetMs = _profile.timeBudgetMs;
     ensureTranspositionTableSize();
+    if (_profile.contemptCp != oldContempt) {
+        clearTranspositionTable();
+    }
 }
 
 const BotTuningProfile &OctiBotEngine::tuningProfile() const
@@ -4956,6 +4996,46 @@ private:
 
 } // namespace
 
+namespace {
+
+inline int clampDrawContemptCp(int rawCp) noexcept
+{
+    return std::clamp(rawCp, -500, 500);
+}
+
+inline int rootTeamIndexForPlayer(OctiGameMode mode, OctiPlayer p) noexcept
+{
+    if (p == PLAYER_A) {
+        return 0;
+    }
+    if (p == PLAYER_B) {
+        return 1;
+    }
+    if (mode == GAME_MODE_4) {
+        if (p == PLAYER_C) {
+            return 0;
+        }
+        if (p == PLAYER_D) {
+            return 1;
+        }
+    }
+    return -1;
+}
+
+inline int drawTerminalScore(OctiGameMode mode,
+                             OctiPlayer rootTurn,
+                             OctiPlayer perspective,
+                             int contemptCp) noexcept
+{
+    if (contemptCp == 0 || rootTurn == PLAYER_UNDEF || perspective == PLAYER_UNDEF) {
+        return 0;
+    }
+    const int clamped = clampDrawContemptCp(contemptCp);
+    return areAlliedPlayers(mode, perspective, rootTurn) ? -clamped : clamped;
+}
+
+} // namespace
+
 int OctiBotEngine::quiesce(OctiBoard &scratchBoard,
                            int qDepth,
                            int ply,
@@ -4982,7 +5062,8 @@ int OctiBotEngine::quiesce(OctiBoard &scratchBoard,
     if (game->isGameOver()) {
         OctiPlayer w = game->getWinner();
         if (w == PLAYER_UNDEF) {
-            return 0;
+            return drawTerminalScore(
+                mode, state.rootTurn, currentPerspective, state.contemptCp);
         }
         return areAlliedPlayers(mode, w, currentPerspective)
             ? (WIN_SCORE - ply)
@@ -5133,7 +5214,8 @@ int OctiBotEngine::quiesce(OctiBoard &scratchBoard,
         int val = 0;
         if (game->isGameOver()) {
             OctiPlayer w = game->getWinner();
-            val = (w == PLAYER_UNDEF) ? 0
+            val = (w == PLAYER_UNDEF)
+                ? drawTerminalScore(mode, state.rootTurn, turn, state.contemptCp)
                 : (areAlliedPlayers(mode, w, turn)
                     ? (WIN_SCORE - (ply + 1))
                     : (-WIN_SCORE + (ply + 1)));
@@ -5212,7 +5294,8 @@ int OctiBotEngine::negamax(OctiBoard &scratchBoard,
     if (game->isGameOver()) {
         OctiPlayer w = game->getWinner();
         if (w == PLAYER_UNDEF) {
-            return 0;
+            return drawTerminalScore(
+                mode, state.rootTurn, currentPerspective, state.contemptCp);
         }
         return areAlliedPlayers(mode, w, currentPerspective)
             ? (WIN_SCORE - ply)
@@ -5465,7 +5548,8 @@ int OctiBotEngine::negamax(OctiBoard &scratchBoard,
         int val = 0;
         if (game->isGameOver()) {
             OctiPlayer w = game->getWinner();
-            val = (w == PLAYER_UNDEF) ? 0
+            val = (w == PLAYER_UNDEF)
+                ? drawTerminalScore(mode, state.rootTurn, turn, state.contemptCp)
                 : (areAlliedPlayers(mode, w, turn)
                     ? (WIN_SCORE - (ply + 1))
                     : (-WIN_SCORE + (ply + 1)));
@@ -5802,9 +5886,19 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
     int maxTargetDepth = _profile.maxSearchDepth;
     int completedDepth = 0;
 
+    const int effContemptCp = clampDrawContemptCp(_profile.contemptCp);
+    const int rootTeam = rootTeamIndexForPlayer(mode, rootTurn);
+    if (effContemptCp != 0 && _lastSearchRootTeam >= 0 && rootTeam >= 0 &&
+        _lastSearchRootTeam != rootTeam) {
+        clearTranspositionTable();
+    }
+    _lastSearchRootTeam = rootTeam;
+
     std::atomic<long> sharedDeadlineMs{deadlineMs};
     std::unique_ptr<SearchThreadState> mainState = std::make_unique<SearchThreadState>();
     mainState->sharedDeadlineMs = &sharedDeadlineMs;
+    mainState->rootTurn = rootTurn;
+    mainState->contemptCp = effContemptCp;
     std::vector<std::unique_ptr<SearchThreadState>> helperStates;
 
     // Lazy SMP: spawn helper threads if budget >= 500ms and lazySmpThreads > 1
@@ -5820,6 +5914,8 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
             for (int t = 1; t < numThreads; ++t) {
                 auto hs = std::make_unique<SearchThreadState>();
                 hs->sharedDeadlineMs = &sharedDeadlineMs;
+                hs->rootTurn = rootTurn;
+                hs->contemptCp = effContemptCp;
                 helperStates.push_back(std::move(hs));
             }
             const std::vector<OctiMove> initialCandidates = rootCandidates;
@@ -5921,7 +6017,9 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
                                 int score = 0;
                                 if (tGame->isGameOver()) {
                                     OctiPlayer w = tGame->getWinner();
-                                    score = (w == PLAYER_UNDEF) ? 0
+                                    score = (w == PLAYER_UNDEF)
+                                        ? drawTerminalScore(
+                                              mode, rootTurn, rootTurn, hState->contemptCp)
                                         : (areAlliedPlayers(mode, w, rootTurn)
                                             ? (WIN_SCORE - 1)
                                             : (-WIN_SCORE + 1));
@@ -6002,7 +6100,8 @@ std::string OctiBotEngine::chooseMove(const OctiBoard &board,
         int score = 0;
         if (game->isGameOver()) {
             OctiPlayer w = game->getWinner();
-            score = (w == PLAYER_UNDEF) ? 0
+            score = (w == PLAYER_UNDEF)
+                ? drawTerminalScore(mode, rootTurn, rootTurn, effContemptCp)
                 : (areAlliedPlayers(mode, w, rootTurn)
                     ? (WIN_SCORE - 1)
                     : (-WIN_SCORE + 1));
@@ -6466,8 +6565,17 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
 
     int completedDepth = 0;
     int bestScore = -INF_SCORE;
+    const int effContemptCp = clampDrawContemptCp(_profile.contemptCp);
+    const int rootTeam = rootTeamIndexForPlayer(mode, rootTurn);
+    if (effContemptCp != 0 && _lastSearchRootTeam >= 0 && rootTeam >= 0 &&
+        _lastSearchRootTeam != rootTeam) {
+        clearTranspositionTable();
+    }
+    _lastSearchRootTeam = rootTeam;
 
     std::unique_ptr<SearchThreadState> mainState = std::make_unique<SearchThreadState>();
+    mainState->rootTurn = rootTurn;
+    mainState->contemptCp = effContemptCp;
     std::vector<std::unique_ptr<SearchThreadState>> helperStates;
 
     _stopSearch.store(false, std::memory_order_relaxed);
@@ -6480,7 +6588,10 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
         if (numThreads > 1) {
             helperStates.reserve(static_cast<std::size_t>(numThreads - 1));
             for (int t = 1; t < numThreads; ++t) {
-                helperStates.push_back(std::make_unique<SearchThreadState>());
+                auto hs = std::make_unique<SearchThreadState>();
+                hs->rootTurn = rootTurn;
+                hs->contemptCp = effContemptCp;
+                helperStates.push_back(std::move(hs));
             }
             const std::vector<OctiMove> initialCandidates = rootCandidates;
             const bool diversifyHelpers = _profile.lazySmpDiversifyHelpers;
@@ -6594,7 +6705,8 @@ std::vector<BookMoveScore> OctiBotEngine::searchTopMovesForBook(
             int score = 0;
             if (game->isGameOver()) {
                 OctiPlayer w = game->getWinner();
-                score = (w == PLAYER_UNDEF) ? 0
+                score = (w == PLAYER_UNDEF)
+                    ? drawTerminalScore(mode, rootTurn, rootTurn, effContemptCp)
                     : (areAlliedPlayers(mode, w, rootTurn)
                         ? (WIN_SCORE - 1)
                         : (-WIN_SCORE + 1));

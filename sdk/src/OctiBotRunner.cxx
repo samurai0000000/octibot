@@ -363,6 +363,7 @@ static bool isBooleanConfigKey(const std::string &key) {
         "lazy_smp_stagger_helpers",
         "fix_stack_and_home_eval_mirage",
         "fix_4p_coalition_eval",
+        "dynamic_contempt",
         "friends_only",
         "host_super_prongs",
         "host_edgeless",
@@ -375,6 +376,8 @@ static bool isBooleanConfigKey(const std::string &key) {
         "timed_variant_aware",
         "timed_soft_stop",
         "accept_tournament_matches",
+        "auto_join_tournaments",
+        "auto_checkin_tournaments",
         "tournament_suppress_casual_chat",
         "server_use_ssl",
         "allow_supersede",
@@ -496,6 +499,8 @@ static std::map<std::string, std::string> buildEffectiveConfigMapImpl(
     effectiveDefaults["claim_forfeit_delay_sec"] = std::to_string(cfg.getInt("claim_forfeit_delay_sec", 10));
     effectiveDefaults["min_move_think_ms"] = std::to_string(cfg.getInt("min_move_think_ms", 0));
     effectiveDefaults["accept_tournament_matches"] = cfg.getBool("accept_tournament_matches", true) ? "true" : "false";
+    effectiveDefaults["auto_join_tournaments"] = cfg.getBool("auto_join_tournaments", false) ? "true" : "false";
+    effectiveDefaults["auto_checkin_tournaments"] = cfg.getBool("auto_checkin_tournaments", false) ? "true" : "false";
     effectiveDefaults["tournament_post_game_linger_sec"] =
         std::to_string(std::max(0, cfg.getInt("tournament_post_game_linger_sec", 2)));
     effectiveDefaults["tournament_suppress_casual_chat"] =
@@ -503,6 +508,8 @@ static std::map<std::string, std::string> buildEffectiveConfigMapImpl(
 
     // 3. Runner & locked defaults
     effectiveDefaults["algorithm"] = cfg.getString("algorithm", "alpha_beta");
+    effectiveDefaults["dynamic_contempt"] = cfg.getBool("dynamic_contempt", false) ? "true" : "false";
+    effectiveDefaults["capability_variants"] = cfg.getString("capability_variants", "");
     effectiveDefaults["publish_move_telemetry"] = pubTelemetry ? "true" : "false";
     effectiveDefaults["announce_move_search_chat"] = announceSearchChat ? "true" : "false";
     effectiveDefaults["greeting_lobby"] = cfg.getString("greeting_lobby", "Hello! I am an automated OCTI robot player.");
@@ -571,7 +578,10 @@ bool OctiBotRunner::isPolicyOnlyConfigKey(const std::string &key) {
         "max_initial_time_sec",
         "min_increment_sec",
         "tournament_post_game_linger_sec",
-        "tournament_suppress_casual_chat"
+        "tournament_suppress_casual_chat",
+        "auto_join_tournaments",
+        "auto_checkin_tournaments",
+        "capability_variants"
     };
     if (kExactPolicyOnlyKeys.count(key) > 0) {
         return true;
@@ -583,6 +593,146 @@ bool OctiBotRunner::isPolicyOnlyConfigKey(const std::string &key) {
         return true;
     }
     return false;
+}
+
+static bool parseCapabilityVariantsOverride(const std::string &raw,
+                                            std::vector<std::string> &outVariants,
+                                            std::string &errorOut) {
+    outVariants.clear();
+    errorOut.clear();
+
+    std::size_t b = 0;
+    while (b < raw.size() && std::isspace(static_cast<unsigned char>(raw[b]))) {
+        ++b;
+    }
+    std::size_t e = raw.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) {
+        --e;
+    }
+    if (e <= b) {
+        return true;
+    }
+    const std::string trimmed = raw.substr(b, e - b);
+    std::vector<std::string> tokens;
+    std::size_t start = 0;
+    while (start <= trimmed.size()) {
+        const std::size_t comma = trimmed.find(',', start);
+        if (comma == std::string::npos) {
+            tokens.push_back(trimmed.substr(start));
+            break;
+        }
+        tokens.push_back(trimmed.substr(start, comma - start));
+        start = comma + 1;
+    }
+    return normalizeSupportedVariants(tokens, outVariants, errorOut);
+}
+
+static inline bool isOfficialMatchRoom(const TableSummaryInfo &t) noexcept {
+    return t.isTournamentRoom || t.isExhibitionRoom;
+}
+
+static inline bool isOfficialMatchRoom(const GameViewData &v) noexcept {
+    return v.isTournamentRoom || v.isExhibitionRoom;
+}
+
+static std::string sanitizeConnectEngineVersion(const std::string &raw,
+                                                bool stripCompiledSuffixIfLong) {
+    static constexpr std::size_t kMaxBytes = 64;
+    std::string cleaned;
+    cleaned.reserve(raw.size());
+    bool lastWasSpace = true;
+    std::size_t i = 0;
+    while (i < raw.size()) {
+        const unsigned char c0 = static_cast<unsigned char>(raw[i]);
+        if (c0 < 0x20u || c0 == 0x7Fu) {
+            if (!lastWasSpace) {
+                cleaned.push_back(' ');
+                lastWasSpace = true;
+            }
+            ++i;
+            continue;
+        }
+        if (c0 == ' ') {
+            if (!lastWasSpace) {
+                cleaned.push_back(' ');
+                lastWasSpace = true;
+            }
+            ++i;
+            continue;
+        }
+        if (c0 < 0x80u) {
+            cleaned.push_back(static_cast<char>(c0));
+            lastWasSpace = false;
+            ++i;
+            continue;
+        }
+        std::size_t seqLen = 0;
+        if ((c0 & 0xE0u) == 0xC0u && c0 >= 0xC2u) {
+            seqLen = 2;
+        } else if ((c0 & 0xF0u) == 0xE0u) {
+            seqLen = 3;
+        } else if ((c0 & 0xF8u) == 0xF0u && c0 <= 0xF4u) {
+            seqLen = 4;
+        }
+        bool validSeq = (seqLen >= 2 && i + seqLen <= raw.size());
+        if (validSeq) {
+            for (std::size_t k = 1; k < seqLen; ++k) {
+                const unsigned char ck = static_cast<unsigned char>(raw[i + k]);
+                if ((ck & 0xC0u) != 0x80u) {
+                    validSeq = false;
+                    break;
+                }
+            }
+            if (validSeq && seqLen == 3) {
+                const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+                if ((c0 == 0xE0u && c1 < 0xA0u) ||
+                    (c0 == 0xEDu && c1 >= 0xA0u)) {
+                    validSeq = false;
+                }
+            } else if (validSeq && seqLen == 4) {
+                const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+                if ((c0 == 0xF0u && c1 < 0x90u) ||
+                    (c0 == 0xF4u && c1 >= 0x90u)) {
+                    validSeq = false;
+                }
+            }
+        }
+        if (validSeq) {
+            cleaned.append(raw, i, seqLen);
+            lastWasSpace = false;
+            i += seqLen;
+        } else {
+            cleaned.push_back('?');
+            lastWasSpace = false;
+            ++i;
+        }
+    }
+    while (!cleaned.empty() && cleaned.back() == ' ') {
+        cleaned.pop_back();
+    }
+
+    if (cleaned.size() > kMaxBytes && stripCompiledSuffixIfLong) {
+        const std::size_t paren = cleaned.find(" (compiled ");
+        if (paren != std::string::npos && paren > 0 && paren <= kMaxBytes) {
+            cleaned.erase(paren);
+            while (!cleaned.empty() && cleaned.back() == ' ') {
+                cleaned.pop_back();
+            }
+        }
+    }
+
+    if (cleaned.size() > kMaxBytes) {
+        std::size_t cut = kMaxBytes;
+        while (cut > 0 &&
+               (static_cast<unsigned char>(cleaned[cut]) & 0xC0u) == 0x80u) {
+            --cut;
+        }
+        cleaned.erase(cut);
+        while (!cleaned.empty() && cleaned.back() == ' ') {
+            cleaned.pop_back();
+        }
+    }
+    return cleaned;
 }
 
 bool OctiBotRunner::configKeysRequireAgentReconfigure(
@@ -614,6 +764,13 @@ bool OctiBotRunner::applyConfigUpdates(const std::map<std::string, std::string> 
         if (kv.first == "host_variants") {
             std::vector<HostVariantSpec> specs;
             if (!OctiBotPolicyEngine::parseHostVariants(kv.second, specs, errorOut)) {
+                return false;
+            }
+        }
+
+        if (kv.first == "capability_variants") {
+            std::vector<std::string> capVars;
+            if (!parseCapabilityVariantsOverride(kv.second, capVars, errorOut)) {
                 return false;
             }
         }
@@ -667,6 +824,8 @@ bool OctiBotRunner::applyConfigUpdates(const std::map<std::string, std::string> 
             _announceMoveSearchChat = _config.getBool("announce_move_search_chat", true);
         } else if (k == "table_behavior") {
             _policy.setTableBehavior(v);
+        } else if (k == "auto_join_tournaments" || k == "auto_checkin_tournaments") {
+            _lastTournamentPollMs = 0;
         }
     }
 
@@ -761,9 +920,82 @@ OctiBotEngine &StockAlphaBetaAgent::ensureEngine() {
         if (!_engine) {
             _engine = std::make_unique<OctiBotEngine>();
         }
-        _engine->setTuningProfile(_profile);
+        BotTuningProfile initProf;
+        {
+            std::lock_guard<std::mutex> cfgLock(_configMutex);
+            initProf = _profile;
+        }
+        const int effCp =
+            std::clamp(_effectiveContemptCp.load(std::memory_order_acquire), -500, 500);
+        initProf.contemptCp = effCp;
+        _engine->setTuningProfile(initProf);
+        _appliedEngineContemptCp.store(effCp, std::memory_order_release);
+        _pendingTtClear.store(false, std::memory_order_release);
     }
     return *_engine;
+}
+
+int StockAlphaBetaAgent::computeDynamicContemptCp(const BotMatchContext &ctx,
+                                                  int baseContemptCp) noexcept {
+    const int clampedBase = std::clamp(baseContemptCp, -500, 500);
+    if (!ctx.headToHeadAvailable && ctx.eloDiff == 0) {
+        return clampedBase;
+    }
+    const int eloCp = std::clamp(ctx.eloDiff / 2, -175, 175);
+    int h2hCp = 0;
+    if (ctx.headToHeadAvailable) {
+        const HeadToHeadRecordStats &rec =
+            (ctx.h2h.requestedVariant.games > 0)
+                ? ctx.h2h.requestedVariant
+                : ctx.h2h.overall;
+        if (rec.games > 0) {
+            const double edge =
+                static_cast<double>(rec.wins - rec.losses) /
+                static_cast<double>(rec.games + 4);
+            h2hCp = static_cast<int>(std::llround(150.0 * edge));
+        }
+    }
+    return std::clamp(clampedBase + eloCp + h2hCp, -250, 250);
+}
+
+void StockAlphaBetaAgent::setEffectiveMatchContemptCp(int contemptCp) {
+    const int clamped = std::clamp(contemptCp, -500, 500);
+    const int prevEff =
+        _effectiveContemptCp.exchange(clamped, std::memory_order_acq_rel);
+    const int appliedCp =
+        _appliedEngineContemptCp.load(std::memory_order_acquire);
+    if (prevEff == clamped && appliedCp == clamped &&
+        !_pendingTtClear.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::unique_lock<std::mutex> engLock(_engineMutex, std::try_to_lock);
+    if (engLock.owns_lock()) {
+        const bool needClear =
+            _pendingTtClear.exchange(false, std::memory_order_acq_rel) ||
+            (_appliedEngineContemptCp.load(std::memory_order_acquire) != clamped) ||
+            (prevEff != clamped);
+        if (_engine) {
+            if (needClear) {
+                _engine->clearTranspositionTable();
+            }
+            BotTuningProfile profSnap;
+            {
+                std::lock_guard<std::mutex> cfgLock(_configMutex);
+                profSnap = _profile;
+            }
+            profSnap.contemptCp = clamped;
+            _engine->setTuningProfile(profSnap);
+        }
+        _appliedEngineContemptCp.store(clamped, std::memory_order_release);
+    } else {
+        _pendingTtClear.store(true, std::memory_order_release);
+    }
+}
+
+void StockAlphaBetaAgent::resetEffectiveContemptToStatic() {
+    setEffectiveMatchContemptCp(
+        _staticContemptCp.load(std::memory_order_acquire));
 }
 
 StockAlphaBetaAgent::StockAlphaBetaAgent(const OctiBotConfigStore &config) {
@@ -771,21 +1003,88 @@ StockAlphaBetaAgent::StockAlphaBetaAgent(const OctiBotConfigStore &config) {
 }
 
 void StockAlphaBetaAgent::onConfigure(const OctiBotConfigStore &config) {
-    applyConfigToTuningProfile(config, _profile);
-    _timedClockPolicy = TimedClockBudgetPolicy{};
-    applyConfigToTimedClockPolicy(config, _timedClockPolicy);
-    _verbosity = config.getVerbosityLevel(2);
-    if (_engine) {
-        _engine->setTuningProfile(_profile);
+    int staticCp = 0;
+    BotTuningProfile profSnap;
+    {
+        std::lock_guard<std::mutex> cfgLock(_configMutex);
+        applyConfigToTuningProfile(config, _profile);
+        _profile.contemptCp = std::clamp(_profile.contemptCp, -500, 500);
+        _timedClockPolicy = TimedClockBudgetPolicy{};
+        applyConfigToTimedClockPolicy(config, _timedClockPolicy);
+        _verbosity = config.getVerbosityLevel(2);
+        staticCp = _profile.contemptCp;
+        profSnap = _profile;
+    }
+    const bool dyn = config.getBool("dynamic_contempt", false);
+    _staticContemptCp.store(staticCp, std::memory_order_release);
+    _dynamicContempt.store(dyn, std::memory_order_release);
+    const int prevEff =
+        _effectiveContemptCp.exchange(staticCp, std::memory_order_acq_rel);
+
+    std::unique_lock<std::mutex> engLock(_engineMutex, std::try_to_lock);
+    if (engLock.owns_lock()) {
+        const bool needClear =
+            _pendingTtClear.exchange(false, std::memory_order_acq_rel) ||
+            (_appliedEngineContemptCp.load(std::memory_order_acquire) != staticCp) ||
+            (prevEff != staticCp);
+        if (_engine) {
+            if (needClear) {
+                _engine->clearTranspositionTable();
+            }
+            _engine->setTuningProfile(profSnap);
+        }
+        _appliedEngineContemptCp.store(staticCp, std::memory_order_release);
+    } else if (prevEff != staticCp ||
+               _appliedEngineContemptCp.load(std::memory_order_acquire) != staticCp) {
+        _pendingTtClear.store(true, std::memory_order_release);
     }
 }
 
+void StockAlphaBetaAgent::onGameStarted(const GameViewData &game,
+                                        int mySeat,
+                                        std::string &outGreetingChat) {
+    (void) game;
+    (void) mySeat;
+    (void) outGreetingChat;
+    resetEffectiveContemptToStatic();
+}
+
+void StockAlphaBetaAgent::onMatchContext(const GameViewData &game,
+                                         int mySeat,
+                                         const BotMatchContext &ctx) {
+    (void) game;
+    (void) mySeat;
+    const int baseCp = _staticContemptCp.load(std::memory_order_acquire);
+    if (!_dynamicContempt.load(std::memory_order_acquire)) {
+        setEffectiveMatchContemptCp(baseCp);
+        return;
+    }
+    if (!ctx.headToHeadAvailable && ctx.eloDiff == 0) {
+        setEffectiveMatchContemptCp(baseCp);
+        return;
+    }
+    setEffectiveMatchContemptCp(computeDynamicContemptCp(ctx, baseCp));
+}
+
+void StockAlphaBetaAgent::onGameOver(const GameViewData &game, int mySeat) {
+    (void) game;
+    (void) mySeat;
+    resetEffectiveContemptToStatic();
+}
+
 BotResourceRequirements StockAlphaBetaAgent::resourceRequirements() const {
+    int lazySmpThreads = 1;
+    int ttSizeLog2 = 18;
+    {
+        std::lock_guard<std::mutex> cfgLock(_configMutex);
+        lazySmpThreads = _profile.lazySmpThreads;
+        ttSizeLog2 = _profile.ttSizeLog2;
+    }
     BotResourceRequirements req;
-    req.cpuThreads = std::max(1, _profile.lazySmpThreads);
+    req.cpuThreads = std::max(1, lazySmpThreads);
     req.usesGpu = false;
     req.gpuStreams = 0;
-    const int ttLog2 = std::clamp(_profile.ttSizeLog2, 12, 26);
+    const int ttLog2 = std::clamp(ttSizeLog2, 12, 26);
     const std::uint64_t ttBytes =
         (std::uint64_t{1} << ttLog2) *
         static_cast<std::uint64_t>(OctiBotEngine::transpositionEntrySize());
@@ -804,16 +1103,37 @@ std::string StockAlphaBetaAgent::computeMove(const OctiBoard &board,
                                             BotMoveTelemetry *outTelemetry) {
     (void) mySeat;
 
-    BotTuningProfile searchProfile = _profile;
+    BotTuningProfile searchProfile;
+    TimedClockBudgetPolicy clockPol;
+    int verbositySnap = 2;
+    {
+        std::lock_guard<std::mutex> cfgLock(_configMutex);
+        searchProfile = _profile;
+        clockPol = _timedClockPolicy;
+        verbositySnap = _verbosity;
+    }
+    const int effContempt =
+        std::clamp(_effectiveContemptCp.load(std::memory_order_acquire), -500, 500);
+    searchProfile.contemptCp = effContempt;
+
     const int currentPly = std::max(
         0, std::max(game.plyCount, static_cast<int>(game.moves.size())));
     const TimedMoveBudgetBreakdown budget = computeClockManagedMoveBudget(
-        _timedClockPolicy, _profile.timeBudgetMs, game, remainingClockMs, currentPly);
+        clockPol, searchProfile.timeBudgetMs, game, remainingClockMs, currentPly);
     searchProfile.timeBudgetMs = budget.allocatedBudgetMs;
-    const bool useTimedSoftStop = effectiveTimedSoftStop(_timedClockPolicy, game);
+    const bool useTimedSoftStop = effectiveTimedSoftStop(clockPol, game);
     searchProfile.timedSoftStop = useTimedSoftStop;
+
+    std::lock_guard<std::mutex> engLock(_engineMutex);
     OctiBotEngine &eng = ensureEngine();
+    const bool needClear =
+        _pendingTtClear.exchange(false, std::memory_order_acq_rel) ||
+        (_appliedEngineContemptCp.load(std::memory_order_acquire) != effContempt);
+    if (needClear) {
+        eng.clearTranspositionTable();
+    }
     eng.setTuningProfile(searchProfile);
+    _appliedEngineContemptCp.store(effContempt, std::memory_order_release);
 
     if (_progressCallback) {
         _progressCallback(0, 0, 0);
@@ -822,7 +1142,7 @@ std::string StockAlphaBetaAgent::computeMove(const OctiBoard &board,
     std::unique_ptr<OctiBotTurnClockAdvisor> advisor;
     if (useTimedSoftStop) {
         TurnClockAdvisorConfig advCfg;
-        advCfg.policy = _timedClockPolicy;
+        advCfg.policy = clockPol;
         advCfg.game = game;
         advCfg.remainingClockMs = remainingClockMs;
         advCfg.currentPly = currentPly;
@@ -834,15 +1154,15 @@ std::string StockAlphaBetaAgent::computeMove(const OctiBoard &board,
     }
 
     SearchIterationCallback iterCb = nullptr;
-    if (advisor || _turnProgressCallback || _progressCallback || _verbosity >= 3) {
-        iterCb = [this, &advisor](const SearchIterationProgress &p) -> SearchClockAction {
+    if (advisor || _turnProgressCallback || _progressCallback || verbositySnap >= 3) {
+        iterCb = [this, &advisor, verbositySnap](const SearchIterationProgress &p) -> SearchClockAction {
             SearchClockAction runnerAct{SearchClockDecision::CONTINUE, 0, ""};
             if (_turnProgressCallback) {
                 runnerAct = _turnProgressCallback(p);
             }
             if (_progressCallback) {
                 _progressCallback(p.depth, p.nodes, p.bestScore);
-            } else if (!_turnProgressCallback && _verbosity >= 3 && p.depth > 0) {
+            } else if (!_turnProgressCallback && verbositySnap >= 3 && p.depth > 0) {
                 std::lock_guard<std::mutex> lock(s_logMutex);
                 std::cout << "  [Search progress] depth=" << p.depth
                           << " | nodes=" << p.nodes
@@ -1036,11 +1356,16 @@ bool OctiBotRunner::connectAndAuthenticate(std::string &errorOut) {
         tokenToUse = directToken;
     }
 
+    const std::vector<std::string> declaredVariants = declaredSupportedVariants();
+    const std::string declaredEngVer = declaredEngineVersion();
+
     // Direct token connect
     if (!tokenToUse.empty()) {
         _client.setBotToken(tokenToUse);
+        _client.setRobotSupportedVariants(declaredVariants);
+        _client.setRobotEngineVersion(declaredEngVer);
         bool allowSupersede = _config.getBool("allow_supersede", false);
-        auto res = _client.connectRobot(!allowSupersede);
+        auto res = _client.connectRobot(!allowSupersede, declaredVariants, declaredEngVer);
         if (!res.ok) {
             if (res.httpStatus == 409 && res.errorCode == "ROBOT_TOKEN_IN_USE") {
                 errorOut = "ROBOT_TOKEN_IN_USE: " +
@@ -1085,6 +1410,9 @@ bool OctiBotRunner::connectAndAuthenticate(std::string &errorOut) {
 
         _superseded = false;
         _supersededAtMs.store(0);
+        _hasCachedServerPolicy = false;
+        _lastServerPolicyFetchMs = 0;
+        _lastTournamentPollMs = 0;
 
         logMsg(2, "Authenticated robot @" + _identity.handle + " (uuid=" + _identity.robotUuid +
                ", owner=@" + _identity.ownerHandle + ", record=" + std::to_string(_identity.wins) + "W/" +
@@ -1107,7 +1435,9 @@ bool OctiBotRunner::connectAndAuthenticate(std::string &errorOut) {
 
     for (const auto &item : pool) {
         _client.setBotToken(item.second);
-        auto res = _client.connectRobot(true); // if_unused = true
+        _client.setRobotSupportedVariants(declaredVariants);
+        _client.setRobotEngineVersion(declaredEngVer);
+        auto res = _client.connectRobot(true, declaredVariants, declaredEngVer); // if_unused = true
         if (res.ok) {
             _identity.robotUuid = res.data.robotUuid;
             _identity.handle = res.data.handle;
@@ -1134,6 +1464,9 @@ bool OctiBotRunner::connectAndAuthenticate(std::string &errorOut) {
 
             _superseded = false;
             _supersededAtMs.store(0);
+            _hasCachedServerPolicy = false;
+            _lastServerPolicyFetchMs = 0;
+            _lastTournamentPollMs = 0;
 
             logMsg(2, "Authenticated robot @" + _identity.handle + " (uuid=" + _identity.robotUuid +
                    ", owner=@" + _identity.ownerHandle + ", record=" + std::to_string(_identity.wins) + "W/" +
@@ -1210,7 +1543,11 @@ bool OctiBotRunner::reclaimIfUnused(std::string &errorOut) {
         _client.setBotToken(resolved);
     }
 
-    auto res = _client.connectRobot(true); // if_unused = true
+    const std::vector<std::string> declaredVariants = declaredSupportedVariants();
+    const std::string declaredEngVer = declaredEngineVersion();
+    _client.setRobotSupportedVariants(declaredVariants);
+    _client.setRobotEngineVersion(declaredEngVer);
+    auto res = _client.connectRobot(true, declaredVariants, declaredEngVer); // if_unused = true
     if (!res.ok) {
         if (!res.errorMessage.empty()) {
             errorOut = res.errorMessage;
@@ -1265,6 +1602,9 @@ bool OctiBotRunner::reclaimIfUnused(std::string &errorOut) {
 
     _superseded = false;
     _supersededAtMs.store(0);
+    _hasCachedServerPolicy = false;
+    _lastServerPolicyFetchMs = 0;
+    _lastTournamentPollMs = 0;
 
     if (_agent) {
         _agent->onConnected(_identity);
@@ -1446,7 +1786,7 @@ int OctiBotRunner::computeNextWaitMs() const {
         roomId = _currentRoomId;
         phase = _currentPhase;
         ovActive = _matchOverride.active;
-        isTourneyRoom = _activeGameView.isTournamentRoom;
+        isTourneyRoom = isOfficialMatchRoom(_activeGameView);
         graceUntilMs = _matchOverrideJoinGraceUntilMs;
         hasPendingSse = !_pendingSseActions.empty();
     }
@@ -2147,7 +2487,7 @@ void OctiBotRunner::onGameStartedHandled(const std::string &roomId,
                                          const std::string &opponentHandle) {
     (void) mySeat;
     (void) opponentHandle;
-    if (view.isTournamentRoom && _policy.tournamentSuppressCasualChat()) {
+    if (isOfficialMatchRoom(view) && _policy.tournamentSuppressCasualChat()) {
         return;
     }
     if (!_agentEmittedGameStartGreeting && shouldEmitProactiveChat(roomId, "game_start")) {
@@ -2167,7 +2507,7 @@ void OctiBotRunner::onGameOverHandled(const std::string &roomId,
     (void) mySeat;
     (void) hasConnectedOpponent;
     (void) opponentHandle;
-    if (view.isTournamentRoom && _policy.tournamentSuppressCasualChat()) {
+    if (isOfficialMatchRoom(view) && _policy.tournamentSuppressCasualChat()) {
         return;
     }
     if (shouldEmitProactiveChat(roomId, "game_over")) {
@@ -2196,7 +2536,7 @@ void OctiBotRunner::onPostGameLingerElapsed(const std::string &roomId,
                                             const std::string &opponentHandle,
                                             int lingerSec) {
     (void) lingerSec;
-    if (activeGameView().isTournamentRoom && _policy.tournamentSuppressCasualChat()) {
+    if (isOfficialMatchRoom(activeGameView()) && _policy.tournamentSuppressCasualChat()) {
         return;
     }
     if (shouldEmitProactiveChat(roomId, "goodbye")) {
@@ -4225,6 +4565,9 @@ void OctiBotRunner::loopStep() {
 
     if (roomId.empty()) {
         _roomStateDirty.store(false);
+        if (!ov.active) {
+            (void) pollTournamentSelfService(false);
+        }
         bool lobbyStreamOk = _client.isLobbyEventStreamActive();
         bool shouldScanLobby = _lobbyTablesDirty.exchange(false) ||
                                !lobbyStreamOk ||
@@ -4494,20 +4837,21 @@ void OctiBotRunner::loopStep() {
             auto tablesRes = listTablesCoalesced(false);
             _lastLobbyTablesFetchMs = nowMs();
             if (tablesRes.ok) {
-                // Pass 1: Adopt/join any table where we are already seated (prioritizing tournament rooms first)
+                // Pass 1: Adopt/join any table where we are already seated (prioritizing tournament & exhibition rooms first)
                 for (int tourneyPass = 0; tourneyPass < 2; ++tourneyPass) {
                     const bool wantTourney = (tourneyPass == 0);
                     for (const auto &t : tablesRes.data) {
-                        if (t.isTournamentRoom != wantTourney) {
+                        const bool tIsOfficial = isOfficialMatchRoom(t);
+                        if (tIsOfficial != wantTourney) {
                             continue;
                         }
-                        if (t.isTournamentRoom && !_policy.acceptTournamentMatches()) {
+                        if (tIsOfficial && !_policy.acceptTournamentMatches()) {
                             continue;
                         }
                         if (t.phase != "IN_PROGRESS" && t.phase != "WAITING_FOR_PLAYERS") {
                             continue;
                         }
-                        if (!t.isTournamentRoom && !exclRoom.empty() &&
+                        if (!tIsOfficial && !exclRoom.empty() &&
                             t.roomId == exclRoom && now < exclRoomUntil &&
                             (!ov.active || ov.targetRoomId != t.roomId)) {
                             continue;
@@ -4527,7 +4871,7 @@ void OctiBotRunner::loopStep() {
                             }
                         }
                         const bool exemptTournament =
-                            t.isTournamentRoom && _policy.acceptTournamentMatches();
+                            tIsOfficial && _policy.acceptTournamentMatches();
                         const bool blockedByCasualHumansOnly =
                             !exemptTournament &&
                             (_policy.opponentFilter() == "humans_only" && !ov.allowRobots &&
@@ -4535,7 +4879,7 @@ void OctiBotRunner::loopStep() {
                         if (selfSeated && !blockedByCasualHumansOnly) {
                             if (exemptTournament && !_identity.handle.empty()) {
                                 for (const auto &stale : tablesRes.data) {
-                                    if (stale.roomId != t.roomId && !stale.isTournamentRoom &&
+                                    if (stale.roomId != t.roomId && !isOfficialMatchRoom(stale) &&
                                         stale.phase == "WAITING_FOR_PLAYERS" &&
                                         stale.seatsFilled == 0 &&
                                         iequalsStr(stale.hostHandle, _identity.handle)) {
@@ -4592,7 +4936,7 @@ void OctiBotRunner::loopStep() {
 
                 // Pass 2: Recover unseated casual hosted WAITING_FOR_PLAYERS tables
                 for (const auto &t : tablesRes.data) {
-                    if (t.isTournamentRoom || t.phase != "WAITING_FOR_PLAYERS") {
+                    if (isOfficialMatchRoom(t) || t.phase != "WAITING_FOR_PLAYERS") {
                         continue;
                     }
                     if (!exclRoom.empty() && t.roomId == exclRoom && now < exclRoomUntil &&
@@ -4668,7 +5012,8 @@ void OctiBotRunner::loopStep() {
                     logMsg(3, "Lobby scan: found " + std::to_string(tablesRes.data.size()) +
                            " table(s), " + std::to_string(ranked.size()) + " compatible");
                     for (const auto &cand : ranked) {
-                        if (behavior == "host_only" && !cand.isTournamentRoom) {
+                        const bool candIsOfficial = isOfficialMatchRoom(cand);
+                        if (behavior == "host_only" && !candIsOfficial) {
                             continue;
                         }
                         std::string candVarReason;
@@ -4678,7 +5023,7 @@ void OctiBotRunner::loopStep() {
                             continue;
                         }
                         const bool exemptTournament =
-                            cand.isTournamentRoom && _policy.acceptTournamentMatches();
+                            candIsOfficial && _policy.acceptTournamentMatches();
                         if (exemptTournament) {
                             int joinedSeat = 0;
                             std::string joinErr;
@@ -4689,7 +5034,7 @@ void OctiBotRunner::loopStep() {
                                 if (!_identity.handle.empty()) {
                                     for (const auto &stale : tablesRes.data) {
                                         if (stale.roomId != cand.roomId &&
-                                            !stale.isTournamentRoom &&
+                                            !isOfficialMatchRoom(stale) &&
                                             stale.phase == "WAITING_FOR_PLAYERS" &&
                                             stale.seatsFilled == 0 &&
                                             iequalsStr(stale.hostHandle, _identity.handle)) {
@@ -4910,7 +5255,7 @@ void OctiBotRunner::loopStep() {
                             gvRes.data.hostUuid == _identity.ownerUuid));
 
                 if (gvRes.data.phase == "WAITING_FOR_PLAYERS" &&
-                    !gvRes.data.isTournamentRoom &&
+                    !isOfficialMatchRoom(gvRes.data) &&
                     foundSeat == 0 &&
                     !isSelfHost) {
                     _chatMutedRooms.erase(roomId);
@@ -5012,37 +5357,7 @@ void OctiBotRunner::loopStep() {
             }
 
             if (_currentPhase == "IN_PROGRESS" && _gameStartedHandledRoomId != roomId) {
-                const bool isMidGameReconnect =
-                    (_resumedActiveRoomId == roomId && _activeGameView.plyCount > 0);
-                _gameStartedHandledRoomId = roomId;
-                if (_resumedActiveRoomId == roomId) {
-                    _resumedActiveRoomId.clear();
-                }
-                _gameOverHandledRoomId.clear();
-                _postGameSilenceStartMs.store(0);
-
-                std::string oppHandle;
-                for (const auto &seat : _activeGameView.seats) {
-                    if (seat.seat != _currentSeat && !seat.handle.empty()) {
-                        oppHandle = seat.handle;
-                        break;
-                    }
-                }
-
-                std::string agentGreeting;
-                if (_agent) {
-                    _agent->onGameStarted(_activeGameView, _currentSeat, agentGreeting);
-                }
-                if (!isMidGameReconnect) {
-                    bool postedAgentGreeting = false;
-                    if (!agentGreeting.empty() && shouldEmitProactiveChat(roomId, "game_start")) {
-                        _client.postGameChat(roomId, "ALL", agentGreeting);
-                        postedAgentGreeting = true;
-                    }
-                    _agentEmittedGameStartGreeting = postedAgentGreeting;
-                    onGameStartedHandled(roomId, _activeGameView, _currentSeat, oppHandle);
-                    _agentEmittedGameStartGreeting = false;
-                }
+                dispatchGameStartAndMatchContextIfNeeded(roomId);
             }
         }
 
@@ -5097,7 +5412,7 @@ void OctiBotRunner::loopStep() {
                         shouldKick = false;
                     } else {
                         shouldKick = _policy.shouldKickSeatedPlayer(
-                            tsi, _identity.ownerHandle, _activeGameView.isTournamentRoom);
+                            tsi, _identity.ownerHandle, isOfficialMatchRoom(_activeGameView));
                     }
                     if (isHost && shouldKick) {
                         if (needRoomFetch) {
@@ -5116,7 +5431,7 @@ void OctiBotRunner::loopStep() {
                 ((!ov.targetRoomId.empty() && ov.targetRoomId != roomId) ||
                  (ov.targetRoomId.empty() && !ovTarget.empty()));
             const bool exemptTournamentWaiting =
-                _activeGameView.isTournamentRoom && _policy.acceptTournamentMatches();
+                isOfficialMatchRoom(_activeGameView) && _policy.acceptTournamentMatches();
             if (!exemptTournamentWaiting && shouldStandUpAndUnhostWaitingRoom(roomId)) {
                 if (hasValidSeatedOpponent) {
                     std::string oppH;
@@ -5166,7 +5481,7 @@ void OctiBotRunner::loopStep() {
                 }
             }
             bool forceLobbyCheckNow = false;
-            if (!hasValidSeatedOpponent && !_activeGameView.isTournamentRoom &&
+            if (!hasValidSeatedOpponent && !isOfficialMatchRoom(_activeGameView) &&
                 _policy.acceptTournamentMatches() &&
                 _pendingTournamentPreemptCheck.exchange(false)) {
                 forceLobbyCheckNow = true;
@@ -5178,7 +5493,7 @@ void OctiBotRunner::loopStep() {
                 }
                 if (!pendingMatchRoom.empty() && pendingMatchRoom != roomId) {
                     auto gvMatch = _client.fetchGameView(pendingMatchRoom);
-                    if (gvMatch.ok && gvMatch.data.isTournamentRoom &&
+                    if (gvMatch.ok && isOfficialMatchRoom(gvMatch.data) &&
                         (gvMatch.data.phase == "IN_PROGRESS" ||
                          gvMatch.data.phase == "WAITING_FOR_PLAYERS")) {
                         bool selfInMatch = false;
@@ -5191,7 +5506,7 @@ void OctiBotRunner::loopStep() {
                         }
                         if (selfInMatch) {
                             logMsg(2, "Preempting casual waiting room #" + roomId +
-                                   " for assigned tournament match #" + pendingMatchRoom);
+                                   " for assigned official match #" + pendingMatchRoom);
                             if (isHost) {
                                 _client.purgeTable(roomId);
                                 invalidateCoalescedTablesCache();
@@ -5214,6 +5529,10 @@ void OctiBotRunner::loopStep() {
                 }
             }
 
+            if (!hasValidSeatedOpponent && !isOfficialMatchRoom(_activeGameView) && !ov.active) {
+                (void) pollTournamentSelfService(false);
+            }
+
             const bool lobbyDirtyOrUnstreamed =
                 _lobbyTablesDirty.load() || !_client.isLobbyEventStreamActive() || forceLobbyCheckNow;
             const bool throttleElapsed =
@@ -5225,9 +5544,9 @@ void OctiBotRunner::loopStep() {
                 auto tablesRes = listTablesCoalesced(false);
                 _lastLobbyTablesFetchMs = nowMs();
                 if (tablesRes.ok) {
-                    if (!_activeGameView.isTournamentRoom && _policy.acceptTournamentMatches()) {
+                    if (!isOfficialMatchRoom(_activeGameView) && _policy.acceptTournamentMatches()) {
                         for (const auto &t : tablesRes.data) {
-                            if (t.roomId == roomId || !t.isTournamentRoom ||
+                            if (t.roomId == roomId || !isOfficialMatchRoom(t) ||
                                 (t.phase != "IN_PROGRESS" && t.phase != "WAITING_FOR_PLAYERS")) {
                                 continue;
                             }
@@ -5243,7 +5562,7 @@ void OctiBotRunner::loopStep() {
                                 continue;
                             }
                             logMsg(2, "Preempting casual waiting room #" + roomId +
-                                   " for tournament room #" + t.roomId);
+                                   " for official match room #" + t.roomId);
                             if (isHost) {
                                 _client.purgeTable(roomId);
                                 invalidateCoalescedTablesCache();
@@ -5363,6 +5682,9 @@ void OctiBotRunner::loopStep() {
         } else if (_currentPhase == "IN_PROGRESS") {
             _lobbyTablesDirty.store(false);
             onForceAdoptInProgressMatch(roomId);
+            if (_gameStartedHandledRoomId != roomId) {
+                dispatchGameStartAndMatchContextIfNeeded(roomId);
+            }
             {
                 OctiVariantSpec activeSpec = OctiVariantSpec::fromGameView(_activeGameView);
                 std::string activeVarReason;
@@ -5401,7 +5723,7 @@ void OctiBotRunner::loopStep() {
                     (!_currentRoomId.empty() && _explicitAllowRobotsRoomId == _currentRoomId);
             }
             bool allowRobotsNow =
-                (_activeGameView.isTournamentRoom && _policy.acceptTournamentMatches()) ||
+                (isOfficialMatchRoom(_activeGameView) && _policy.acceptTournamentMatches()) ||
                 explicitAllowRobotsForRoom ||
                 (ov.active && (ov.allowRobots || !ov.targetPlayerHandle.empty() || !ov.targetRoomId.empty()));
             if (_policy.opponentFilter() == "humans_only" && !allowRobotsNow) {
@@ -5535,7 +5857,7 @@ void OctiBotRunner::loopStep() {
 
                 const int tourneyLingerCfg = std::max(0, _policy.tournamentPostGameLingerSec());
                 if (hasConnectedOpponent &&
-                    !(_activeGameView.isTournamentRoom && tourneyLingerCfg == 0)) {
+                    !(isOfficialMatchRoom(_activeGameView) && tourneyLingerCfg == 0)) {
                     return;
                 }
             }
@@ -5586,7 +5908,7 @@ void OctiBotRunner::loopStep() {
                 return;
             }
 
-            int lingerSec = _activeGameView.isTournamentRoom
+            int lingerSec = isOfficialMatchRoom(_activeGameView)
                 ? std::max(0, _policy.tournamentPostGameLingerSec())
                 : std::max(5, _config.getInt("post_game_linger_sec", 60));
             std::int64_t silentMs = nowMs() - _postGameSilenceStartMs.load();
@@ -5683,6 +6005,349 @@ void OctiBotRunner::onMoveSubmitted(const std::string &roomId,
     (void) telem;
     (void) hasPrevEval;
     (void) prevEvalScore;
+}
+
+ServerArenaPolicySnapshot OctiBotRunner::resolveCachedServerPolicy() {
+    static constexpr std::int64_t kPolicyCacheTtlMs = 300000;
+    const std::int64_t now = nowMs();
+    if (_hasCachedServerPolicy &&
+        (now - _lastServerPolicyFetchMs < kPolicyCacheTtlMs)) {
+        return _cachedServerPolicy;
+    }
+    auto polRes = _client.fetchServerPolicy();
+    _lastServerPolicyFetchMs = now;
+    if (polRes.ok) {
+        _cachedServerPolicy = polRes.data;
+        _hasCachedServerPolicy = true;
+    } else if (!_hasCachedServerPolicy) {
+        _cachedServerPolicy = ServerArenaPolicySnapshot{};
+        _hasCachedServerPolicy = true;
+    }
+    return _cachedServerPolicy;
+}
+
+BotMatchContext OctiBotRunner::buildMatchContext(const std::string &roomId,
+                                                 const GameViewData &view,
+                                                 int mySeat) {
+    BotMatchContext ctx;
+    ctx.roomId = roomId;
+
+    const OctiVariantSpec vSpec = OctiVariantSpec::fromGameView(view);
+    std::string vCode = formatVariantLabel(vSpec);
+    if (vCode.empty() || !isValidOctiVariantCode(vCode)) {
+        vCode = view.variantCode();
+    }
+    ctx.variantCode = vCode;
+    ctx.rated = view.rated;
+    ctx.isTournamentRoom = view.isTournamentRoom;
+    ctx.isExhibitionRoom = view.isExhibitionRoom;
+
+    const ServerArenaPolicySnapshot polSnap = resolveCachedServerPolicy();
+    ctx.serverMaxPliesForVariant = polSnap.robotMaxPliesForVariant(vCode);
+    ctx.serverMinResignPlies =
+        polSnap.minRatedResignPlies(vCode, isOfficialMatchRoom(view));
+    ctx.pairCap = isTwoSeatOctiVariantCode(vCode)
+        ? polSnap.arenaRatedPairCap24h
+        : polSnap.arenaRatedQuartetCap24h;
+
+    const bool isFourSeatPartnership =
+        (vSpec.mode == "4P" && !vSpec.isTwoPrincipals());
+    const GameSeatInfo *selfSeat = nullptr;
+    const GameSeatInfo *primaryOppSeat = nullptr;
+
+    for (const auto &seat : view.seats) {
+        if (mySeat > 0 && seat.seat == mySeat) {
+            selfSeat = &seat;
+            continue;
+        }
+        if (seat.seat == mySeat) {
+            continue;
+        }
+        if (isFourSeatPartnership && mySeat > 0 && seat.seat > 0 &&
+            (seat.seat % 2) == (mySeat % 2)) {
+            continue; // Allied partner seat in 4P — never opposing team
+        }
+        const bool occupied =
+            !seat.handle.empty() || !seat.playerUuid.empty() ||
+            !seat.robotUuid.empty() || seat.isRobot;
+        if (!occupied) {
+            continue;
+        }
+        const bool hasIdentityUuid =
+            !seat.robotUuid.empty() || !seat.playerUuid.empty();
+        if (!primaryOppSeat) {
+            primaryOppSeat = &seat;
+        } else {
+            const bool prevHasUuid =
+                !primaryOppSeat->robotUuid.empty() ||
+                !primaryOppSeat->playerUuid.empty();
+            if (hasIdentityUuid && !prevHasUuid) {
+                primaryOppSeat = &seat;
+            } else if (hasIdentityUuid == prevHasUuid &&
+                       seat.seat > 0 && primaryOppSeat->seat > 0 &&
+                       seat.seat < primaryOppSeat->seat) {
+                primaryOppSeat = &seat;
+            }
+        }
+    }
+
+    if (selfSeat && selfSeat->rating > 0) {
+        ctx.selfVariantElo = selfSeat->rating;
+    }
+    if (primaryOppSeat) {
+        ctx.opponentHandle = primaryOppSeat->handle;
+        ctx.opponentIsRobot =
+            primaryOppSeat->isRobot || !primaryOppSeat->robotUuid.empty();
+        ctx.opponentUuid = !primaryOppSeat->robotUuid.empty()
+            ? primaryOppSeat->robotUuid
+            : primaryOppSeat->playerUuid;
+        if (primaryOppSeat->rating > 0) {
+            ctx.opponentVariantElo = primaryOppSeat->rating;
+        }
+        if (selfSeat && selfSeat->rating > 0 && primaryOppSeat->rating > 0) {
+            ctx.eloDiff = ctx.selfVariantElo - ctx.opponentVariantElo;
+        }
+    }
+
+    // Pass seats carry an empty playerUuid and robotUuid; skip HTTP and fall back cleanly.
+    if (primaryOppSeat && !ctx.opponentUuid.empty()) {
+        auto h2hRes = _client.fetchHeadToHead(ctx.opponentUuid, vCode, 20);
+        if (h2hRes.ok) {
+            ctx.headToHeadAvailable = true;
+            ctx.h2h = h2hRes.data;
+            ctx.selfVariantElo = h2hRes.data.eloSelf;
+            ctx.opponentVariantElo = h2hRes.data.eloOpp;
+            ctx.eloDiff = h2hRes.data.eloDiff;
+            ctx.recentRatedPairGames24h = h2hRes.data.recentRatedPairGames24h;
+            if (h2hRes.data.pairCap > 0) {
+                ctx.pairCap = h2hRes.data.pairCap;
+            }
+            if (ctx.opponentHandle.empty() &&
+                !h2hRes.data.opponent.handle.empty()) {
+                ctx.opponentHandle = h2hRes.data.opponent.handle;
+            }
+            if (ctx.opponentUuid.empty() &&
+                !h2hRes.data.opponent.uuid.empty()) {
+                ctx.opponentUuid = h2hRes.data.opponent.uuid;
+            }
+        } else {
+            ctx.headToHeadAvailable = false;
+        }
+    } else {
+        ctx.headToHeadAvailable = false;
+    }
+
+    return ctx;
+}
+
+void OctiBotRunner::dispatchGameStartAndMatchContextIfNeeded(
+    const std::string &roomId) {
+    if (roomId.empty() || _gameStartedHandledRoomId == roomId) {
+        return;
+    }
+    GameViewData viewSnap;
+    int mySeatSnap = 0;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (_currentRoomId != roomId || _currentPhase != "IN_PROGRESS") {
+            return;
+        }
+        viewSnap = _activeGameView;
+        mySeatSnap = _currentSeat;
+    }
+
+    const bool isMidGameReconnect =
+        (_resumedActiveRoomId == roomId && viewSnap.plyCount > 0);
+    _gameStartedHandledRoomId = roomId;
+    if (_resumedActiveRoomId == roomId) {
+        _resumedActiveRoomId.clear();
+    }
+    _gameOverHandledRoomId.clear();
+    _postGameSilenceStartMs.store(0);
+
+    std::string agentGreeting;
+    if (_agent) {
+        _agent->onGameStarted(viewSnap, mySeatSnap, agentGreeting);
+    }
+
+    const BotMatchContext matchCtx =
+        buildMatchContext(roomId, viewSnap, mySeatSnap);
+    if (_agent) {
+        _agent->onMatchContext(viewSnap, mySeatSnap, matchCtx);
+    }
+
+    std::string oppHandle = matchCtx.opponentHandle;
+    if (oppHandle.empty()) {
+        for (const auto &seat : viewSnap.seats) {
+            if (seat.seat != mySeatSnap && !seat.handle.empty()) {
+                oppHandle = seat.handle;
+                break;
+            }
+        }
+    }
+
+    if (!isMidGameReconnect) {
+        bool postedAgentGreeting = false;
+        if (!agentGreeting.empty() &&
+            !(isOfficialMatchRoom(viewSnap) &&
+              _policy.tournamentSuppressCasualChat()) &&
+            shouldEmitProactiveChat(roomId, "game_start")) {
+            _client.postGameChat(roomId, "ALL", agentGreeting);
+            postedAgentGreeting = true;
+        }
+        _agentEmittedGameStartGreeting = postedAgentGreeting;
+        onGameStartedHandled(roomId, viewSnap, mySeatSnap, oppHandle);
+        _agentEmittedGameStartGreeting = false;
+    }
+}
+
+bool OctiBotRunner::pollTournamentSelfServiceNow() {
+    return pollTournamentSelfService(true);
+}
+
+bool OctiBotRunner::pollTournamentSelfService(bool forceNow) {
+    static constexpr std::int64_t kTournamentPollIntervalMs = 30000;
+    if (isLobbyOnly() || _policy.tableBehavior() == "lobby_only") {
+        return false;
+    }
+    if (!_policy.acceptTournamentMatches()) {
+        return false;
+    }
+    const bool wantJoin = _policy.autoJoinTournaments();
+    const bool wantCheckin = _policy.autoCheckinTournaments();
+    if (!wantJoin && !wantCheckin) {
+        return false;
+    }
+    if (!_client.isAuthenticated()) {
+        return false;
+    }
+
+    const std::int64_t now = nowMs();
+    if (!forceNow && _lastTournamentPollMs > 0 &&
+        (now - _lastTournamentPollMs < kTournamentPollIntervalMs)) {
+        return false;
+    }
+    _lastTournamentPollMs = now;
+
+    auto listRes = _client.listTournaments("", 50, 0);
+    if (!listRes.ok) {
+        return false;
+    }
+
+    bool performedAction = false;
+    for (const auto &ts : listRes.data.tournaments) {
+        if (ts.status != "REGISTRATION" && ts.status != "LIVE") {
+            continue;
+        }
+        if (ts.participantMode == "human_only") {
+            continue;
+        }
+        if (!wantCheckin && ts.status != "REGISTRATION") {
+            continue;
+        }
+
+        const std::string idOrSlug =
+            !ts.slug.empty() ? ts.slug : std::to_string(ts.tournamentId);
+        if (idOrSlug.empty() || idOrSlug == "0") {
+            continue;
+        }
+
+        const OctiVariantSpec tSpec = OctiVariantSpec::fromCode(ts.variantCode);
+        std::string unsupportedReason;
+        const bool variantSupported =
+            checkAgentSupportsVariant(tSpec, unsupportedReason);
+        if (!variantSupported && ts.status == "REGISTRATION" && !wantCheckin) {
+            continue;
+        }
+
+        auto detRes = _client.fetchTournament(idOrSlug);
+        if (!detRes.ok) {
+            continue;
+        }
+        const TournamentSummaryInfo &tour = detRes.data.tournament;
+
+        bool hasSelf = false;
+        TournamentParticipantInfo selfPart;
+        for (const auto &p : detRes.data.participants) {
+            const bool uuidMatch =
+                !_identity.robotUuid.empty() && !p.uuid.empty() &&
+                p.uuid == _identity.robotUuid;
+            const bool handleMatch =
+                !_identity.handle.empty() && !p.handle.empty() &&
+                (p.actorType.empty() || p.actorType == "robot") &&
+                iequalsStr(p.handle, _identity.handle);
+            if (uuidMatch || handleMatch) {
+                hasSelf = true;
+                selfPart = p;
+                break;
+            }
+        }
+
+        if (wantJoin && variantSupported && tour.status == "REGISTRATION") {
+            const bool alreadyActiveOrBlocked =
+                hasSelf &&
+                (selfPart.status == "REGISTERED" ||
+                 selfPart.status == "CHECKED_IN" ||
+                 selfPart.status == "PENDING_APPROVAL" ||
+                 selfPart.status == "DISQUALIFIED");
+            const bool wasInvited = hasSelf && selfPart.status == "INVITED";
+            const bool requiresExternalGate =
+                !wasInvited &&
+                (tour.registrationMode == "roster_only" ||
+                 tour.registrationMode == "join_code" ||
+                 tour.hasJoinCode);
+            const bool hasCapacity =
+                wasInvited || tour.maxPlayers <= 0 ||
+                tour.participantCount < tour.maxPlayers;
+
+            if (!alreadyActiveOrBlocked && !requiresExternalGate && hasCapacity) {
+                auto joinRes = _client.joinTournament(idOrSlug);
+                if (joinRes.ok) {
+                    hasSelf = true;
+                    selfPart = joinRes.data;
+                    performedAction = true;
+                    logMsg(2, "Auto-joined tournament '" + idOrSlug + "' (" +
+                           tour.variantCode + ") -> status=" + selfPart.status);
+                    notifyEvent("TOURNAMENT_JOINED");
+                }
+            }
+        }
+
+        if (wantCheckin && hasSelf && variantSupported) {
+            bool shouldCheckIn = false;
+            if (tour.status == "REGISTRATION") {
+                if ((selfPart.status == "REGISTERED" ||
+                     selfPart.status == "INVITED") &&
+                    (tour.checkinWindowSec <= 0 ||
+                     detRes.data.checkinStatus.open)) {
+                    shouldCheckIn = true;
+                }
+            } else if (tour.status == "LIVE") {
+                const int targetRound = detRes.data.checkinStatus.targetRound;
+                if ((selfPart.status == "REGISTERED" ||
+                     selfPart.status == "CHECKED_IN") &&
+                    detRes.data.checkinStatus.open &&
+                    targetRound > 1 &&
+                    selfPart.roundCheckedInFor < targetRound) {
+                    shouldCheckIn = true;
+                }
+            }
+
+            if (shouldCheckIn) {
+                auto ciRes = _client.checkInTournament(idOrSlug);
+                if (ciRes.ok) {
+                    selfPart = ciRes.data;
+                    performedAction = true;
+                    logMsg(2, "Auto-checked in to tournament '" + idOrSlug +
+                           "' -> status=" + selfPart.status +
+                           ", round=" + std::to_string(selfPart.roundCheckedInFor));
+                    notifyEvent("TOURNAMENT_CHECKED_IN");
+                }
+            }
+        }
+    }
+
+    return performedAction;
 }
 
 void OctiBotRunner::playEngineTurn() {
@@ -6020,6 +6685,57 @@ std::string OctiBotRunner::compiledVersionString() const {
     return OctiCore::buildVersionInfo(prog.c_str());
 }
 
+std::vector<std::string> OctiBotRunner::declaredSupportedVariants() const {
+    if (isLobbyOnly() || _policy.tableBehavior() == "lobby_only") {
+        return {};
+    }
+
+    const std::string rawCap = _config.getString("capability_variants", "");
+    std::size_t b = 0;
+    while (b < rawCap.size() &&
+           std::isspace(static_cast<unsigned char>(rawCap[b]))) {
+        ++b;
+    }
+    std::size_t e = rawCap.size();
+    while (e > b &&
+           std::isspace(static_cast<unsigned char>(rawCap[e - 1]))) {
+        --e;
+    }
+    if (e > b) {
+        std::vector<std::string> overrideVars;
+        std::string capErr;
+        if (parseCapabilityVariantsOverride(rawCap, overrideVars, capErr)) {
+            return overrideVars;
+        }
+        logMsg(1, "Ignoring invalid capability_variants '" + rawCap + "': " + capErr);
+    }
+
+    if (!_agent) {
+        return {};
+    }
+
+    std::vector<std::string> supported;
+    const std::vector<std::string> allCodes = allOctiVariantCodes();
+    supported.reserve(allCodes.size());
+    for (const auto &code : allCodes) {
+        std::string reason;
+        if (_agent->supportsVariant(OctiVariantSpec::fromCode(code), reason)) {
+            supported.push_back(code);
+        }
+    }
+    return supported;
+}
+
+std::string OctiBotRunner::declaredEngineVersion() const {
+    if (_agent) {
+        const std::string custom = _agent->versionString();
+        if (!custom.empty()) {
+            return sanitizeConnectEngineVersion(custom, false);
+        }
+    }
+    return sanitizeConnectEngineVersion(compiledVersionString(), true);
+}
+
 bool OctiBotRunner::isVersionChatQuery(const std::string &text) {
     const std::string norm = normalizeChatQueryText(text);
     if (norm.empty()) {
@@ -6061,7 +6777,7 @@ bool OctiBotRunner::tryHandleReadOnlyChatCommand(bool isGameChat,
     }
     if (isGameChat) {
         const GameViewData gv = activeGameView();
-        if (gv.isTournamentRoom && _policy.tournamentSuppressCasualChat()) {
+        if (isOfficialMatchRoom(gv) && _policy.tournamentSuppressCasualChat()) {
             return false;
         }
     }

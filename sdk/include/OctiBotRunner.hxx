@@ -228,6 +228,9 @@ public:
     void setProgramName(const std::string &name);
     std::string programName() const;
     std::string compiledVersionString() const;
+    std::vector<std::string> declaredSupportedVariants() const;
+    std::string declaredEngineVersion() const;
+    bool pollTournamentSelfServiceNow();
     static bool isVersionChatQuery(const std::string &text);
     bool tryHandleReadOnlyChatCommand(bool isGameChat,
                                       const std::string &roomId,
@@ -408,6 +411,12 @@ private:
     void drainPendingSseActions();
     void handleLobbySseEvent(const std::string &eventType, const std::string &data);
     void handleGameSseEvent(const std::string &eventType, const std::string &data);
+    ServerArenaPolicySnapshot resolveCachedServerPolicy();
+    BotMatchContext buildMatchContext(const std::string &roomId,
+                                      const GameViewData &view,
+                                      int mySeat);
+    void dispatchGameStartAndMatchContextIfNeeded(const std::string &roomId);
+    bool pollTournamentSelfService(bool forceNow);
     void playEngineTurn();
     void waitForLoopWake(int maxWaitMs);
     int computeNextWaitMs() const;
@@ -500,6 +509,10 @@ private:
     bool _agentEmittedGameStartGreeting = false;
     std::string _gameOverHandledRoomId;
     std::atomic<std::int64_t> _postGameSilenceStartMs{0};
+    ServerArenaPolicySnapshot _cachedServerPolicy{};
+    bool _hasCachedServerPolicy = false;
+    std::int64_t _lastServerPolicyFetchMs = 0;
+    std::int64_t _lastTournamentPollMs = 0;
 };
 
 class OctiBotFleetRunner {

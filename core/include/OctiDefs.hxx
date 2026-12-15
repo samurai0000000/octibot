@@ -9,6 +9,7 @@
 
 #include "OctiCore.hxx"
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,12 @@ constexpr int OCTI_ROBOT_MAX_PLIES_2P_3B = 300;
 constexpr int OCTI_ROBOT_MAX_PLIES_2P_1B = 200;
 constexpr int OCTI_ROBOT_MAX_PLIES_4P    = 240;
 constexpr int OCTI_ROBOT_MAX_PLIES_OFK   = 100;
+
+constexpr int OCTI_MIN_RATED_RESIGN_PLIES_CASUAL           = 8;
+constexpr int OCTI_MIN_RATED_RESIGN_PLIES_TOURNAMENT_2SEAT = 2;
+constexpr int OCTI_ARENA_RATED_PAIR_CAP_24H                = 4;
+constexpr int OCTI_ARENA_RATED_QUARTET_CAP_24H             = 4;
+constexpr std::size_t OCTI_MAX_SUPPORTED_VARIANTS_ITEMS    = 64;
 
 constexpr int OCTI_MAX_NO_PROGRESS_DRAW_LIMIT = 1000;
 constexpr int OCTI_MAX_PLIES_PER_GAME_LIMIT   = 10000;
@@ -556,6 +563,104 @@ inline bool isOfficialRatedVariantCode(const std::string &code)
         return false;
     }
     return isOfficialRatedVariant(m, b, sp, ed);
+}
+
+inline std::vector<std::string> allTwoSeatOctiVariantCodes()
+{
+    return {
+        "2P_3B",    "2P_3B_SP", "2P_3B_ED", "2P_3B_SPED",
+        "2P_1B",    "2P_1B_SP", "2P_1B_ED", "2P_1B_SPED",
+        "4P2",      "4P2_SP",   "4P2_ED",   "4P2_SPED",
+        "OFK"
+    };
+}
+
+inline bool isTwoSeatOctiVariantCode(const std::string &code)
+{
+    OctiGameMode m = GAME_MODE_2;
+    int b = 3;
+    bool sp = false;
+    bool ed = false;
+    bool tp = false;
+    if (!parseOctiVariantCode(code, m, b, sp, ed, tp)) {
+        return false;
+    }
+    if (m == GAME_MODE_4) {
+        return tp;
+    }
+    return m == GAME_MODE_2 || m == GAME_MODE_OFK;
+}
+
+inline bool normalizeSupportedVariants(const std::vector<std::string> &in,
+                                       std::vector<std::string> &out,
+                                       std::string &errOut)
+{
+    out.clear();
+    errOut.clear();
+
+    if (in.size() > OCTI_MAX_SUPPORTED_VARIANTS_ITEMS) {
+        errOut = "supported_variants exceeds maximum of 64 items";
+        return false;
+    }
+
+    const std::vector<std::string> canonicalAll = allOctiVariantCodes();
+    std::vector<bool> present(canonicalAll.size(), false);
+
+    for (std::size_t idx = 0; idx < in.size(); ++idx) {
+        const std::string &raw = in[idx];
+        std::size_t b = 0;
+        while (b < raw.size() &&
+               (raw[b] == ' ' || raw[b] == '\t' ||
+                raw[b] == '\r' || raw[b] == '\n' ||
+                raw[b] == '\v' || raw[b] == '\f')) {
+            ++b;
+        }
+        std::size_t e = raw.size();
+        while (e > b &&
+               (raw[e - 1] == ' ' || raw[e - 1] == '\t' ||
+                raw[e - 1] == '\r' || raw[e - 1] == '\n' ||
+                raw[e - 1] == '\v' || raw[e - 1] == '\f')) {
+            --e;
+        }
+        if (e <= b) {
+            errOut = "supported_variants contains a blank variant code";
+            return false;
+        }
+        std::string tok = raw.substr(b, e - b);
+        for (std::size_t k = 0; k < tok.size(); ++k) {
+            if (tok[k] >= 'a' && tok[k] <= 'z') {
+                tok[k] = static_cast<char>(tok[k] - 'a' + 'A');
+            }
+        }
+        if (tok == "OVERALL") {
+            errOut = "OVERALL is a rating ladder, not a playable variant code";
+            return false;
+        }
+
+        OctiGameMode m = GAME_MODE_2;
+        int bases = 3;
+        bool sp = false;
+        bool ed = false;
+        bool tp = false;
+        if (!parseOctiVariantCode(tok, m, bases, sp, ed, tp)) {
+            errOut = "invalid variant code in supported_variants: " + tok;
+            return false;
+        }
+        const std::string canonical = octiVariantCode(m, bases, sp, ed, tp);
+        for (std::size_t ci = 0; ci < canonicalAll.size(); ++ci) {
+            if (canonicalAll[ci] == canonical) {
+                present[ci] = true;
+                break;
+            }
+        }
+    }
+
+    for (std::size_t ci = 0; ci < canonicalAll.size(); ++ci) {
+        if (present[ci]) {
+            out.push_back(canonicalAll[ci]);
+        }
+    }
+    return true;
 }
 
 #endif // OCTI_VARIANT_CODE_HELPERS_DEFINED

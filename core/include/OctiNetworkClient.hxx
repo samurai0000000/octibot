@@ -32,6 +32,45 @@ struct ApiResult {
     T data{};
 };
 
+struct ServerArenaPolicySnapshot {
+    bool presentOnServer = false;
+    int robotMaxPlies2p3b = OCTI_ROBOT_MAX_PLIES_2P_3B;
+    int robotMaxPlies2p1b = OCTI_ROBOT_MAX_PLIES_2P_1B;
+    int robotMaxPlies4p = OCTI_ROBOT_MAX_PLIES_4P;
+    int robotMaxPliesOfk = OCTI_ROBOT_MAX_PLIES_OFK;
+    int noProgressDrawPlies2p = OCTI_NO_PROGRESS_DRAW_PLIES_2P;
+    int noProgressDrawPlies4p = OCTI_NO_PROGRESS_DRAW_PLIES_4P;
+    int minRatedResignPliesCasual = OCTI_MIN_RATED_RESIGN_PLIES_CASUAL;
+    int minRatedResignPliesTournament2Seat =
+        OCTI_MIN_RATED_RESIGN_PLIES_TOURNAMENT_2SEAT;
+    int arenaRatedPairCap24h = OCTI_ARENA_RATED_PAIR_CAP_24H;
+    int arenaRatedQuartetCap24h = OCTI_ARENA_RATED_QUARTET_CAP_24H;
+
+    int robotMaxPliesForVariant(const std::string &variantCode) const
+    {
+        OctiGameMode m = GAME_MODE_2;
+        int bases = 3;
+        bool sp = false;
+        bool ed = false;
+        bool tp = false;
+        if (parseOctiVariantCode(variantCode, m, bases, sp, ed, tp)) {
+            if (m == GAME_MODE_OFK) return robotMaxPliesOfk;
+            if (m == GAME_MODE_4)   return robotMaxPlies4p;
+            return (bases == 1) ? robotMaxPlies2p1b : robotMaxPlies2p3b;
+        }
+        return robotMaxPlies2p3b;
+    }
+
+    int minRatedResignPlies(const std::string &variantCode,
+                            bool isTournamentRoom) const
+    {
+        if (isTournamentRoom && isTwoSeatOctiVariantCode(variantCode)) {
+            return minRatedResignPliesTournament2Seat;
+        }
+        return minRatedResignPliesCasual;
+    }
+};
+
 struct HealthInfo {
     std::string status;
     std::string version;
@@ -40,6 +79,7 @@ struct HealthInfo {
     std::int64_t onlinePlayers = 0;
     int protocolVersion = OCTI_PROTOCOL_VERSION;
     int minProtocolVersion = OCTI_MIN_PROTOCOL_VERSION;
+    ServerArenaPolicySnapshot arenaPolicy;
 };
 
 struct AuthProviderInfo {
@@ -198,6 +238,8 @@ struct PlayerProfileInfo {
     int robotWins = 0;
     int robotLosses = 0;
     int robotDraws = 0;
+    std::vector<std::string> supportedVariants;
+    std::string engineVersion;
 };
 
 struct SsoLoginData {
@@ -264,6 +306,8 @@ struct LobbyPlayerInfo {
     int robotWins = 0;
     int robotLosses = 0;
     int robotDraws = 0;
+    std::vector<std::string> supportedVariants;
+    std::string engineVersion;
 };
 
 struct PresenceHeartbeatRequest {
@@ -324,6 +368,8 @@ struct TableSeatInfo {
     int robotWins = 0;
     int robotLosses = 0;
     int robotDraws = 0;
+    std::vector<std::string> supportedVariants;
+    std::string engineVersion;
 };
 
 struct TableSummaryInfo {
@@ -361,6 +407,7 @@ struct TableSummaryInfo {
     int noProgressDraw = 0;
     int maxPliesPerGame = 0;
     bool isTournamentRoom = false;
+    bool isExhibitionRoom = false;
     std::int64_t tournamentId = 0;
     std::string tournamentSlug;
     std::string tournamentTitle;
@@ -484,6 +531,8 @@ struct GameSeatInfo {
     int robotWins = 0;
     int robotLosses = 0;
     int robotDraws = 0;
+    std::vector<std::string> supportedVariants;
+    std::string engineVersion;
 };
 
 struct GameProposalInfo {
@@ -542,6 +591,7 @@ struct GameViewData {
     std::int64_t ttlRemainingMs = -1;
     bool allowRobots = true;
     bool isTournamentRoom = false;
+    bool isExhibitionRoom = false;
     std::int64_t tournamentId = 0;
     std::string tournamentSlug;
     std::string tournamentTitle;
@@ -604,6 +654,8 @@ struct GameEventData {
     std::string ownerUuid;
     std::string ownerHandle;
     std::string avatarUrl;
+    bool isTournamentRoom = false;
+    bool isExhibitionRoom = false;
 };
 
 struct RobotConnectData {
@@ -619,6 +671,326 @@ struct RobotConnectData {
     int wins = 0;
     int losses = 0;
     int draws = 0;
+    std::vector<std::string> supportedVariants;
+    std::string engineVersion;
+};
+
+struct RobotSelfData {
+    std::int64_t robotId = 0;
+    std::string robotUuid;
+    std::string robotName;
+    std::string handle;
+    std::string description;
+    std::string avatarUrl;
+    std::string ownerUuid;
+    std::string ownerHandle;
+    std::string resourceGroup;
+    std::vector<std::string> supportedVariants;
+    std::string engineVersion;
+    std::string activeRoomId;
+    bool inGame = false;
+    bool muted = false;
+    bool roomChatMuted = false;
+    bool ownerForumMuted = false;
+    bool banned = false;
+    int pairCap = OCTI_ARENA_RATED_PAIR_CAP_24H;
+    int eloOverall = 1200;
+    int arenaEloOverall = 1200;
+    int gamesOverall = 0;
+    int elo2p3b = 1200;
+    int elo2p1b = 1200;
+    int elo4p = 1200;
+    int elo4p2 = 1200;
+    int eloOfk = 1200;
+    int gamesPlayed = 0;
+    int wins = 0;
+    int losses = 0;
+    int draws = 0;
+    std::map<std::string, LadderRatingStats> ratings;
+    std::map<std::string, LadderRatingStats> arenaRatings;
+};
+
+struct HeadToHeadActorInfo {
+    std::string uuid;
+    std::string handle;
+    bool isRobot = false;
+};
+
+struct HeadToHeadSeatBreakdown {
+    int games = 0;
+    int wins = 0;
+    int losses = 0;
+    int draws = 0;
+};
+
+struct HeadToHeadRecordStats {
+    std::string variant;
+    int games = 0;
+    int wins = 0;
+    int losses = 0;
+    int draws = 0;
+    double winRate = 0.0;
+    double drawRate = 0.0;
+    double avgPlies = 0.0;
+    HeadToHeadSeatBreakdown asSeat1;
+    HeadToHeadSeatBreakdown asSeat2;
+};
+
+struct HeadToHeadRecentGame {
+    std::string gameId;
+    std::string variant;
+    int actorSeat = 0;
+    std::string outcome;
+    std::string result;
+    int plyCount = 0;
+    std::string termination;
+    std::int64_t endedAt = 0;
+    bool rated = false;
+};
+
+struct HeadToHeadData {
+    HeadToHeadActorInfo actor;
+    HeadToHeadActorInfo opponent;
+    std::string variant;
+    int eloPool = 0;
+    HeadToHeadRecordStats overall;
+    std::map<std::string, HeadToHeadRecordStats> byVariant;
+    HeadToHeadRecordStats requestedVariant;
+    std::vector<HeadToHeadRecentGame> recentGames;
+    int recentStreak = 0;
+    std::string recentStreakLabel;
+    int eloSelf = 1200;
+    int eloOpp = 1200;
+    int eloDiff = 0;
+    int recentRatedPairGames24h = 0;
+    int pairCap = OCTI_ARENA_RATED_PAIR_CAP_24H;
+};
+
+struct TournamentExtraLinkInfo {
+    std::string label;
+    std::string url;
+};
+
+struct TournamentSummaryInfo {
+    std::int64_t tournamentId = 0;
+    std::string slug;
+    std::string title;
+    std::string description;
+    std::string announcementText;
+    std::string rulesNotes;
+    std::string templateId;
+    std::string crestPreset;
+    std::string accentColor;
+    std::string schoolName;
+    std::string schoolUrl;
+    std::string infoUrl;
+    std::vector<TournamentExtraLinkInfo> extraLinks;
+    std::string status;
+    std::string visibility;
+    std::string format;
+    std::string variantCode;
+    std::int64_t initialMs = 0;
+    std::int64_t incrementMs = 0;
+    std::int64_t disconnectGraceMs = 0;
+    bool rated = true;
+    int minPlayers = 0;
+    int maxPlayers = 0;
+    int participantCount = 0;
+    int numRounds = 0;
+    int maxConcurrentMatches = 0;
+    bool thirdPlacePlayoff = false;
+    int knockoutBestOf = 1;
+    std::string seedingMode;
+    std::string pacingMode;
+    int autoAdvanceDelaySec = 0;
+    bool autoAdvancePaused = false;
+    int checkinWindowSec = 0;
+    int roundDeadlineSec = 0;
+    std::string roundDeadlineAction;
+    int joinTimeoutSec = 0;
+    int firstMoveTimeoutSec = 0;
+    int autoDropAfterNoShows = 0;
+    std::string observerPolicy;
+    std::string participantMode;
+    std::string authMode;
+    std::string registrationMode;
+    bool hasJoinCode = false;
+    std::string joinCode;
+    bool requireApproval = false;
+    std::int64_t registrationOpensAt = 0;
+    std::int64_t registrationClosesAt = 0;
+    std::int64_t scheduledStartAt = 0;
+    std::int64_t startedAt = 0;
+    std::int64_t endedAt = 0;
+    std::int64_t expiresAt = 0;
+    int currentRound = 0;
+    std::int64_t championActorId = 0;
+    std::int64_t runnerUpActorId = 0;
+    std::int64_t thirdPlaceActorId = 0;
+    int roundIntervalSec = 0;
+    std::vector<std::int64_t> roundSchedule;
+    bool autoStartOnSchedule = false;
+    std::int64_t nextRoundStartsAt = 0;
+    bool perRoundCheckin = false;
+    std::string missedCheckinPolicy;
+    bool allowSelfReentry = false;
+    int lateEntryCutoffRound = 0;
+    int maxHalfPointByes = 0;
+    int halfByeCutoffRound = 0;
+    bool allowMutualPause = false;
+    int maxPauseSec = 0;
+    int maxPausesPerMatch = 0;
+    int maxQueueBreakSec = 0;
+    int maxHostDeferralSec = 0;
+    std::int64_t createdAt = 0;
+    std::int64_t updatedAt = 0;
+    bool hasLogo = false;
+    bool hasBanner = false;
+    std::string logoUrl;
+    std::string bannerUrl;
+};
+
+struct TournamentsPage {
+    std::int64_t total = 0;
+    int limit = 50;
+    int offset = 0;
+    std::vector<TournamentSummaryInfo> tournaments;
+};
+
+struct TournamentOrganizerInfo {
+    std::int64_t playerId = 0;
+    std::string playerUuid;
+    std::string handle;
+    std::string displayName;
+    std::string avatarUrl;
+    std::int64_t assignedAt = 0;
+};
+
+struct TournamentParticipantInfo {
+    std::int64_t actorId = 0;
+    std::string actorType;
+    std::string status;
+    int seed = 0;
+    int projectedSeed = 0;
+    int pointsX2 = 0;
+    double score = 0.0;
+    int wins = 0;
+    int draws = 0;
+    int losses = 0;
+    int byes = 0;
+    bool nextRoundBye = false;
+    int seat1Count = 0;
+    int seat2Count = 0;
+    int lastSeat = 0;
+    int seatStreak = 0;
+    int consecutiveNoShows = 0;
+    int buchholzCut1X2 = 0;
+    int buchholzX2 = 0;
+    int sonnebornBergerX2 = 0;
+    int finalRank = 0;
+    int roundCheckedInFor = 0;
+    std::int64_t queueAwayUntil = 0;
+    int queueBreaksUsed = 0;
+    std::int64_t joinedAt = 0;
+    std::int64_t updatedAt = 0;
+    std::string uuid;
+    std::string handle;
+    std::string displayName;
+    std::string avatarUrl;
+    int rating = 1200;
+    bool online = false;
+};
+
+struct TournamentMatchInfo {
+    std::string matchId;
+    std::int64_t tournamentId = 0;
+    int roundNum = 0;
+    int bracketSlot = 0;
+    std::int64_t p1ActorId = 0;
+    std::int64_t p2ActorId = 0;
+    std::string p1Handle;
+    std::string p1DisplayName;
+    std::string p1Uuid;
+    std::string p1ActorType;
+    std::string p1AvatarUrl;
+    std::string p2Handle;
+    std::string p2DisplayName;
+    std::string p2Uuid;
+    std::string p2ActorType;
+    std::string p2AvatarUrl;
+    bool isBye = false;
+    bool isThirdPlace = false;
+    std::string roomId;
+    std::string gameId;
+    int attemptNum = 0;
+    std::string status;
+    std::int64_t winnerActorId = 0;
+    std::string resultCode;
+    bool ratedEligible = false;
+    std::int64_t deadlineAt = 0;
+    std::int64_t startedAt = 0;
+    std::int64_t completedAt = 0;
+    int seriesGameNum = 0;
+    int seriesP1PointsX2 = 0;
+    int seriesP2PointsX2 = 0;
+    std::int64_t deferredSince = 0;
+    std::string roomPhase;
+    int plyCount = 0;
+    std::int64_t clock1Ms = -1;
+    std::int64_t clock2Ms = -1;
+    bool seat1Joined = false;
+    bool seat2Joined = false;
+    bool paused = false;
+    bool adminPaused = false;
+};
+
+struct TournamentCheckinStatusInfo {
+    bool open = false;
+    int targetRound = 0;
+    std::int64_t opensAt = 0;
+    std::int64_t closesAt = 0;
+};
+
+struct TournamentRoundProgressInfo {
+    int currentRound = 0;
+    int inProgressCount = 0;
+    int completedCount = 0;
+    std::int64_t autoAdvanceAt = 0;
+    bool autoAdvancePaused = false;
+};
+
+struct TournamentRoundTimetableInfo {
+    int roundNum = 0;
+    std::int64_t scheduledAt = 0;
+    std::string status;
+};
+
+struct TournamentDetailData {
+    TournamentSummaryInfo tournament;
+    bool viewerIsOrganizer = false;
+    std::int64_t viewerActorId = 0;
+    int maxSwissRounds = 0;
+    std::vector<TournamentOrganizerInfo> organizers;
+    std::vector<TournamentParticipantInfo> participants;
+    std::vector<TournamentMatchInfo> matches;
+    TournamentRoundProgressInfo roundProgress;
+    std::vector<TournamentRoundTimetableInfo> roundTimetable;
+    TournamentCheckinStatusInfo checkinStatus;
+};
+
+struct TournamentQueueStatusData {
+    bool away = false;
+    TournamentParticipantInfo participant;
+};
+
+struct TournamentMatchJoinData {
+    std::string roomId;
+    int seat = 0;
+    std::int64_t tournamentId = 0;
+    std::string slug;
+    std::string title;
+    int roundNum = 0;
+    std::string matchId;
 };
 
 struct RobotDirectoryEntry {
@@ -808,6 +1180,15 @@ public:
     std::string robotResourceGroup() const;
     void clearRobotResourceGroup();
 
+    void setRobotSupportedVariants(
+        const std::vector<std::string> &supportedVariants);
+    std::vector<std::string> robotSupportedVariants() const;
+    void clearRobotSupportedVariants();
+
+    void setRobotEngineVersion(const std::string &engineVersion);
+    std::string robotEngineVersion() const;
+    void clearRobotEngineVersion();
+
     void setInstallId(const std::string &installId);
     std::string installId() const;
 
@@ -819,6 +1200,7 @@ public:
 
     /* ---- 1..10: Health, Auth, Profile & Leaderboard ---- */
     ApiResult<HealthInfo> fetchHealth();
+    ApiResult<ServerArenaPolicySnapshot> fetchServerPolicy();
     ApiResult<std::vector<AuthProviderInfo>> fetchAuthProviders();
     ApiResult<std::vector<AuthProviderInfo>> fetchProviders()
     {
@@ -976,6 +1358,17 @@ public:
         const std::string &robotUuid,
         int limit = 20,
         int offset = 0);
+    ApiResult<ArchivedGamesPage> listArchivedGamesForPair(
+        const std::string &actor,
+        const std::string &opponent,
+        const std::string &variant = "",
+        int limit = 20,
+        int offset = 0);
+    ApiResult<HeadToHeadData> fetchHeadToHead(
+        const std::string &opponentUuidOrHandle,
+        const std::string &variant = "",
+        int recent = 20,
+        const std::string &actorUuidOrHandle = "");
     ApiResult<ArchivedGameSummary> fetchArchivedGame(
         const std::string &gameId);
     ApiResult<bool> purgeArchivedGame(
@@ -990,10 +1383,36 @@ public:
         const std::string &installId,
         const std::string &installDeleteToken = "");
 
-    /* ---- 36..38: Robot Protocol & Administration ---- */
+    /* ---- 36..38: Robot Protocol, Tournaments & Administration ---- */
     ApiResult<RobotConnectData> connectRobot(bool ifUnused = false);
+    ApiResult<RobotConnectData> connectRobot(
+        bool ifUnused,
+        const std::vector<std::string> &supportedVariants,
+        const std::string &engineVersion = "");
+    ApiResult<RobotSelfData> fetchRobotSelf();
     ApiResult<bool> disconnectRobot();
     ApiResult<std::string> exportRobotTokensConf();
+    ApiResult<TournamentsPage> listTournaments(
+        const std::string &status = "",
+        int limit = 50,
+        int offset = 0);
+    ApiResult<TournamentDetailData> fetchTournament(
+        const std::string &idOrSlug);
+    ApiResult<TournamentParticipantInfo> joinTournament(
+        const std::string &idOrSlug,
+        const std::string &joinCode = "");
+    ApiResult<TournamentParticipantInfo> checkInTournament(
+        const std::string &idOrSlug);
+    ApiResult<TournamentParticipantInfo> rejoinTournament(
+        const std::string &idOrSlug);
+    ApiResult<TournamentQueueStatusData> setTournamentQueueStatus(
+        const std::string &idOrSlug,
+        bool away);
+    ApiResult<bool> withdrawTournament(
+        const std::string &idOrSlug);
+    ApiResult<TournamentMatchJoinData> joinTournamentMatch(
+        const std::string &idOrSlug,
+        const std::string &matchId);
     /* Public documentation served by GET /api/v1/docs (no sign-in needed):
      * the index, and one Markdown document by slug (rules, rules-ofk,
      * notation, subsystems, puzzles). */

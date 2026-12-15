@@ -4066,6 +4066,7 @@ TEST(OctiBotClockAndTournamentTest, RapidCheckMaxEffortModeSeatsSentinelAndHardC
             g.bases = (*rc::gen::arbitrary<bool>()) ? 3 : 1;
             g.timeControlEnabled = *rc::gen::arbitrary<bool>();
             g.isTournamentRoom = *rc::gen::arbitrary<bool>();
+            g.isExhibitionRoom = *rc::gen::arbitrary<bool>();
             g.initialMs = static_cast<std::int64_t>(*rc::gen::inRange(60000, 3600001));
             g.incrementMs = static_cast<std::int64_t>(*rc::gen::inRange(0, 30001));
 
@@ -4101,7 +4102,7 @@ TEST(OctiBotClockAndTournamentTest, RapidCheckMaxEffortModeSeatsSentinelAndHardC
                 if (mode == TimedMaxEffortMode::Always) {
                     expectedMax = true;
                 } else if (mode == TimedMaxEffortMode::Auto) {
-                    expectedMax = g.isTournamentRoom || expectedB2B;
+                    expectedMax = g.isTournamentRoom || g.isExhibitionRoom || expectedB2B;
                 }
             }
             RC_ASSERT(isMaxEffortTimedGame(pol, g) == expectedMax);
@@ -7935,6 +7936,7 @@ struct WireSpyOctiServer {
         std::string phase = "WAITING_FOR_PLAYERS";
         bool allowRobots = false;
         bool isTournamentRoom = false;
+        bool isExhibitionRoom = false;
         std::string hostUuid;
         std::string hostHandle;
         int turnSeat = 1;
@@ -7976,6 +7978,11 @@ struct WireSpyOctiServer {
     std::atomic<int> nextListTablesStatus{200};
     std::atomic<bool> allowCreateTable{true};
     std::atomic<bool> rejectGameSseConnect{false};
+    std::atomic<int> headToHeadStatus{200};
+    std::atomic<int> headToHeadHits{0};
+    std::atomic<int> resignHits{0};
+    std::vector<std::pair<std::string, std::string>> recordedMoves;
+    std::vector<std::pair<std::string, std::string>> recordedGameChats;
     std::map<std::string, int> gameViewHitsByRoom;
 
     std::vector<std::shared_ptr<SseSubscriber>> lobbySubs;
@@ -8041,6 +8048,7 @@ struct WireSpyOctiServer {
             {"phase", r.phase},
             {"allow_robots", r.allowRobots},
             {"is_tournament_room", r.isTournamentRoom},
+            {"is_exhibition_room", r.isExhibitionRoom},
             {"host_uuid", r.hostUuid},
             {"host_handle", r.hostHandle},
             {"seats_total", totalSeats},
@@ -8101,6 +8109,64 @@ struct WireSpyOctiServer {
                  [](const httplib::Request &, httplib::Response &res) {
                      res.set_content("{\"ok\":true}", "application/json");
                  });
+
+        srv.Get("/api/v1/health",
+                [](const httplib::Request &, httplib::Response &res) {
+                    nlohmann::json resp = {
+                        {"ok", true},
+                        {"status", "ok"},
+                        {"version", "1.0.0"},
+                        {"arena_policy", {
+                            {"robot_max_plies_2p_3b", OCTI_ROBOT_MAX_PLIES_2P_3B},
+                            {"robot_max_plies_2p_1b", OCTI_ROBOT_MAX_PLIES_2P_1B},
+                            {"robot_max_plies_4p", OCTI_ROBOT_MAX_PLIES_4P},
+                            {"robot_max_plies_ofk", OCTI_ROBOT_MAX_PLIES_OFK},
+                            {"no_progress_draw_plies_2p", OCTI_NO_PROGRESS_DRAW_PLIES_2P},
+                            {"no_progress_draw_plies_4p", OCTI_NO_PROGRESS_DRAW_PLIES_4P},
+                            {"min_rated_resign_plies_casual", OCTI_MIN_RATED_RESIGN_PLIES_CASUAL},
+                            {"min_rated_resign_plies_tournament_2seat",
+                             OCTI_MIN_RATED_RESIGN_PLIES_TOURNAMENT_2SEAT},
+                            {"arena_rated_pair_cap_24h", OCTI_ARENA_RATED_PAIR_CAP_24H},
+                            {"arena_rated_quartet_cap_24h", OCTI_ARENA_RATED_QUARTET_CAP_24H}
+                        }}
+                    };
+                    res.set_content(resp.dump(), "application/json");
+                });
+
+        srv.Get("/api/v1/archive/head-to-head",
+                [this](const httplib::Request &req, httplib::Response &res) {
+                    headToHeadHits.fetch_add(1);
+                    const int st = headToHeadStatus.load();
+                    if (st != 200) {
+                        res.status = st;
+                        res.set_content("{\"ok\":false,\"error\":\"H2H_UNAVAILABLE\"}",
+                                        "application/json");
+                        return;
+                    }
+                    const std::string opp = req.has_param("opponent")
+                        ? req.get_param_value("opponent")
+                        : "opp-uuid";
+                    const std::string var = req.has_param("variant")
+                        ? req.get_param_value("variant")
+                        : "2P_3B";
+                    nlohmann::json resp = {
+                        {"ok", true},
+                        {"actor", {{"uuid", "ruuid-self"}, {"handle", "self"}, {"is_robot", true}}},
+                        {"opponent", {{"uuid", opp}, {"handle", "opp"}, {"is_robot", true}}},
+                        {"variant", var},
+                        {"elo_pool", 2},
+                        {"overall", {{"games", 4}, {"wins", 3}, {"losses", 1}, {"draws", 0}}},
+                        {"requested_variant", {
+                            {"variant", var}, {"games", 4}, {"wins", 3}, {"losses", 1}, {"draws", 0}
+                        }},
+                        {"elo_self", 1360},
+                        {"elo_opp", 1200},
+                        {"elo_diff", 160},
+                        {"recent_rated_pair_games_24h", 2},
+                        {"pair_cap", 4}
+                    };
+                    res.set_content(resp.dump(), "application/json");
+                });
 
         srv.Post("/api/v1/lobby/presence/heartbeat",
                  [](const httplib::Request &, httplib::Response &res) {
@@ -8405,8 +8471,52 @@ struct WireSpyOctiServer {
                 });
 
         srv.Post(R"(/api/v1/games/([^/]+)/chat)",
-                 [](const httplib::Request &, httplib::Response &res) {
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     const std::string roomId = req.matches[1].str();
+                     nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+                     if (body.is_object()) {
+                         std::lock_guard<std::mutex> lock(mu);
+                         recordedGameChats.emplace_back(roomId, body.value("text", ""));
+                     }
                      res.set_content("{\"ok\":true,\"seq\":1}", "application/json");
+                 });
+
+        srv.Post(R"(/api/v1/games/([^/]+)/move)",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     const std::string roomId = req.matches[1].str();
+                     nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+                     const std::string mv = body.is_object() ? body.value("move", "") : "";
+                     {
+                         std::lock_guard<std::mutex> lock(mu);
+                         recordedMoves.emplace_back(roomId, mv);
+                         auto it = rooms.find(roomId);
+                         if (it != rooms.end()) {
+                             it->second.plyCount += 1;
+                             it->second.turnSeat = (it->second.turnSeat == 1) ? 2 : 1;
+                         }
+                     }
+                     nlohmann::json resp = {
+                         {"ok", true},
+                         {"move", mv},
+                         {"game_over", false},
+                         {"seq", 2}
+                     };
+                     res.set_content(resp.dump(), "application/json");
+                 });
+
+        srv.Post(R"(/api/v1/games/([^/]+)/resign)",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     resignHits.fetch_add(1);
+                     const std::string roomId = req.matches[1].str();
+                     {
+                         std::lock_guard<std::mutex> lock(mu);
+                         auto it = rooms.find(roomId);
+                         if (it != rooms.end()) {
+                             it->second.phase = "FINISHED";
+                         }
+                     }
+                     res.set_content("{\"ok\":true,\"game_over\":true,\"seq\":3}",
+                                     "application/json");
                  });
 
         srv.Get(R"(/api/v1/games/([^/]+)/events)",
@@ -9659,6 +9769,1367 @@ TEST(OctiBotFourPlayerTwoPrincipalTest,
     }
     CHECK_TRUE_TEXT(sawSeat2CornerB, "Seat 2 runner did not execute corner B turn");
     CHECK_TRUE_TEXT(sawSeat2CornerD, "Seat 2 runner did not execute corner D turn");
+}
+
+// ============================================================================
+// Envelope 3: Connect Capabilities, Head-to-Head / onMatchContext,
+//             Draw Contempt & Dynamic Contempt Reset, isExhibitionRoom
+//             Preemption, and Tournament Self-Service Tests
+// ============================================================================
+
+namespace {
+
+class SelectiveCapabilityProbeAgent : public StockAlphaBetaAgent {
+public:
+    SelectiveCapabilityProbeAgent(const OctiBotConfigStore &cfg,
+                                  std::set<std::string> allowedCodes,
+                                  std::string customVer)
+        : StockAlphaBetaAgent(cfg)
+        , _allowedCodes(std::move(allowedCodes))
+        , _customVer(std::move(customVer))
+    {
+    }
+
+    bool supportsVariant(const OctiVariantSpec &spec,
+                         std::string &outUnsupportedReason) const override
+    {
+        const std::string code = formatVariantLabel(spec);
+        if (_allowedCodes.count(code) > 0) {
+            outUnsupportedReason.clear();
+            return true;
+        }
+        outUnsupportedReason = "variant not enabled in SelectiveCapabilityProbeAgent: " + code;
+        return false;
+    }
+
+    std::string versionString() const override
+    {
+        return _customVer;
+    }
+
+private:
+    std::set<std::string> _allowedCodes;
+    std::string _customVer;
+};
+
+class MatchContextOrderSpyAgent : public StockAlphaBetaAgent {
+public:
+    explicit MatchContextOrderSpyAgent(const OctiBotConfigStore &cfg)
+        : StockAlphaBetaAgent(cfg)
+    {
+    }
+
+    void onGameStarted(const GameViewData &game,
+                       int mySeat,
+                       std::string &outGreetingChat) override
+    {
+        StockAlphaBetaAgent::onGameStarted(game, mySeat, outGreetingChat);
+        std::lock_guard<std::mutex> lock(_mu);
+        _events.push_back("onGameStarted:" + game.roomId);
+        _contemptAfterGameStarted = effectiveContemptCp();
+    }
+
+    void onMatchContext(const GameViewData &game,
+                        int mySeat,
+                        const BotMatchContext &ctx) override
+    {
+        StockAlphaBetaAgent::onMatchContext(game, mySeat, ctx);
+        std::lock_guard<std::mutex> lock(_mu);
+        _events.push_back("onMatchContext:" + ctx.roomId);
+        _contexts.push_back(ctx);
+        _lastMySeat = mySeat;
+        _contemptAfterMatchContext = effectiveContemptCp();
+    }
+
+    std::string computeMove(const OctiBoard &board,
+                            const GameViewData &game,
+                            int mySeat,
+                            std::int64_t remainingClockMs,
+                            BotMoveTelemetry *outTelemetry = nullptr) override
+    {
+        {
+            std::lock_guard<std::mutex> lock(_mu);
+            _events.push_back("computeMove:" + game.roomId + ":ply" +
+                              std::to_string(game.plyCount));
+            _contemptAtComputeMove = effectiveContemptCp();
+        }
+        return StockAlphaBetaAgent::computeMove(
+            board, game, mySeat, remainingClockMs, outTelemetry);
+    }
+
+    void onGameOver(const GameViewData &game, int mySeat) override
+    {
+        StockAlphaBetaAgent::onGameOver(game, mySeat);
+        std::lock_guard<std::mutex> lock(_mu);
+        _events.push_back("onGameOver:" + game.roomId);
+        _contemptAfterGameOver = effectiveContemptCp();
+    }
+
+    std::vector<std::string> snapshotEvents() const
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        return _events;
+    }
+
+    std::vector<BotMatchContext> snapshotContexts() const
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        return _contexts;
+    }
+
+    int lastMySeat() const
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        return _lastMySeat;
+    }
+
+    int contemptAfterGameStarted() const
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        return _contemptAfterGameStarted;
+    }
+
+    int contemptAfterMatchContext() const
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        return _contemptAfterMatchContext;
+    }
+
+    int contemptAtComputeMove() const
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        return _contemptAtComputeMove;
+    }
+
+    int contemptAfterGameOver() const
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        return _contemptAfterGameOver;
+    }
+
+private:
+    mutable std::mutex _mu;
+    std::vector<std::string> _events;
+    std::vector<BotMatchContext> _contexts;
+    int _lastMySeat = 0;
+    int _contemptAfterGameStarted = 0;
+    int _contemptAfterMatchContext = 0;
+    int _contemptAtComputeMove = 0;
+    int _contemptAfterGameOver = 0;
+};
+
+} // namespace
+
+TEST_GROUP(OctiBotCapabilitiesAndContemptEnvelope3Test) {
+    std::unique_ptr<TestServerEnv> env;
+
+    void setup() override
+    {
+        OctiBotRunner::clearCoalescedTablesCacheForTest();
+        env = std::make_unique<TestServerEnv>();
+    }
+
+    void teardown() override
+    {
+        env.reset();
+        OctiBotRunner::clearCoalescedTablesCacheForTest();
+    }
+};
+
+TEST(OctiBotCapabilitiesAndContemptEnvelope3Test,
+     ConnectCapabilitiesAcrossDirectPoolReclaimAndLobbyOnlyEmptyVariants)
+{
+    CHECK_TRUE(env != nullptr && env->port > 0);
+
+    auto owner = loginTestHuman(*env, "sub-e3-cap-owner", "cap_owner");
+    CHECK_TRUE(owner.profile.playerId > 0);
+
+    auto rDirect = env->store.createRobot(owner.profile.playerId, "cap_direct", "Direct Cap Bot");
+    auto rPool1  = env->store.createRobot(owner.profile.playerId, "cap_pool_1", "Pool Bot 1");
+    auto rPool2  = env->store.createRobot(owner.profile.playerId, "cap_pool_2", "Pool Bot 2");
+    auto rLobby  = env->store.createRobot(owner.profile.playerId, "cap_lobby", "Lobby Concierge");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rDirect.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rPool1.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rPool2.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rLobby.status));
+
+    auto findLobbyBot = [&](const std::string &handle, LobbyPlayerInfo &outInfo) -> bool {
+        OctiNetworkClient viewer;
+        viewer.setEndpoint("127.0.0.1", env->port);
+        auto st = viewer.fetchLobbyState();
+        if (!st.ok) {
+            return false;
+        }
+        for (const auto &p : st.data.players) {
+            if (p.isRobot && p.handle == handle) {
+                outInfo = p;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. Direct token connect: capabilities reflect agent.supportsVariant() across all 17 codes,
+    //    independent of narrow casual accept_modes / accept_bases / opponent_filter!
+    {
+        OctiBotConfigStore cfg;
+        cfg.set("server_host", "127.0.0.1");
+        cfg.set("server_port", std::to_string(env->port));
+        cfg.set("robot_name", "cap_direct");
+        cfg.set("bot_token", rDirect.rawToken);
+        cfg.set("table_behavior", "idle");
+        cfg.set("accept_modes", "2P");
+        cfg.set("accept_bases", "3");
+        cfg.set("opponent_filter", "humans_only");
+        cfg.set("verbosity", "quiet");
+
+        auto agent = std::make_unique<SelectiveCapabilityProbeAgent>(
+            cfg,
+            std::set<std::string>{"2P_3B", "2P_1B", "OFK"},
+            "selective-engine/3.1");
+        OctiBotRunner runner(std::move(agent), cfg);
+
+        std::string err;
+        CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+
+        const std::vector<std::string> expectedVars = {"2P_3B", "2P_1B", "OFK"};
+        auto meRes = runner.networkClient().fetchRobotSelf();
+        CHECK_TRUE(meRes.ok);
+        CHECK_TRUE(meRes.data.supportedVariants == expectedVars);
+        CHECK_EQUAL("selective-engine/3.1", meRes.data.engineVersion);
+
+        LobbyPlayerInfo lpi;
+        CHECK_TRUE(findLobbyBot("cap_direct", lpi));
+        CHECK_TRUE(lpi.supportedVariants == expectedVars);
+        CHECK_EQUAL("selective-engine/3.1", lpi.engineVersion);
+
+        // 2. Path 3 (reclaimIfUnused): supersede with different capabilities, disconnect external
+        //    session, then reclaimIfUnused() and verify capabilities are restored cleanly.
+        OctiNetworkClient externalTakeover;
+        externalTakeover.setEndpoint("127.0.0.1", env->port);
+        externalTakeover.setBotToken(rDirect.rawToken);
+        auto takeRes = externalTakeover.connectRobot(
+            false, std::vector<std::string>{"2P_3B"}, "other-engine/0.1");
+        CHECK_TRUE(takeRes.ok);
+        CHECK_TRUE(findLobbyBot("cap_direct", lpi));
+        CHECK_EQUAL(1u, lpi.supportedVariants.size());
+        CHECK_EQUAL("2P_3B", lpi.supportedVariants[0]);
+        CHECK_EQUAL("other-engine/0.1", lpi.engineVersion);
+
+        CHECK_TRUE(externalTakeover.disconnectRobot().ok);
+        CHECK_TRUE_TEXT(runner.reclaimIfUnused(err), err.c_str());
+
+        auto meAfterReclaim = runner.networkClient().fetchRobotSelf();
+        CHECK_TRUE(meAfterReclaim.ok);
+        CHECK_TRUE(meAfterReclaim.data.supportedVariants == expectedVars);
+        CHECK_EQUAL("selective-engine/3.1", meAfterReclaim.data.engineVersion);
+        CHECK_TRUE(findLobbyBot("cap_direct", lpi));
+        CHECK_TRUE(lpi.supportedVariants == expectedVars);
+        CHECK_EQUAL("selective-engine/3.1", lpi.engineVersion);
+    }
+
+    // 3. Path 2 (Token-pool auto-claim): hold cap_pool_1 active, verify pool runner claims cap_pool_2
+    //    and reports all 17 StockAlphaBetaAgent variants + <=64-byte compiled engineVersion
+    //    (plus capability_variants override & validation).
+    {
+        OctiNetworkClient holder1;
+        holder1.setEndpoint("127.0.0.1", env->port);
+        holder1.setBotToken(rPool1.rawToken);
+        CHECK_TRUE(holder1.connectRobot(false, {"2P_3B"}, "holder/1.0").ok);
+
+        OctiBotConfigStore poolCfg;
+        poolCfg.set("server_host", "127.0.0.1");
+        poolCfg.set("server_port", std::to_string(env->port));
+        poolCfg.set("bot_token", "auto");
+        poolCfg.set("bot_token_cap_pool_1", rPool1.rawToken);
+        poolCfg.set("bot_token_cap_pool_2", rPool2.rawToken);
+        poolCfg.set("table_behavior", "idle");
+        poolCfg.set("verbosity", "quiet");
+
+        OctiBotRunner poolRunner(std::make_unique<StockAlphaBetaAgent>(poolCfg), poolCfg);
+        std::string err;
+        CHECK_TRUE_TEXT(poolRunner.connectAndAuthenticate(err), err.c_str());
+        CHECK_EQUAL("cap_pool_2", poolRunner.identity().handle);
+
+        auto mePool = poolRunner.networkClient().fetchRobotSelf();
+        CHECK_TRUE(mePool.ok);
+        CHECK_EQUAL(17u, mePool.data.supportedVariants.size());
+        CHECK_TRUE(mePool.data.supportedVariants == allOctiVariantCodes());
+        CHECK_FALSE(mePool.data.engineVersion.empty());
+        CHECK_TRUE(mePool.data.engineVersion.size() <= 64u);
+        CHECK_TRUE(mePool.data.engineVersion.find(OCTI_VERSION_STRING) != std::string::npos);
+
+        // Validate capability_variants hot-reload validation & canonical normalization
+        CHECK_FALSE(poolRunner.applyConfigUpdates({{"capability_variants", "OVERALL"}}, false, err));
+        CHECK_FALSE(poolRunner.applyConfigUpdates({{"capability_variants", "BOGUS_VAR"}}, false, err));
+        CHECK_TRUE_TEXT(
+            poolRunner.applyConfigUpdates({{"capability_variants", "ofk, 2p_3b, OFK"}}, false, err),
+            err.c_str());
+        const std::vector<std::string> expectedOverride = {"2P_3B", "OFK"};
+        CHECK_TRUE(poolRunner.declaredSupportedVariants() == expectedOverride);
+
+        CHECK_TRUE(holder1.disconnectRobot().ok);
+    }
+
+    // 4. lobby_only runner MUST report empty supported_variants = [] even with 17-variant agent & override
+    {
+        OctiBotConfigStore lobbyCfg;
+        lobbyCfg.set("server_host", "127.0.0.1");
+        lobbyCfg.set("server_port", std::to_string(env->port));
+        lobbyCfg.set("robot_name", "cap_lobby");
+        lobbyCfg.set("bot_token", rLobby.rawToken);
+        lobbyCfg.set("lobby_only", "true");
+        lobbyCfg.set("capability_variants", "2P_3B, OFK");
+        lobbyCfg.set("verbosity", "quiet");
+
+        OctiBotRunner lobbyRunner(std::make_unique<StockAlphaBetaAgent>(lobbyCfg), lobbyCfg);
+        CHECK_TRUE(lobbyRunner.isLobbyOnly());
+        CHECK_TRUE(lobbyRunner.declaredSupportedVariants().empty());
+
+        std::string err;
+        CHECK_TRUE_TEXT(lobbyRunner.connectAndAuthenticate(err), err.c_str());
+
+        auto meLobby = lobbyRunner.networkClient().fetchRobotSelf();
+        CHECK_TRUE(meLobby.ok);
+        CHECK_TRUE(meLobby.data.supportedVariants.empty());
+
+        LobbyPlayerInfo lpi;
+        CHECK_TRUE(findLobbyBot("cap_lobby", lpi));
+        CHECK_TRUE(lpi.supportedVariants.empty());
+    }
+}
+
+TEST(OctiBotCapabilitiesAndContemptEnvelope3Test,
+     EngineDrawContemptAndStockDynamicContemptMandatoryResetAndTtHygiene)
+{
+    // 1. Verify BotTuningProfile config parsing & [-500..500] clamping
+    {
+        OctiBotConfigStore emptyCfg;
+        BotTuningProfile defProf;
+        applyConfigToTuningProfile(emptyCfg, defProf);
+        CHECK_EQUAL(0, defProf.contemptCp);
+
+        OctiBotConfigStore clampCfg;
+        clampCfg.set("contempt", "9999");
+        applyConfigToTuningProfile(clampCfg, defProf);
+        CHECK_EQUAL(500, defProf.contemptCp);
+
+        clampCfg.set("contempt", "-9999");
+        applyConfigToTuningProfile(clampCfg, defProf);
+        CHECK_EQUAL(-500, defProf.contemptCp);
+    }
+
+    // 2. Verify OctiBotEngine draw terminal scoring (-contemptCp from root searcher's perspective)
+    //    across root loop (1-ply draw), negamax (2-ply opponent-forced draw), and quiesce!
+    {
+        // Root 1-ply terminal draw via maxPliesPerGame = 1: every root move ends the game in a draw
+        // (unless 1-ply win, impossible from initial position), so bestScore == -contemptCp!
+        OctiBoard rootDrawBoard(GAME_MODE_2, false, false, GAME_BASES_3);
+        rootDrawBoard.getGame()->reset();
+        rootDrawBoard.getGame()->start(PLAYER_A);
+        rootDrawBoard.getGame()->setBasePlyCount(0);
+        rootDrawBoard.getGame()->setMaxPliesPerGame(1);
+
+        OctiBotEngine engNeutral(BotDifficulty::TACTICAL);
+        BotTuningProfile prof = engNeutral.tuningProfile();
+        prof.useOpeningBook = false;
+        prof.rootScoreJitter = 0;
+        prof.lazySmpThreads = 1;
+        prof.maxSearchDepth = 2;
+        prof.timeBudgetMs = 2000;
+        prof.contemptCp = 0;
+        engNeutral.setTuningProfile(prof);
+
+        BotSearchStats stats0;
+        std::string mv0 = engNeutral.chooseMove(rootDrawBoard, &stats0);
+        CHECK_FALSE(mv0.empty());
+        CHECK_EQUAL(0, stats0.bestScore);
+
+        prof.contemptCp = 180;
+        engNeutral.setTuningProfile(prof);
+        BotSearchStats statsPos;
+        std::string mvPos = engNeutral.chooseMove(rootDrawBoard, &statsPos);
+        CHECK_FALSE(mvPos.empty());
+        CHECK_EQUAL(-180, statsPos.bestScore);
+
+        prof.contemptCp = -180;
+        engNeutral.setTuningProfile(prof);
+        BotSearchStats statsNeg;
+        std::string mvNeg = engNeutral.chooseMove(rootDrawBoard, &statsNeg);
+        CHECK_FALSE(mvNeg.empty());
+        CHECK_EQUAL(180, statsNeg.bestScore);
+
+        // 2-ply terminal draw inside negamax (opponent forces draw at ply 2 via maxPliesPerGame = 2):
+        // Verify opponent node sign negation produces -contemptCp at root (NOT +contemptCp!).
+        OctiBoard twoPlyDrawBoard(GAME_MODE_2, false, false, GAME_BASES_3);
+        twoPlyDrawBoard.getGame()->reset();
+        twoPlyDrawBoard.getGame()->start(PLAYER_A);
+        twoPlyDrawBoard.getGame()->setBasePlyCount(0);
+        twoPlyDrawBoard.getGame()->setMaxPliesPerGame(2);
+
+        prof.maxSearchDepth = 3;
+        prof.maxQuiesceDepth = 0;
+        prof.contemptCp = 220;
+        engNeutral.setTuningProfile(prof);
+        BotSearchStats stats2PlyPos;
+        CHECK_FALSE(engNeutral.chooseMove(twoPlyDrawBoard, &stats2PlyPos).empty());
+        CHECK_EQUAL(-220, stats2PlyPos.bestScore);
+
+        prof.contemptCp = -220;
+        engNeutral.setTuningProfile(prof);
+        BotSearchStats stats2PlyNeg;
+        CHECK_FALSE(engNeutral.chooseMove(twoPlyDrawBoard, &stats2PlyNeg).empty());
+        CHECK_EQUAL(220, stats2PlyNeg.bestScore);
+
+        // Decision shift between drawing quiet step vs non-drawing +prong move near noProgressDrawLimit:
+        // Setup board where A33 has North prong ('a'), noProgressDrawLimit = 4, noProgressPlies = 3:
+        // Any quiet step (e.g. 33-34) triggers immediate draw (-contemptCp), whereas +prong resets
+        // noProgressPlies = 0 and continues with normal heuristic eval!
+        OctiBoard choiceBoard(GAME_MODE_2, false, false, GAME_BASES_3);
+        choiceBoard.fromPositionString(
+            "2:3:0:0:P:A:-:0:4,0,11,0:4,0,10,0:A33a,A53,A73,B37e,B57e,B77");
+        choiceBoard.getGame()->setNoProgressDrawLimit(4);
+        choiceBoard.getGame()->setNoProgressPlies(3);
+
+        // With strong negative contempt (-500 -> draw = +500 cp) vs strong positive contempt (+500 -> draw = -500 cp)
+        // when B holds an extra prong advantage (static eval for A is negative ~ -400 cp):
+        // At contempt = -500 (draw = +500 > -400), A MUST take the immediate quiet step draw!
+        // At contempt = +500 (draw = -500 < -400), or when A is ahead (A has extra prongs, eval > 0 > -500),
+        // A MUST avoid the draw!
+        prof.maxSearchDepth = 1;
+        prof.maxQuiesceDepth = 0;
+        prof.contemptCp = -500;
+        engNeutral.setTuningProfile(prof);
+        BotSearchStats stSeekDraw;
+        const std::string mvSeekDraw = engNeutral.chooseMove(choiceBoard, &stSeekDraw);
+        CHECK_EQUAL("33a-34", mvSeekDraw);
+        CHECK_EQUAL(500, stSeekDraw.bestScore);
+
+        // Give A two armed pods so continuing play > 0 cp while draw at contempt = +500 is -500 cp:
+        OctiBoard aheadBoard(GAME_MODE_2, false, false, GAME_BASES_3);
+        aheadBoard.fromPositionString(
+            "2:3:0:0:P:A:-:0:4,0,10,0:4,0,12,0:A33a,A53a,A73,B37,B57,B77");
+        aheadBoard.getGame()->setNoProgressDrawLimit(4);
+        aheadBoard.getGame()->setNoProgressPlies(3);
+        prof.contemptCp = 500;
+        engNeutral.setTuningProfile(prof);
+        BotSearchStats stAvoidDraw;
+        const std::string mvAvoidDraw = engNeutral.chooseMove(aheadBoard, &stAvoidDraw);
+        CHECK_TRUE(mvAvoidDraw != "33a-34" && mvAvoidDraw != "53a-54");
+        CHECK_TRUE(stAvoidDraw.bestScore > -500);
+
+        // Quiescence draw terminal node check: at maxSearchDepth = 1, maxQuiesceDepth = 2,
+        // maxPliesPerGame = 2, set up an adjacent jump-capture for B at ply 2 so quiesce()
+        // executes B's tactical capture and hits maxPliesPerGame = 2 (draw = +210 for B, -210 for A).
+        OctiBoard qDrawBoard(GAME_MODE_2, false, false, GAME_BASES_3);
+        qDrawBoard.fromPositionString(
+            "2:3:0:0:P:A:-:0:4,0,11,0:4,0,11,0:A35,A53a,B36e,B57");
+        qDrawBoard.getGame()->setBasePlyCount(0);
+        qDrawBoard.getGame()->setMaxPliesPerGame(2);
+        prof.maxSearchDepth = 1;
+        prof.maxQuiesceDepth = 2;
+        prof.contemptCp = 210;
+        engNeutral.setTuningProfile(prof);
+        BotSearchStats stQDraw;
+        CHECK_FALSE(engNeutral.chooseMove(qDrawBoard, &stQDraw).empty());
+        // Moves leaving A35 capturable by B36e ("36-34x35") hit maxPliesPerGame=2 in quiesce() -> -210!
+        CHECK_TRUE(stQDraw.bestScore >= -210);
+    }
+
+    // 3. StockAlphaBetaAgent opt-in dynamic_contempt, mandatory reset on onGameStarted/onGameOver/onConfigure,
+    //    TT preservation within a game vs TT clear when effective contempt changes, and concurrent reconfigure safety!
+    {
+        OctiBotConfigStore cfg;
+        cfg.set("use_opening_book", "false");
+        cfg.set("root_score_jitter", "0");
+        cfg.set("lazy_smp_threads", "1");
+        cfg.set("max_search_depth", "3");
+        cfg.set("time_budget_ms", "200");
+        cfg.set("tt_size_log2", "12");
+
+        StockAlphaBetaAgent agent(cfg);
+        CHECK_FALSE(agent.dynamicContemptEnabled());
+        CHECK_EQUAL(0, agent.staticContemptCp());
+        CHECK_EQUAL(0, agent.effectiveContemptCp());
+
+        GameViewData gv;
+        gv.roomId = "room-g1";
+        gv.mode = "2P";
+        gv.bases = 3;
+        gv.phase = "IN_PROGRESS";
+
+        BotMatchContext strongSelfCtx;
+        strongSelfCtx.roomId = "room-g1";
+        strongSelfCtx.variantCode = "2P_3B";
+        strongSelfCtx.selfVariantElo = 1440;
+        strongSelfCtx.opponentVariantElo = 1200;
+        strongSelfCtx.eloDiff = 240;
+        strongSelfCtx.headToHeadAvailable = true;
+        strongSelfCtx.h2h.requestedVariant.games = 8;
+        strongSelfCtx.h2h.requestedVariant.wins = 7;
+        strongSelfCtx.h2h.requestedVariant.losses = 1;
+
+        // Default dynamic_contempt = false MUST ignore BotMatchContext and stay at 0
+        std::string greeting;
+        agent.onGameStarted(gv, 1, greeting);
+        agent.onMatchContext(gv, 1, strongSelfCtx);
+        CHECK_EQUAL(0, agent.effectiveContemptCp());
+
+        // Opt into dynamic_contempt = true
+        cfg.set("dynamic_contempt", "true");
+        agent.onConfigure(cfg);
+        CHECK_TRUE(agent.dynamicContemptEnabled());
+        CHECK_EQUAL(0, agent.effectiveContemptCp());
+
+        agent.onGameStarted(gv, 1, greeting);
+        agent.onMatchContext(gv, 1, strongSelfCtx);
+        const int game1Contempt = agent.effectiveContemptCp();
+        CHECK_TRUE(game1Contempt > 0 && game1Contempt <= 250);
+
+        OctiBoard searchBoard(GAME_MODE_2, false, false, GAME_BASES_3);
+        searchBoard.fromPositionString(
+            "2:3:0:0:P:A:-:0:4,0,11,0:4,0,11,0:A33a,A53,A73,B37e,B57,B77");
+        BotMoveTelemetry telem1;
+        CHECK_FALSE(agent.computeMove(searchBoard, gv, 1, -1, &telem1).empty());
+        CHECK_EQUAL(game1Contempt, agent.engine().tuningProfile().contemptCp);
+        CHECK_TRUE(agent.engine().transpositionTablePopulatedCount() > 0u);
+        const std::uint64_t genAfterPly1 = agent.engine().transpositionTableClearGeneration();
+
+        // Second turn in the SAME game must NOT clear TT
+        gv.plyCount = 2;
+        CHECK_FALSE(agent.computeMove(searchBoard, gv, 1, -1, &telem1).empty());
+        CHECK_EQUAL(genAfterPly1, agent.engine().transpositionTableClearGeneration());
+        CHECK_TRUE(agent.engine().transpositionTablePopulatedCount() > 0u);
+
+        // onGameOver MUST reset effective contempt back to static 0 AND clear TT
+        agent.onGameOver(gv, 1);
+        CHECK_EQUAL(0, agent.effectiveContemptCp());
+        CHECK_EQUAL(0u, agent.engine().transpositionTablePopulatedCount());
+        CHECK_TRUE(agent.engine().transpositionTableClearGeneration() > genAfterPly1);
+
+        // Now start Game 2 vs stronger opponent (negative dynamic contempt), populate TT,
+        // then start Game 3 WITHOUT onGameOver and simulate failed H2H fetch (headToHeadAvailable=false, eloDiff=0):
+        // Game 3 MUST NOT inherit Game 2's negative contempt and MUST clear TT!
+        BotMatchContext weakerSelfCtx;
+        weakerSelfCtx.roomId = "room-g2";
+        weakerSelfCtx.variantCode = "2P_3B";
+        weakerSelfCtx.selfVariantElo = 1100;
+        weakerSelfCtx.opponentVariantElo = 1400;
+        weakerSelfCtx.eloDiff = -300;
+        weakerSelfCtx.headToHeadAvailable = true;
+        weakerSelfCtx.h2h.requestedVariant.games = 6;
+        weakerSelfCtx.h2h.requestedVariant.wins = 0;
+        weakerSelfCtx.h2h.requestedVariant.losses = 6;
+
+        gv.roomId = "room-g2";
+        gv.plyCount = 0;
+        agent.onGameStarted(gv, 1, greeting);
+        agent.onMatchContext(gv, 1, weakerSelfCtx);
+        const int game2Contempt = agent.effectiveContemptCp();
+        CHECK_TRUE(game2Contempt < 0 && game2Contempt >= -250);
+        CHECK_FALSE(agent.computeMove(searchBoard, gv, 1, -1, &telem1).empty());
+        CHECK_TRUE(agent.engine().transpositionTablePopulatedCount() > 0u);
+        const std::uint64_t genGame2 = agent.engine().transpositionTableClearGeneration();
+
+        // Enter Game 3 directly (no onGameOver) with failed H2H
+        gv.roomId = "room-g3";
+        agent.onGameStarted(gv, 1, greeting);
+        CHECK_EQUAL(0, agent.effectiveContemptCp());
+        CHECK_EQUAL(0u, agent.engine().transpositionTablePopulatedCount());
+        CHECK_TRUE(agent.engine().transpositionTableClearGeneration() > genGame2);
+
+        BotMatchContext failedH2hCtx;
+        failedH2hCtx.roomId = "room-g3";
+        failedH2hCtx.variantCode = "2P_3B";
+        failedH2hCtx.headToHeadAvailable = false;
+        failedH2hCtx.eloDiff = 0;
+        agent.onMatchContext(gv, 1, failedH2hCtx);
+        CHECK_EQUAL(0, agent.effectiveContemptCp());
+
+        // Concurrent onConfigure stress while computeMove runs on another thread (TSan/ASan check)
+        std::atomic<bool> keepRunning{true};
+        std::thread reconfigThread([&]() {
+            for (int iter = 0; iter < 30 && keepRunning.load(); ++iter) {
+                OctiBotConfigStore c = cfg;
+                c.set("contempt", (iter % 2 == 0) ? "45" : "-45");
+                c.set("dynamic_contempt", (iter % 3 == 0) ? "false" : "true");
+                agent.onConfigure(c);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        });
+        for (int s = 0; s < 6; ++s) {
+            CHECK_FALSE(agent.computeMove(searchBoard, gv, 1, -1, &telem1).empty());
+        }
+        keepRunning.store(false);
+        reconfigThread.join();
+    }
+}
+
+TEST(OctiBotCapabilitiesAndContemptEnvelope3Test,
+     HeadToHeadAndOnMatchContextBeforePly1Including4POpposingSeatPassSeatAndHttpFailure)
+{
+    CHECK_TRUE(env != nullptr && env->port > 0);
+
+    auto owner = loginTestHuman(*env, "sub-e3-h2h-owner", "h2h_owner");
+    auto humanEnemy1 = loginTestHuman(*env, "sub-e3-h2h-enemy1", "h2h_enemy1");
+    auto humanPartner = loginTestHuman(*env, "sub-e3-h2h-partner", "h2h_partner");
+    auto humanEnemy2 = loginTestHuman(*env, "sub-e3-h2h-enemy2", "h2h_enemy2");
+    CHECK_TRUE(owner.profile.playerId > 0);
+    CHECK_TRUE(humanEnemy1.profile.playerId > 0);
+    CHECK_TRUE(humanPartner.profile.playerId > 0);
+    CHECK_TRUE(humanEnemy2.profile.playerId > 0);
+    env->store.setAdminPlayerUuids({owner.profile.uuid});
+    CHECK_TRUE(env->store.isPlayerAdmin(owner.profile.playerId));
+
+    auto rBot = env->store.createRobot(owner.profile.playerId, "h2h_spy_bot", "H2H Spy Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rBot.status));
+
+    // Seed an archived online 2P_3B win for h2h_spy_bot over h2h_enemy1 + an archived 4P win vs enemy team
+    {
+        const std::int64_t nowSec = env->store.currentEpochSec();
+        GameRecord rec2p;
+        rec2p.gameId = "e3-h2h-seed-2p-1";
+        rec2p.gameMode = "2P";
+        rec2p.gameBases = 3;
+        rec2p.p1RobotId = rBot.robot.robotId;
+        rec2p.p1Handle = "h2h_spy_bot";
+        rec2p.p2PlayerId = humanEnemy1.profile.playerId;
+        rec2p.p2Handle = humanEnemy1.profile.handle;
+        rec2p.result = "P1_WIN";
+        rec2p.winnerSeat = 1;
+        rec2p.winner = "A";
+        rec2p.termination = "BASE_CAPTURE";
+        rec2p.plyCount = 24;
+        rec2p.octiTranscript = "{}";
+        rec2p.finalFen = "2:3:0:0:P:A:-:0:4,0,12,0:4,0,12,0:A33,A53,A73,B37,B57,B77";
+        rec2p.source = "online";
+        rec2p.status = "GAME_OVER";
+        rec2p.rated = 1;
+        rec2p.eloPool = 2;
+        rec2p.startedAt = nowSec - 120;
+        rec2p.endedAt = nowSec - 60;
+        std::string archErr;
+        CHECK_EQUAL(static_cast<int>(ArchiveStatus::OK),
+                    static_cast<int>(env->store.archiveGame(rec2p, archErr)));
+
+        GameRecord rec4p;
+        rec4p.gameId = "e3-h2h-seed-4p-1";
+        rec4p.gameMode = "4P";
+        rec4p.gameBases = 1;
+        rec4p.p1RobotId = rBot.robot.robotId;
+        rec4p.p1Handle = "h2h_spy_bot";
+        rec4p.p2PlayerId = humanEnemy1.profile.playerId;
+        rec4p.p2Handle = humanEnemy1.profile.handle;
+        rec4p.p3PlayerId = humanPartner.profile.playerId;
+        rec4p.p3Handle = humanPartner.profile.handle;
+        rec4p.p4PlayerId = humanEnemy2.profile.playerId;
+        rec4p.p4Handle = humanEnemy2.profile.handle;
+        rec4p.result = "TEAM_13_WIN";
+        rec4p.winnerSeat = 1;
+        rec4p.winner = "A";
+        rec4p.termination = "BASE_CAPTURE";
+        rec4p.plyCount = 40;
+        rec4p.octiTranscript = "{}";
+        rec4p.finalFen = "4:1:0:0:P:A:-:0:4,0,12,0:4,0,12,0:4,0,12,0:4,0,12,0:A22,B28,C88,D82";
+        rec4p.source = "online";
+        rec4p.status = "GAME_OVER";
+        rec4p.rated = 1;
+        rec4p.eloPool = 2;
+        rec4p.startedAt = nowSec - 90;
+        rec4p.endedAt = nowSec - 30;
+        CHECK_EQUAL(static_cast<int>(ArchiveStatus::OK),
+                    static_cast<int>(env->store.archiveGame(rec4p, archErr)));
+    }
+
+    auto makeBotCfg = [&]() {
+        OctiBotConfigStore c;
+        c.set("server_host", "127.0.0.1");
+        c.set("server_port", std::to_string(env->port));
+        c.set("robot_name", "h2h_spy_bot");
+        c.set("bot_token", rBot.rawToken);
+        c.set("table_behavior", "idle");
+        c.set("dynamic_contempt", "true");
+        c.set("time_budget_ms", "40");
+        c.set("max_search_depth", "1");
+        c.set("lazy_smp_threads", "1");
+        c.set("min_move_think_ms", "0");
+        c.set("announce_move_search_chat", "false");
+        c.set("verbosity", "quiet");
+        return c;
+    };
+
+    // 1. 2P_3B match: verify onGameStarted -> onMatchContext -> computeMove:ply0 strict ordering & H2H payload
+    {
+        OctiNetworkClient enemy1Client;
+        enemy1Client.setEndpoint("127.0.0.1", env->port);
+        enemy1Client.setSessionToken(humanEnemy1.sessionToken);
+
+        CreateTableRequest req;
+        req.mode = "2P";
+        req.bases = 3;
+        req.allowRobots = true;
+        req.rated = true;
+        req.seat = 2; // Bot joins Seat 1 and moves on ply 0
+        auto tbl = enemy1Client.createTable(req);
+        CHECK_TRUE(tbl.ok);
+
+        OctiBotConfigStore cfg = makeBotCfg();
+        auto spyUPtr = std::make_unique<MatchContextOrderSpyAgent>(cfg);
+        MatchContextOrderSpyAgent *spy = spyUPtr.get();
+        OctiBotRunner runner(std::move(spyUPtr), cfg);
+
+        std::string err;
+        CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+        runner.start();
+
+        int seat = 0;
+        CHECK_TRUE_TEXT(runner.joinRoomById(tbl.data.roomId, 1, seat, err), err.c_str());
+
+        bool ply1Submitted = false;
+        for (int i = 0; i < 120; ++i) {
+            auto gv = enemy1Client.fetchGameView(tbl.data.roomId);
+            if (gv.ok && gv.data.plyCount >= 1) {
+                ply1Submitted = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        runner.stop();
+        (void) enemy1Client.resignGame(tbl.data.roomId);
+        (void) enemy1Client.leaveTable(tbl.data.roomId);
+
+        CHECK_TRUE_TEXT(ply1Submitted, "Bot did not submit ply-1 move after onMatchContext");
+
+        const auto evs = spy->snapshotEvents();
+        CHECK_TRUE(evs.size() >= 3u);
+        CHECK_EQUAL("onGameStarted:" + tbl.data.roomId, evs[0]);
+        CHECK_EQUAL("onMatchContext:" + tbl.data.roomId, evs[1]);
+        CHECK_EQUAL("computeMove:" + tbl.data.roomId + ":ply0", evs[2]);
+
+        const auto ctxs = spy->snapshotContexts();
+        CHECK_EQUAL(1u, ctxs.size());
+        CHECK_EQUAL(tbl.data.roomId, ctxs[0].roomId);
+        CHECK_EQUAL("2P_3B", ctxs[0].variantCode);
+        CHECK_EQUAL(humanEnemy1.profile.handle, ctxs[0].opponentHandle);
+        CHECK_EQUAL(humanEnemy1.profile.uuid, ctxs[0].opponentUuid);
+        CHECK_FALSE(ctxs[0].opponentIsRobot);
+        CHECK_TRUE(ctxs[0].headToHeadAvailable);
+        CHECK_EQUAL(1, ctxs[0].h2h.requestedVariant.games);
+        CHECK_EQUAL(1, ctxs[0].h2h.requestedVariant.wins);
+        CHECK_EQUAL(2, ctxs[0].h2h.overall.games);
+        CHECK_EQUAL(OCTI_ROBOT_MAX_PLIES_2P_3B, ctxs[0].serverMaxPliesForVariant);
+        CHECK_EQUAL(OCTI_MIN_RATED_RESIGN_PLIES_CASUAL, ctxs[0].serverMinResignPlies);
+        CHECK_EQUAL(OCTI_ARENA_RATED_PAIR_CAP_24H, ctxs[0].pairCap);
+        CHECK_EQUAL(0, spy->contemptAfterGameStarted());
+        CHECK_TRUE(spy->contemptAfterMatchContext() > 0);
+        CHECK_EQUAL(spy->contemptAfterMatchContext(), spy->contemptAtComputeMove());
+    }
+
+    // 2. 4-seat 4P match: Bot in Seat 1, Allied Partner in Seat 3, Opponents in Seats 2 & 4 ->
+    //    MUST pick opposing team (Seat 2, (2 % 2) != (1 % 2)), NEVER allied partner Seat 3!
+    {
+        OctiNetworkClient enemy1Client;
+        enemy1Client.setEndpoint("127.0.0.1", env->port);
+        enemy1Client.setSessionToken(humanEnemy1.sessionToken);
+
+        OctiNetworkClient partnerClient;
+        partnerClient.setEndpoint("127.0.0.1", env->port);
+        partnerClient.setSessionToken(humanPartner.sessionToken);
+
+        OctiNetworkClient enemy2Client;
+        enemy2Client.setEndpoint("127.0.0.1", env->port);
+        enemy2Client.setSessionToken(humanEnemy2.sessionToken);
+
+        CreateTableRequest req4p;
+        req4p.mode = "4P";
+        req4p.bases = 1;
+        req4p.allowRobots = true;
+        req4p.rated = true;
+        req4p.seat = 3; // Allied partner hosts in Seat 3!
+        auto tbl4p = partnerClient.createTable(req4p);
+        CHECK_TRUE(tbl4p.ok);
+        CHECK_TRUE(enemy1Client.joinTable(tbl4p.data.roomId, 2).ok);
+        CHECK_TRUE(enemy2Client.joinTable(tbl4p.data.roomId, 4).ok);
+
+        OctiBotConfigStore cfg = makeBotCfg();
+        auto spyUPtr = std::make_unique<MatchContextOrderSpyAgent>(cfg);
+        MatchContextOrderSpyAgent *spy = spyUPtr.get();
+        OctiBotRunner runner(std::move(spyUPtr), cfg);
+
+        std::string err;
+        CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+        runner.start();
+
+        int seat = 0;
+        CHECK_TRUE_TEXT(runner.joinRoomById(tbl4p.data.roomId, 1, seat, err), err.c_str());
+        CHECK_EQUAL(1, seat);
+
+        bool ply1Submitted = false;
+        for (int i = 0; i < 120; ++i) {
+            auto gv = partnerClient.fetchGameView(tbl4p.data.roomId);
+            if (gv.ok && gv.data.plyCount >= 1) {
+                ply1Submitted = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        runner.stop();
+        (void) partnerClient.resignGame(tbl4p.data.roomId);
+        (void) partnerClient.leaveTable(tbl4p.data.roomId);
+        (void) enemy1Client.leaveTable(tbl4p.data.roomId);
+        (void) enemy2Client.leaveTable(tbl4p.data.roomId);
+
+        CHECK_TRUE_TEXT(ply1Submitted, "Bot did not submit ply-1 move in 4P match");
+        const auto ctxs = spy->snapshotContexts();
+        CHECK_EQUAL(1u, ctxs.size());
+        CHECK_EQUAL("4P", ctxs[0].variantCode);
+        CHECK_TRUE(ctxs[0].opponentHandle != humanPartner.profile.handle);
+        CHECK_TRUE(ctxs[0].opponentUuid != humanPartner.profile.uuid);
+        CHECK_EQUAL(humanEnemy1.profile.handle, ctxs[0].opponentHandle);
+        CHECK_EQUAL(humanEnemy1.profile.uuid, ctxs[0].opponentUuid);
+        CHECK_TRUE(ctxs[0].headToHeadAvailable);
+        CHECK_EQUAL(1, ctxs[0].h2h.requestedVariant.games);
+        CHECK_EQUAL(OCTI_ROBOT_MAX_PLIES_4P, ctxs[0].serverMaxPliesForVariant);
+    }
+
+    // 3. Tournament seat-pass opponent fallback: pass seat has empty playerUuid & robotUuid ->
+    //    onMatchContext fires cleanly before ply 1 with headToHeadAvailable = false!
+    {
+        TournamentRecord tourInit;
+        tourInit.slug = "e3-pass-cup";
+        tourInit.title = "E3 Pass Cup";
+        tourInit.status = "LIVE";
+        tourInit.format = "swiss";
+        tourInit.variantCode = "2P_3B";
+        tourInit.participantMode = "mixed";
+        tourInit.authMode = "google_or_pass";
+        tourInit.initialMs = 180000;
+        tourInit.incrementMs = 2000;
+        TournamentRecord tourCreated;
+        std::string tourErr;
+        CHECK_EQUAL(static_cast<int>(TournamentStoreStatus::OK),
+                    static_cast<int>(env->store.createTournament(
+                        owner.profile.playerId, tourInit, {owner.profile.playerId},
+                        true, tourCreated, tourErr)));
+
+        IssuedTournamentPass issuedPass;
+        CHECK_EQUAL(static_cast<int>(TournamentStoreStatus::OK),
+                    static_cast<int>(env->store.issueTournamentPass(
+                        tourCreated.tournamentId, owner.profile.playerId,
+                        "Guest Seat 7", env->store.currentEpochSec() + 3600,
+                        true, issuedPass, tourErr)));
+        auto redeemed = env->store.redeemTournamentPass(
+            tourCreated.tournamentId, issuedPass.rawRedeemCode);
+        CHECK_EQUAL(static_cast<int>(TournamentStoreStatus::OK),
+                    static_cast<int>(redeemed.status));
+        const int64_t passActorId =
+            makeTournamentPassActorId(redeemed.pass.passId);
+        const int64_t botActorId = makeRobotActorId(rBot.robot.robotId);
+
+        OctiBotConfigStore cfg = makeBotCfg();
+        cfg.set("table_behavior", "auto");
+        auto spyUPtr = std::make_unique<MatchContextOrderSpyAgent>(cfg);
+        MatchContextOrderSpyAgent *spy = spyUPtr.get();
+        OctiBotRunner runner(std::move(spyUPtr), cfg);
+
+        std::string err;
+        CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+        runner.start();
+
+        // Wait briefly for lobby SSE stream
+        for (int i = 0; i < 40 && !runner.networkClient().isLobbyEventStreamActive(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+
+        // Bring pass actor online in GameRoomManager so createTournamentRoom starts IN_PROGRESS
+        OctiNetworkClient passClient;
+        passClient.setEndpoint("127.0.0.1", env->port);
+        passClient.setSessionToken(redeemed.rawToken);
+        PresenceHeartbeatRequest hb;
+        hb.sessionId = "pass-sess-1";
+        hb.activity = "IN_LOBBY";
+        (void) passClient.sendPresenceHeartbeat(hb);
+
+        GameTableConfig tCfg;
+        tCfg.mode = GAME_MODE_2;
+        tCfg.bases = GAME_BASES_3;
+        tCfg.timeControl.enabled = true;
+        tCfg.timeControl.initialMs = 180000;
+        tCfg.timeControl.incrementMs = 2000;
+        tCfg.isTournamentRoom = true;
+        tCfg.tournamentId = tourCreated.tournamentId;
+        tCfg.tournamentSlug = tourCreated.slug;
+        tCfg.tournamentTitle = tourCreated.title;
+        tCfg.tournamentRound = 1;
+        tCfg.tournamentMatchId = "r1-pass";
+
+        RoomResult tRes = env->rooms->createTournamentRoom(tCfg, botActorId, passActorId);
+        CHECK_EQUAL(static_cast<int>(RoomCode::OK), static_cast<int>(tRes.code));
+        if (runner.currentRoomId() != tRes.roomId) {
+            (void) passClient.joinTable(tRes.roomId, 2);
+        }
+
+        bool sawPassCtxAndMove = false;
+        for (int i = 0; i < 150; ++i) {
+            const auto evs = spy->snapshotEvents();
+            if (evs.size() >= 3u) {
+                sawPassCtxAndMove = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        runner.stop();
+
+        CHECK_TRUE_TEXT(sawPassCtxAndMove,
+                        "Bot did not fire onMatchContext + computeMove against tournament pass seat");
+        const auto evs = spy->snapshotEvents();
+        CHECK_EQUAL("onGameStarted:" + tRes.roomId, evs[0]);
+        CHECK_EQUAL("onMatchContext:" + tRes.roomId, evs[1]);
+        CHECK_EQUAL("computeMove:" + tRes.roomId + ":ply0", evs[2]);
+
+        const auto ctxs = spy->snapshotContexts();
+        CHECK_EQUAL(1u, ctxs.size());
+        CHECK_FALSE(ctxs[0].headToHeadAvailable);
+        CHECK_TRUE(ctxs[0].opponentUuid.empty());
+        CHECK_EQUAL("Guest Seat 7", ctxs[0].opponentHandle);
+        CHECK_TRUE(ctxs[0].isTournamentRoom);
+        CHECK_EQUAL(OCTI_MIN_RATED_RESIGN_PLIES_TOURNAMENT_2SEAT,
+                    ctxs[0].serverMinResignPlies);
+    }
+
+    // 4. H2H HTTP 500 failure fallback: WireSpyOctiServer injects 500 on /api/v1/archive/head-to-head ->
+    //    onMatchContext still runs before ply 1 with headToHeadAvailable = false and submits ply 1 move!
+    {
+        WireSpyOctiServer spySrv;
+        spySrv.headToHeadStatus.store(500);
+        spySrv.registerBot("octi_bot_h2h_fail_tok", "ruuid-h2h-fail", "h2h_fail_bot");
+
+        WireSpyOctiServer::RoomRecord r;
+        r.roomId = "h2h-fail-room";
+        r.mode = "2P";
+        r.bases = 3;
+        r.phase = "IN_PROGRESS";
+        r.allowRobots = true;
+        r.turnSeat = 1;
+        r.plyCount = 0;
+        r.seats = {
+            {1, "h2h_fail_bot", "ruuid-h2h-fail", "ruuid-h2h-fail", true, true},
+            {2, "opp_human", "puuid-opp-human", "", false, true}
+        };
+        spySrv.upsertRoom(r);
+
+        OctiBotConfigStore cfg;
+        cfg.set("server_host", "127.0.0.1");
+        cfg.set("server_port", std::to_string(spySrv.port));
+        cfg.set("robot_name", "h2h_fail_bot");
+        cfg.set("bot_token", "octi_bot_h2h_fail_tok");
+        cfg.set("table_behavior", "auto");
+        cfg.set("dynamic_contempt", "true");
+        cfg.set("time_budget_ms", "40");
+        cfg.set("max_search_depth", "1");
+        cfg.set("lazy_smp_threads", "1");
+        cfg.set("announce_move_search_chat", "false");
+        cfg.set("verbosity", "quiet");
+
+        auto spyUPtr = std::make_unique<MatchContextOrderSpyAgent>(cfg);
+        MatchContextOrderSpyAgent *spy = spyUPtr.get();
+        OctiBotRunner runner(std::move(spyUPtr), cfg);
+
+        std::string err;
+        CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+        runner.start();
+
+        bool submitted = false;
+        for (int i = 0; i < 120; ++i) {
+            std::unique_lock<std::mutex> lock(spySrv.mu);
+            if (!spySrv.recordedMoves.empty()) {
+                submitted = true;
+                break;
+            }
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        runner.stop();
+        spySrv.stop();
+
+        CHECK_TRUE_TEXT(submitted, "Bot failed to submit move when H2H returned HTTP 500");
+        CHECK_TRUE(spySrv.headToHeadHits.load() >= 1);
+        const auto evs = spy->snapshotEvents();
+        CHECK_TRUE(evs.size() >= 3u);
+        CHECK_EQUAL("onGameStarted:h2h-fail-room", evs[0]);
+        CHECK_EQUAL("onMatchContext:h2h-fail-room", evs[1]);
+        CHECK_EQUAL("computeMove:h2h-fail-room:ply0", evs[2]);
+        const auto ctxs = spy->snapshotContexts();
+        CHECK_EQUAL(1u, ctxs.size());
+        CHECK_FALSE(ctxs[0].headToHeadAvailable);
+        CHECK_EQUAL(0, spy->contemptAtComputeMove());
+    }
+}
+
+TEST(OctiBotCapabilitiesAndContemptEnvelope3Test,
+     ExhibitionRoomPolicyParityAndMatchFoundPreemptionFromHostedCasualWaitingUnderHumansOnly)
+{
+    // 1. Policy parity unit assertions for isExhibitionRoom = true (isTournamentRoom = false)
+    {
+        OctiBotConfigStore strictCfg;
+        strictCfg.set("opponent_filter", "humans_only");
+        strictCfg.set("friends_only", "true");
+        strictCfg.set("friend_list", "alice");
+        strictCfg.set("accept_modes", "2P");
+        strictCfg.set("accept_bases", "3");
+        strictCfg.set("accept_time_control", "untimed_only");
+        strictCfg.set("accept_takeback", "true");
+        strictCfg.set("tournament_timed_time_budget_max_ms", "42000");
+        OctiBotPolicyEngine pol(strictCfg);
+
+        TableSeatInfo robotSeat;
+        robotSeat.seat = 1;
+        robotSeat.handle = "rival_bot";
+        robotSeat.isRobot = true;
+
+        TableSummaryInfo casualOfkRobotTable;
+        casualOfkRobotTable.roomId = "casual-ofk-bot";
+        casualOfkRobotTable.phase = "WAITING_FOR_PLAYERS";
+        casualOfkRobotTable.mode = "OFK";
+        casualOfkRobotTable.bases = 1;
+        casualOfkRobotTable.allowRobots = true;
+        casualOfkRobotTable.allowTakeback = false;
+        casualOfkRobotTable.timeControlEnabled = true;
+        casualOfkRobotTable.initialMs = 300000;
+        casualOfkRobotTable.incrementMs = 3000;
+        casualOfkRobotTable.seatsTotal = 2;
+        casualOfkRobotTable.seatsFilled = 1;
+        casualOfkRobotTable.hostHandle = "rival_bot";
+        casualOfkRobotTable.seats = {robotSeat};
+        casualOfkRobotTable.isTournamentRoom = false;
+        casualOfkRobotTable.isExhibitionRoom = false;
+
+        CHECK_FALSE(pol.isTableCompatible(casualOfkRobotTable, "owner_h", "my_bot"));
+        CHECK_TRUE(pol.shouldKickSeatedPlayer(robotSeat, "owner_h", false));
+
+        TableSummaryInfo exhibTable = casualOfkRobotTable;
+        exhibTable.roomId = "exhib-ofk-bot";
+        exhibTable.isExhibitionRoom = true;
+        CHECK_TRUE(pol.isTableCompatible(exhibTable, "owner_h", "my_bot"));
+        CHECK_FALSE(pol.shouldKickSeatedPlayer(robotSeat, "owner_h", true));
+
+        TableSeatInfo friendSeat;
+        friendSeat.seat = 1;
+        friendSeat.handle = "alice";
+        TableSummaryInfo casualFriendTable;
+        casualFriendTable.roomId = "casual-alice";
+        casualFriendTable.phase = "WAITING_FOR_PLAYERS";
+        casualFriendTable.mode = "2P";
+        casualFriendTable.bases = 3;
+        casualFriendTable.allowRobots = true;
+        casualFriendTable.allowTakeback = true;
+        casualFriendTable.timeControlEnabled = false;
+        casualFriendTable.seatsTotal = 2;
+        casualFriendTable.seatsFilled = 1;
+        casualFriendTable.hostHandle = "alice";
+        casualFriendTable.seats = {friendSeat};
+
+        auto ranked = pol.rankCompatibleTables({casualFriendTable, exhibTable}, "owner_h", "my_bot");
+        CHECK_EQUAL(2u, ranked.size());
+        CHECK_EQUAL("exhib-ofk-bot", ranked[0].roomId);
+
+        GameViewData gvExhib;
+        gvExhib.mode = "2P";
+        gvExhib.bases = 3;
+        gvExhib.timeControlEnabled = true;
+        gvExhib.initialMs = 600000;
+        gvExhib.incrementMs = 5000;
+        gvExhib.isTournamentRoom = false;
+        gvExhib.isExhibitionRoom = true;
+        GameSeatInfo humanS1;
+        humanS1.seat = 1;
+        humanS1.handle = "human_challenger";
+        humanS1.playerUuid = "puuid-1";
+        GameSeatInfo botS2;
+        botS2.seat = 2;
+        botS2.handle = "my_bot";
+        botS2.robotUuid = "ruuid-2";
+        botS2.isRobot = true;
+        gvExhib.seats = {humanS1, botS2};
+
+        CHECK_TRUE(isMaxEffortTimedGame(pol.timedClockPolicy(), gvExhib));
+        CHECK_FALSE(effectiveTimedSoftStop(pol.timedClockPolicy(), gvExhib));
+        CHECK_EQUAL(42000, effectiveTimedTimeBudgetMaxMs(pol.timedClockPolicy(), gvExhib));
+
+        // accept_tournament_matches = false MUST opt out of exhibition rooms too
+        strictCfg.set("accept_tournament_matches", "false");
+        pol.configure(strictCfg);
+        CHECK_FALSE(pol.isTableCompatible(exhibTable, "owner_h", "my_bot"));
+    }
+
+    // 2. Live HTTP + SSE integration: host_only + humans_only runner hosts casual waiting room,
+    //    receives MATCH_FOUND for an is_exhibition_room=true (is_tournament_room=false) robot-vs-robot
+    //    match, preempts casual room, suppresses casual chat, does NOT resign under humans_only,
+    //    plays ply 1, and exits immediately on GAME_OVER with tournament_post_game_linger_sec = 0!
+    {
+        WireSpyOctiServer spySrv;
+        const std::string botTok = "octi_bot_exhib_preempt_tok";
+        spySrv.registerBot(botTok, "ruuid-exhib-1", "exhib_bot");
+
+        OctiBotConfigStore cfg;
+        cfg.set("server_host", "127.0.0.1");
+        cfg.set("server_port", std::to_string(spySrv.port));
+        cfg.set("robot_name", "exhib_bot");
+        cfg.set("bot_token", botTok);
+        cfg.set("table_behavior", "host_only");
+        cfg.set("host_seat", "1");
+        cfg.set("opponent_filter", "humans_only");
+        cfg.set("friends_only", "true");
+        cfg.set("friend_list", "nobody_friend");
+        cfg.set("accept_modes", "2P");
+        cfg.set("accept_tournament_matches", "true");
+        cfg.set("tournament_suppress_casual_chat", "true");
+        cfg.set("tournament_post_game_linger_sec", "0");
+        cfg.set("greeting_game_start", "CASUAL_GREETING_SHOULD_NOT_APPEAR");
+        cfg.set("chat_game_over_win", "CASUAL_WIN_SHOULD_NOT_APPEAR");
+        cfg.set("chat_goodbye", "CASUAL_GOODBYE_SHOULD_NOT_APPEAR");
+        cfg.set("announce_move_search_chat", "false");
+        cfg.set("time_budget_ms", "40");
+        cfg.set("max_search_depth", "1");
+        cfg.set("lazy_smp_threads", "1");
+        cfg.set("verbosity", "quiet");
+
+        auto spyAgentUPtr = std::make_unique<MatchContextOrderSpyAgent>(cfg);
+        MatchContextOrderSpyAgent *spyAgent = spyAgentUPtr.get();
+        OctiBotRunner runner(std::move(spyAgentUPtr), cfg);
+
+        std::string err;
+        CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+        runner.start();
+
+        std::string hostedCasualRoom;
+        for (int i = 0; i < 120; ++i) {
+            if (!runner.currentRoomId().empty() &&
+                runner.currentPhase() == "WAITING_FOR_PLAYERS" &&
+                spySrv.connectedLobbyStreamCount() >= 1u) {
+                hostedCasualRoom = runner.currentRoomId();
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK_FALSE_TEXT(hostedCasualRoom.empty(),
+                         "Runner did not host casual waiting room before exhibition MATCH_FOUND");
+
+        // Create assigned robot-vs-robot Exhibition match (isExhibitionRoom=true, isTournamentRoom=false)
+        WireSpyOctiServer::RoomRecord exhibRoom;
+        exhibRoom.roomId = "exhib-match-01";
+        exhibRoom.mode = "2P";
+        exhibRoom.bases = 3;
+        exhibRoom.phase = "IN_PROGRESS";
+        exhibRoom.allowRobots = true;
+        exhibRoom.isTournamentRoom = false;
+        exhibRoom.isExhibitionRoom = true;
+        exhibRoom.turnSeat = 1;
+        exhibRoom.plyCount = 0;
+        exhibRoom.fen = "2:3:0:0:P:A:-:0:4,0,12,0:4,0,12,0:A33,A53,A73,B37,B57,B77";
+        exhibRoom.seats = {
+            {1, "exhib_bot", "ruuid-exhib-1", "ruuid-exhib-1", true, true},
+            {2, "rival_exhib_bot", "ruuid-exhib-2", "ruuid-exhib-2", true, true}
+        };
+        spySrv.upsertRoom(exhibRoom);
+
+        spySrv.broadcastLobbySse("MATCH_FOUND", 10, {
+            {"type", "MATCH_FOUND"},
+            {"handle", "exhib_bot"},
+            {"robot_uuid", "ruuid-exhib-1"},
+            {"room_id", "exhib-match-01"},
+            {"is_tournament_room", false},
+            {"is_exhibition_room", true}
+        });
+
+        bool playedExhibitionPly1 = false;
+        for (int i = 0; i < 150; ++i) {
+            std::unique_lock<std::mutex> lock(spySrv.mu);
+            for (const auto &mv : spySrv.recordedMoves) {
+                if (mv.first == "exhib-match-01" && !mv.second.empty()) {
+                    playedExhibitionPly1 = true;
+                    break;
+                }
+            }
+            lock.unlock();
+            if (playedExhibitionPly1) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK_TRUE_TEXT(playedExhibitionPly1,
+                        "Runner did not preempt casual waiting room and submit ply-1 move in exhibition room");
+        CHECK_EQUAL(0, spySrv.resignHits.load());
+
+        // Verify hosted casual waiting room was purged/cleaned up on preemption
+        {
+            std::lock_guard<std::mutex> lock(spySrv.mu);
+            CHECK_TRUE(spySrv.rooms.find(hostedCasualRoom) == spySrv.rooms.end());
+        }
+
+        // Verify BotMatchContext flagged isExhibitionRoom = true && isTournamentRoom = false
+        const auto ctxs = spyAgent->snapshotContexts();
+        CHECK_EQUAL(1u, ctxs.size());
+        CHECK_EQUAL("exhib-match-01", ctxs[0].roomId);
+        CHECK_TRUE(ctxs[0].isExhibitionRoom);
+        CHECK_FALSE(ctxs[0].isTournamentRoom);
+        CHECK_EQUAL(OCTI_MIN_RATED_RESIGN_PLIES_TOURNAMENT_2SEAT,
+                    ctxs[0].serverMinResignPlies);
+
+        // Transition exhibition room to FINISHED and verify immediate post-game exit (linger = 0) & 0 casual chat
+        {
+            std::lock_guard<std::mutex> lock(spySrv.mu);
+            auto it = spySrv.rooms.find("exhib-match-01");
+            CHECK_TRUE(it != spySrv.rooms.end());
+            it->second.phase = "FINISHED";
+        }
+        runner.wakeAllActiveRunners(true, false);
+
+        bool leftExhibitionFast = false;
+        for (int i = 0; i < 120; ++i) {
+            if (runner.currentRoomId() != "exhib-match-01") {
+                leftExhibitionFast = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        runner.stop();
+        spySrv.stop();
+
+        CHECK_TRUE_TEXT(leftExhibitionFast,
+                        "Runner did not leave finished exhibition room promptly under tournament_post_game_linger_sec=0");
+        CHECK_TRUE(spySrv.recordedGameChats.empty());
+    }
+}
+
+TEST(OctiBotCapabilitiesAndContemptEnvelope3Test,
+     OptionalAutoJoinAndAutoCheckinTournamentsLifecycle)
+{
+    CHECK_TRUE(env != nullptr && env->port > 0);
+
+    // 1. Policy-only key registration & effective config defaults
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("auto_join_tournaments"));
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("auto_checkin_tournaments"));
+    CHECK_FALSE(OctiBotRunner::configKeysRequireAgentReconfigure({
+        {"auto_join_tournaments", "true"},
+        {"auto_checkin_tournaments", "true"}
+    }));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("contempt"));
+    CHECK_FALSE(OctiBotRunner::isPolicyOnlyConfigKey("dynamic_contempt"));
+    CHECK_TRUE(OctiBotRunner::configKeysRequireAgentReconfigure({{"contempt", "50"}}));
+    CHECK_TRUE(OctiBotRunner::configKeysRequireAgentReconfigure({{"dynamic_contempt", "true"}}));
+
+    OctiBotConfigStore defCfg;
+    OctiBotRunner defRunner(std::make_unique<StockAlphaBetaAgent>(defCfg), defCfg);
+    const auto defEff = defRunner.buildEffectiveConfigMap();
+    CHECK_EQUAL("false", defEff.at("auto_join_tournaments"));
+    CHECK_EQUAL("false", defEff.at("auto_checkin_tournaments"));
+    CHECK_EQUAL("false", defEff.at("dynamic_contempt"));
+    CHECK_EQUAL("0", defEff.at("contempt"));
+
+    // 2. End-to-end tournament discovery, variant-filtered auto-join, and auto-check-in on real server
+    auto admin = loginTestHuman(*env, "sub-e3-tour-admin", "tour_self_admin");
+    CHECK_TRUE(admin.profile.playerId > 0);
+    env->store.setAdminPlayerUuids({admin.profile.uuid});
+    CHECK_TRUE(env->store.isPlayerAdmin(admin.profile.playerId));
+
+    auto rBot = env->store.createRobot(admin.profile.playerId, "self_join_bot", "Self Join Bot");
+    auto rLobby = env->store.createRobot(admin.profile.playerId, "self_lobby_bot", "Lobby Only Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rBot.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rLobby.status));
+
+    const std::int64_t nowSec = env->store.currentEpochSec();
+    auto createOpenTour = [&](const std::string &slug,
+                              const std::string &variantCode,
+                              const std::string &participantMode) -> TournamentRecord {
+        TournamentRecord rec;
+        rec.slug = slug;
+        rec.title = "Cup " + slug;
+        rec.status = "REGISTRATION";
+        rec.visibility = "public";
+        rec.format = "swiss";
+        rec.variantCode = variantCode;
+        rec.participantMode = participantMode;
+        rec.registrationMode = "open";
+        rec.initialMs = 180000;
+        rec.incrementMs = 2000;
+        rec.minPlayers = 2;
+        rec.maxPlayers = 16;
+        rec.numRounds = 3;
+        rec.checkinWindowSec = 600;
+        rec.scheduledStartAt = nowSec + 120; // Inside checkinWindowSec -> checkin_status.open == true!
+        TournamentRecord out;
+        std::string err;
+        CHECK_EQUAL(static_cast<int>(TournamentStoreStatus::OK),
+                    static_cast<int>(env->store.createTournament(
+                        admin.profile.playerId, rec, {admin.profile.playerId},
+                        true, out, err)));
+        return out;
+    };
+
+    const TournamentRecord tourSupported = createOpenTour("e3-ofk-open", "OFK", "mixed");
+    const TournamentRecord tourUnsupported = createOpenTour("e3-4p2-open", "4P2", "robot_only");
+    const TournamentRecord tourHumanOnly = createOpenTour("e3-human-open", "OFK", "human_only");
+
+    // Verify lobby_only runner never joins even when auto_join_tournaments = true
+    {
+        OctiBotConfigStore lCfg;
+        lCfg.set("server_host", "127.0.0.1");
+        lCfg.set("server_port", std::to_string(env->port));
+        lCfg.set("robot_name", "self_lobby_bot");
+        lCfg.set("bot_token", rLobby.rawToken);
+        lCfg.set("lobby_only", "true");
+        lCfg.set("auto_join_tournaments", "true");
+        lCfg.set("auto_checkin_tournaments", "true");
+        lCfg.set("verbosity", "quiet");
+
+        OctiBotRunner lRunner(std::make_unique<StockAlphaBetaAgent>(lCfg), lCfg);
+        std::string err;
+        CHECK_TRUE_TEXT(lRunner.connectAndAuthenticate(err), err.c_str());
+        CHECK_FALSE(lRunner.pollTournamentSelfServiceNow());
+    }
+
+    // Start idle playing runner supporting {"2P_3B", "OFK"} (NOT "4P2") with auto_join + auto_checkin enabled
+    OctiBotConfigStore cfg;
+    cfg.set("server_host", "127.0.0.1");
+    cfg.set("server_port", std::to_string(env->port));
+    cfg.set("robot_name", "self_join_bot");
+    cfg.set("bot_token", rBot.rawToken);
+    cfg.set("table_behavior", "idle");
+    cfg.set("auto_join_tournaments", "true");
+    cfg.set("auto_checkin_tournaments", "true");
+    cfg.set("verbosity", "quiet");
+
+    auto selAgent = std::make_unique<SelectiveCapabilityProbeAgent>(
+        cfg, std::set<std::string>{"2P_3B", "OFK"}, "tour-bot/1.0");
+    OctiBotRunner runner(std::move(selAgent), cfg);
+
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+
+    const int64_t botActorId = makeRobotActorId(rBot.robot.robotId);
+    bool checkedInSupported = false;
+    for (int i = 0; i < 120; ++i) {
+        TournamentParticipant p;
+        if (env->store.getTournamentParticipant(tourSupported.tournamentId, botActorId, p) &&
+            p.status == "CHECKED_IN" && p.roundCheckedInFor == 1) {
+            checkedInSupported = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    runner.stop();
+
+    CHECK_TRUE_TEXT(checkedInSupported,
+                    "Idle runner did not auto-join and auto-check-in to supported OFK tournament");
+
+    // Verify unsupported variant (4P2) and human_only tournament were NOT joined
+    TournamentParticipant dummyPart;
+    CHECK_FALSE(env->store.getTournamentParticipant(
+        tourUnsupported.tournamentId, botActorId, dummyPart));
+    CHECK_FALSE(env->store.getTournamentParticipant(
+        tourHumanOnly.tournamentId, botActorId, dummyPart));
 }
 
 int main(int argc, char **argv) {

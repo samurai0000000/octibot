@@ -132,6 +132,7 @@ struct BotTuningProfile {
     int ttSizeLog2                   = 18;    // Transposition table size = 1 << ttSizeLog2 (clamped 12..26)
     bool lazySmpDiversifyHelpers     = false; // Rotate helper root moves by t and stagger depth 1+((t-1)%4)
     bool timedSoftStop               = false; // Timed-game soft-stop & stable-PV early exit (false = deterministic untimed)
+    int contemptCp                   = 0;     // Draw contempt in cp clamped [-500, 500] (draw = -contemptCp from root perspective)
 
     // --- 2. Base Occupation & Distance Weights ---
     int capturedEnemyBaseBonus       = 28000; // Bonus per captured enemy home square (3-base / 4P)
@@ -441,7 +442,10 @@ public:
     static int branchCapForDifficulty(BotDifficulty d);
 
     std::uint64_t lookupTranspositionBestMoveKey(const OctiBoard &board) const;
+    void clearTranspositionTable();
     std::size_t transpositionTableEntryCount() const noexcept { return _tt.size(); }
+    std::size_t transpositionTablePopulatedCount() const noexcept;
+    std::uint64_t transpositionTableClearGeneration() const noexcept { return _ttClearGen; }
     BotSearchDiagnostics lastSearchDiagnostics() const noexcept { return _lastDiagnostics; }
 
 protected:
@@ -651,6 +655,8 @@ private:
     int _ttSizeLog2;
     std::size_t _ttMask;
     std::vector<TranspositionEntry> _tt;
+    int _lastSearchRootTeam = -1;
+    std::uint64_t _ttClearGen = 0;
     BotSearchDiagnostics _lastDiagnostics;
     const OctiLeafEvaluator *_leafEvaluator = nullptr;
     std::atomic<bool> _stopSearch{false};

@@ -7,6 +7,7 @@
 #ifndef OCTIBOT_AGENT_HXX
 #define OCTIBOT_AGENT_HXX
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -146,6 +147,26 @@ struct BotIdentity {
     int draws = 0;
 };
 
+struct BotMatchContext {
+    std::string roomId;
+    std::string variantCode;
+    std::string opponentHandle;
+    std::string opponentUuid;
+    bool opponentIsRobot = false;
+    int selfVariantElo = 1200;
+    int opponentVariantElo = 1200;
+    int eloDiff = 0;
+    bool headToHeadAvailable = false;
+    HeadToHeadData h2h;
+    bool rated = true;
+    bool isTournamentRoom = false;
+    bool isExhibitionRoom = false;
+    int serverMaxPliesForVariant = OCTI_ROBOT_MAX_PLIES_2P_3B;
+    int serverMinResignPlies = OCTI_MIN_RATED_RESIGN_PLIES_CASUAL;
+    int recentRatedPairGames24h = 0;
+    int pairCap = OCTI_ARENA_RATED_PAIR_CAP_24H;
+};
+
 struct BotMoveTelemetry {
     int depthReached = 0;
     std::int64_t nodesVisited = 0;
@@ -186,6 +207,13 @@ public:
         (void) game;
         (void) mySeat;
         (void) outGreetingChat;
+    }
+    virtual void onMatchContext(const GameViewData &game,
+                                int mySeat,
+                                const BotMatchContext &ctx) {
+        (void) game;
+        (void) mySeat;
+        (void) ctx;
     }
     virtual std::string computeMove(const OctiBoard &board,
                                     const GameViewData &game,
@@ -241,6 +269,13 @@ public:
     explicit StockAlphaBetaAgent(const OctiBotConfigStore &config);
 
     void onConfigure(const OctiBotConfigStore &config) override;
+    void onGameStarted(const GameViewData &game,
+                       int mySeat,
+                       std::string &outGreetingChat) override;
+    void onMatchContext(const GameViewData &game,
+                        int mySeat,
+                        const BotMatchContext &ctx) override;
+    void onGameOver(const GameViewData &game, int mySeat) override;
     BotResourceRequirements resourceRequirements() const override;
     std::string computeMove(const OctiBoard &board,
                             const GameViewData &game,
@@ -255,6 +290,17 @@ public:
     const BotTuningProfile &profile() const { return _profile; }
     const TimedClockBudgetPolicy &timedClockPolicy() const { return _timedClockPolicy; }
     void setProgressCallback(ProgressCallback cb) { _progressCallback = std::move(cb); }
+    int staticContemptCp() const noexcept {
+        return _staticContemptCp.load(std::memory_order_acquire);
+    }
+    int effectiveContemptCp() const noexcept {
+        return _effectiveContemptCp.load(std::memory_order_acquire);
+    }
+    bool dynamicContemptEnabled() const noexcept {
+        return _dynamicContempt.load(std::memory_order_acquire);
+    }
+    static int computeDynamicContemptCp(const BotMatchContext &ctx,
+                                        int baseContemptCp = 0) noexcept;
 
 protected:
     virtual std::unique_ptr<OctiBotEngine> createEngine() const;
@@ -263,11 +309,20 @@ protected:
     const OctiBotEngine *existingEngine() const noexcept { return _engine.get(); }
     BotTuningProfile &mutableProfile() { return _profile; }
     TimedClockBudgetPolicy &mutableTimedClockPolicy() { return _timedClockPolicy; }
+    void resetEffectiveContemptToStatic();
+    void setEffectiveMatchContemptCp(int contemptCp);
 
 private:
+    mutable std::mutex _configMutex;
+    mutable std::mutex _engineMutex;
     std::unique_ptr<OctiBotEngine> _engine;
     BotTuningProfile _profile;
     TimedClockBudgetPolicy _timedClockPolicy;
+    std::atomic<int> _staticContemptCp{0};
+    std::atomic<int> _effectiveContemptCp{0};
+    std::atomic<int> _appliedEngineContemptCp{0};
+    std::atomic<bool> _dynamicContempt{false};
+    std::atomic<bool> _pendingTtClear{false};
     int _verbosity = 2;
     ProgressCallback _progressCallback;
     SearchIterationCallback _turnProgressCallback;

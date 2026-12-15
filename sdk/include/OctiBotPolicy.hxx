@@ -85,6 +85,10 @@ public:
 
     bool acceptTournamentMatches() const { return _acceptTournamentMatches; }
     void setAcceptTournamentMatches(bool val) { _acceptTournamentMatches = val; }
+    bool autoJoinTournaments() const { return _autoJoinTournaments; }
+    void setAutoJoinTournaments(bool val) { _autoJoinTournaments = val; }
+    bool autoCheckinTournaments() const { return _autoCheckinTournaments; }
+    void setAutoCheckinTournaments(bool val) { _autoCheckinTournaments = val; }
     int tournamentPostGameLingerSec() const { return _tournamentPostGameLingerSec; }
     bool tournamentSuppressCasualChat() const { return _tournamentSuppressCasualChat; }
     const TimedClockBudgetPolicy &timedClockPolicy() const { return _timedClockPolicy; }
@@ -116,6 +120,8 @@ private:
     int _minMoveThinkMs = 0;
 
     bool _acceptTournamentMatches = true;
+    bool _autoJoinTournaments = false;
+    bool _autoCheckinTournaments = false;
     int _tournamentPostGameLingerSec = 2;
     bool _tournamentSuppressCasualChat = true;
     TimedClockBudgetPolicy _timedClockPolicy;

@@ -79,6 +79,96 @@ std::string toUpperAscii(const std::string &s)
     return out;
 }
 
+std::string jsonStringField(const Json &j,
+                            const char *key,
+                            const std::string &def = "")
+{
+    if (j.is_object() && j.contains(key) && j[key].is_string()) {
+        return j[key].get<std::string>();
+    }
+    return def;
+}
+
+bool jsonBoolField(const Json &j, const char *key, bool def = false)
+{
+    if (j.is_object() && j.contains(key) && j[key].is_boolean()) {
+        return j[key].get<bool>();
+    }
+    return def;
+}
+
+int jsonIntField(const Json &j, const char *key, int def = 0)
+{
+    if (j.is_object() && j.contains(key) &&
+        !j[key].is_boolean() && j[key].is_number_integer()) {
+        return j[key].get<int>();
+    }
+    return def;
+}
+
+std::int64_t jsonInt64Field(const Json &j,
+                            const char *key,
+                            std::int64_t def = 0)
+{
+    if (j.is_object() && j.contains(key) &&
+        !j[key].is_boolean() && j[key].is_number_integer()) {
+        return j[key].get<std::int64_t>();
+    }
+    return def;
+}
+
+double jsonDoubleField(const Json &j, const char *key, double def = 0.0)
+{
+    if (j.is_object() && j.contains(key) &&
+        !j[key].is_boolean() && j[key].is_number()) {
+        return j[key].get<double>();
+    }
+    return def;
+}
+
+std::vector<std::string> parseSupportedVariantsField(
+    const Json &j,
+    const char *key = "supported_variants")
+{
+    std::vector<std::string> out;
+    if (!j.is_object() || !j.contains(key) || !j[key].is_array()) {
+        return out;
+    }
+    std::vector<std::string> raw;
+    raw.reserve(j[key].size());
+    for (std::size_t i = 0; i < j[key].size(); ++i) {
+        if (j[key][i].is_string()) {
+            raw.push_back(j[key][i].get<std::string>());
+        }
+    }
+    std::string normErr;
+    if (normalizeSupportedVariants(raw, out, normErr)) {
+        return out;
+    }
+    const std::vector<std::string> all = allOctiVariantCodes();
+    std::vector<bool> seen(all.size(), false);
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        std::vector<std::string> single(1, raw[i]);
+        std::vector<std::string> singleOut;
+        if (normalizeSupportedVariants(single, singleOut, normErr) &&
+            !singleOut.empty()) {
+            for (std::size_t ci = 0; ci < all.size(); ++ci) {
+                if (all[ci] == singleOut[0]) {
+                    seen[ci] = true;
+                    break;
+                }
+            }
+        }
+    }
+    out.clear();
+    for (std::size_t ci = 0; ci < all.size(); ++ci) {
+        if (seen[ci]) {
+            out.push_back(all[ci]);
+        }
+    }
+    return out;
+}
+
 bool parseTwoPrincipalsFromJson(const Json &j,
                                 const Json *cfg,
                                 const std::string &modeStr,
@@ -282,6 +372,8 @@ LobbyPlayerInfo parseLobbyPlayerInfoJson(const Json &j)
             }
         }
     }
+    p.supportedVariants = parseSupportedVariantsField(j, "supported_variants");
+    p.engineVersion = jsonStringField(j, "engine_version", "");
     return p;
 }
 
@@ -729,6 +821,14 @@ TableSummaryInfo parseTableSummaryJson(const Json &j)
                (*cfg)["is_tournament_room"].is_boolean()) {
         t.isTournamentRoom = (*cfg)["is_tournament_room"].get<bool>();
     }
+    if (j.contains("is_exhibition_room") &&
+        j["is_exhibition_room"].is_boolean()) {
+        t.isExhibitionRoom = j["is_exhibition_room"].get<bool>();
+    } else if (cfg != nullptr &&
+               cfg->contains("is_exhibition_room") &&
+               (*cfg)["is_exhibition_room"].is_boolean()) {
+        t.isExhibitionRoom = (*cfg)["is_exhibition_room"].get<bool>();
+    }
     if (j.contains("tournament_id") &&
         j["tournament_id"].is_number_integer()) {
         t.tournamentId = j["tournament_id"].get<std::int64_t>();
@@ -953,6 +1053,14 @@ GameViewData parseGameViewJson(const Json &j)
                (*cfg)["is_tournament_room"].is_boolean()) {
         v.isTournamentRoom = (*cfg)["is_tournament_room"].get<bool>();
     }
+    if (j.contains("is_exhibition_room") &&
+        j["is_exhibition_room"].is_boolean()) {
+        v.isExhibitionRoom = j["is_exhibition_room"].get<bool>();
+    } else if (cfg != nullptr &&
+               cfg->contains("is_exhibition_room") &&
+               (*cfg)["is_exhibition_room"].is_boolean()) {
+        v.isExhibitionRoom = (*cfg)["is_exhibition_room"].get<bool>();
+    }
     if (j.contains("tournament_id") &&
         j["tournament_id"].is_number_integer()) {
         v.tournamentId = j["tournament_id"].get<std::int64_t>();
@@ -1062,7 +1170,8 @@ GameViewData parseGameViewJson(const Json &j)
             (*cfg)["disable_disconnect_forfeit"].get<bool>();
     } else {
         v.disableDisconnectForfeit =
-            (v.isTournamentRoom && v.disconnectGraceMs == 0);
+            ((v.isTournamentRoom || v.isExhibitionRoom) &&
+             v.disconnectGraceMs == 0);
     }
     return v;
 }
@@ -1112,7 +1221,552 @@ GameEventData parseGameEventJson(const Json &j)
     e.ownerUuid = j.value("owner_uuid", "");
     e.ownerHandle = j.value("owner_handle", "");
     e.avatarUrl = j.value("avatar_url", "");
+    const Json *cfg =
+        (j.contains("config") && j["config"].is_object()) ? &j["config"] : nullptr;
+    if (j.contains("is_tournament_room") &&
+        j["is_tournament_room"].is_boolean()) {
+        e.isTournamentRoom = j["is_tournament_room"].get<bool>();
+    } else if (cfg != nullptr &&
+               cfg->contains("is_tournament_room") &&
+               (*cfg)["is_tournament_room"].is_boolean()) {
+        e.isTournamentRoom = (*cfg)["is_tournament_room"].get<bool>();
+    }
+    if (j.contains("is_exhibition_room") &&
+        j["is_exhibition_room"].is_boolean()) {
+        e.isExhibitionRoom = j["is_exhibition_room"].get<bool>();
+    } else if (cfg != nullptr &&
+               cfg->contains("is_exhibition_room") &&
+               (*cfg)["is_exhibition_room"].is_boolean()) {
+        e.isExhibitionRoom = (*cfg)["is_exhibition_room"].get<bool>();
+    }
     return e;
+}
+
+ServerArenaPolicySnapshot parseServerArenaPolicyJson(const Json &j)
+{
+    ServerArenaPolicySnapshot p;
+    if (!j.is_object() || !j.contains("arena_policy") ||
+        !j["arena_policy"].is_object()) {
+        return p;
+    }
+    const Json &ap = j["arena_policy"];
+    p.presentOnServer = true;
+    p.robotMaxPlies2p3b = jsonIntField(
+        ap, "robot_max_plies_2p_3b", OCTI_ROBOT_MAX_PLIES_2P_3B);
+    p.robotMaxPlies2p1b = jsonIntField(
+        ap, "robot_max_plies_2p_1b", OCTI_ROBOT_MAX_PLIES_2P_1B);
+    p.robotMaxPlies4p = jsonIntField(
+        ap, "robot_max_plies_4p", OCTI_ROBOT_MAX_PLIES_4P);
+    p.robotMaxPliesOfk = jsonIntField(
+        ap, "robot_max_plies_ofk", OCTI_ROBOT_MAX_PLIES_OFK);
+    p.noProgressDrawPlies2p = jsonIntField(
+        ap, "no_progress_draw_plies_2p", OCTI_NO_PROGRESS_DRAW_PLIES_2P);
+    p.noProgressDrawPlies4p = jsonIntField(
+        ap, "no_progress_draw_plies_4p", OCTI_NO_PROGRESS_DRAW_PLIES_4P);
+    p.minRatedResignPliesCasual = jsonIntField(
+        ap, "min_rated_resign_plies_casual",
+        OCTI_MIN_RATED_RESIGN_PLIES_CASUAL);
+    p.minRatedResignPliesTournament2Seat = jsonIntField(
+        ap, "min_rated_resign_plies_tournament_2seat",
+        OCTI_MIN_RATED_RESIGN_PLIES_TOURNAMENT_2SEAT);
+    p.arenaRatedPairCap24h = jsonIntField(
+        ap, "arena_rated_pair_cap_24h", OCTI_ARENA_RATED_PAIR_CAP_24H);
+    p.arenaRatedQuartetCap24h = jsonIntField(
+        ap, "arena_rated_quartet_cap_24h", OCTI_ARENA_RATED_QUARTET_CAP_24H);
+    return p;
+}
+
+HeadToHeadSeatBreakdown parseHeadToHeadSeatBreakdownJson(const Json &j)
+{
+    HeadToHeadSeatBreakdown b;
+    if (!j.is_object()) {
+        return b;
+    }
+    b.wins = jsonIntField(j, "wins", 0);
+    b.losses = jsonIntField(j, "losses", 0);
+    b.draws = jsonIntField(j, "draws", 0);
+    b.games = jsonIntField(j, "games", b.wins + b.losses + b.draws);
+    return b;
+}
+
+HeadToHeadRecordStats parseHeadToHeadRecordStatsJson(
+    const Json &j,
+    const std::string &fallbackVariant = "")
+{
+    HeadToHeadRecordStats st;
+    st.variant = fallbackVariant;
+    if (!j.is_object()) {
+        return st;
+    }
+    st.variant = jsonStringField(j, "variant", fallbackVariant);
+    st.wins = jsonIntField(j, "wins", 0);
+    st.losses = jsonIntField(j, "losses", 0);
+    st.draws = jsonIntField(j, "draws", 0);
+    st.games = jsonIntField(j, "games", st.wins + st.losses + st.draws);
+    const double defaultWinRate =
+        (st.games > 0) ? (static_cast<double>(st.wins) / st.games) : 0.0;
+    const double defaultDrawRate =
+        (st.games > 0) ? (static_cast<double>(st.draws) / st.games) : 0.0;
+    st.winRate = jsonDoubleField(j, "win_rate", defaultWinRate);
+    st.drawRate = jsonDoubleField(j, "draw_rate", defaultDrawRate);
+    st.avgPlies = jsonDoubleField(j, "avg_plies", 0.0);
+    if (j.contains("as_seat1") && j["as_seat1"].is_object()) {
+        st.asSeat1 = parseHeadToHeadSeatBreakdownJson(j["as_seat1"]);
+    }
+    if (j.contains("as_seat2") && j["as_seat2"].is_object()) {
+        st.asSeat2 = parseHeadToHeadSeatBreakdownJson(j["as_seat2"]);
+    }
+    return st;
+}
+
+HeadToHeadData parseHeadToHeadDataJson(const Json &j)
+{
+    HeadToHeadData out;
+    if (!j.is_object()) {
+        return out;
+    }
+    if (j.contains("actor") && j["actor"].is_object()) {
+        const Json &a = j["actor"];
+        out.actor.uuid = jsonStringField(a, "uuid", "");
+        out.actor.handle = jsonStringField(a, "handle", "");
+        out.actor.isRobot = jsonBoolField(a, "is_robot", false);
+    }
+    if (j.contains("opponent") && j["opponent"].is_object()) {
+        const Json &o = j["opponent"];
+        out.opponent.uuid = jsonStringField(o, "uuid", "");
+        out.opponent.handle = jsonStringField(o, "handle", "");
+        out.opponent.isRobot = jsonBoolField(o, "is_robot", false);
+    }
+    out.variant = jsonStringField(j, "variant", "");
+    out.eloPool = jsonIntField(j, "elo_pool", 0);
+    if (j.contains("overall") && j["overall"].is_object()) {
+        out.overall = parseHeadToHeadRecordStatsJson(j["overall"], "OVERALL");
+    }
+    if (j.contains("by_variant") && j["by_variant"].is_object()) {
+        const Json &bv = j["by_variant"];
+        for (Json::const_iterator it = bv.begin(); it != bv.end(); ++it) {
+            if (it.value().is_object()) {
+                out.byVariant[it.key()] =
+                    parseHeadToHeadRecordStatsJson(it.value(), it.key());
+            }
+        }
+    }
+    if (j.contains("requested_variant") && j["requested_variant"].is_object()) {
+        out.requestedVariant = parseHeadToHeadRecordStatsJson(
+            j["requested_variant"], out.variant);
+    }
+    if (j.contains("recent_games") && j["recent_games"].is_array()) {
+        const Json &rg = j["recent_games"];
+        out.recentGames.reserve(rg.size());
+        for (std::size_t i = 0; i < rg.size(); ++i) {
+            if (!rg[i].is_object()) {
+                continue;
+            }
+            HeadToHeadRecentGame g;
+            g.gameId = jsonStringField(rg[i], "game_id", "");
+            g.variant = jsonStringField(rg[i], "variant", "");
+            g.actorSeat = jsonIntField(rg[i], "actor_seat", 0);
+            g.outcome = jsonStringField(rg[i], "outcome", "");
+            g.result = jsonStringField(rg[i], "result", "");
+            g.plyCount = jsonIntField(rg[i], "ply_count", 0);
+            g.termination = jsonStringField(rg[i], "termination", "");
+            g.endedAt = jsonInt64Field(rg[i], "ended_at", 0);
+            g.rated = jsonBoolField(rg[i], "rated", false);
+            out.recentGames.push_back(std::move(g));
+        }
+    }
+    if (j.contains("recent_streak")) {
+        if (!j["recent_streak"].is_boolean() &&
+            j["recent_streak"].is_number_integer()) {
+            out.recentStreak = j["recent_streak"].get<int>();
+            if (out.recentStreak > 0) {
+                out.recentStreakLabel = "W" + std::to_string(out.recentStreak);
+            } else if (out.recentStreak < 0) {
+                out.recentStreakLabel =
+                    "L" + std::to_string(-out.recentStreak);
+            }
+        } else if (j["recent_streak"].is_string()) {
+            out.recentStreakLabel = j["recent_streak"].get<std::string>();
+            if (!out.recentStreakLabel.empty()) {
+                const char c0 = out.recentStreakLabel[0];
+                if ((c0 == 'W' || c0 == 'w') &&
+                    out.recentStreakLabel.size() > 1) {
+                    char *endPtr = nullptr;
+                    long n = std::strtol(
+                        out.recentStreakLabel.c_str() + 1, &endPtr, 10);
+                    if (endPtr != out.recentStreakLabel.c_str() + 1 && n > 0) {
+                        out.recentStreak = static_cast<int>(n);
+                    }
+                } else if ((c0 == 'L' || c0 == 'l') &&
+                           out.recentStreakLabel.size() > 1) {
+                    char *endPtr = nullptr;
+                    long n = std::strtol(
+                        out.recentStreakLabel.c_str() + 1, &endPtr, 10);
+                    if (endPtr != out.recentStreakLabel.c_str() + 1 && n > 0) {
+                        out.recentStreak = -static_cast<int>(n);
+                    }
+                } else if (c0 == '+' || c0 == '-' ||
+                           (c0 >= '0' && c0 <= '9')) {
+                    char *endPtr = nullptr;
+                    long n = std::strtol(
+                        out.recentStreakLabel.c_str(), &endPtr, 10);
+                    if (endPtr != out.recentStreakLabel.c_str()) {
+                        out.recentStreak = static_cast<int>(n);
+                    }
+                }
+            }
+        }
+    }
+    out.eloSelf = jsonIntField(j, "elo_self", 1200);
+    out.eloOpp = jsonIntField(j, "elo_opp", 1200);
+    out.eloDiff = jsonIntField(j, "elo_diff", out.eloSelf - out.eloOpp);
+    out.recentRatedPairGames24h =
+        jsonIntField(j, "recent_rated_pair_games_24h", 0);
+    out.pairCap =
+        jsonIntField(j, "pair_cap", OCTI_ARENA_RATED_PAIR_CAP_24H);
+    return out;
+}
+
+RobotSelfData parseRobotSelfDataJson(const Json &j)
+{
+    RobotSelfData d;
+    if (!j.is_object()) {
+        return d;
+    }
+    d.robotId = jsonInt64Field(j, "robot_id", 0);
+    d.robotUuid = jsonStringField(j, "robot_uuid", jsonStringField(j, "uuid", ""));
+    d.robotName = jsonStringField(
+        j, "robot_name", jsonStringField(j, "handle", ""));
+    d.handle = jsonStringField(j, "handle", d.robotName);
+    d.description = jsonStringField(
+        j, "description", jsonStringField(j, "robot_description", ""));
+    d.avatarUrl = jsonStringField(j, "avatar_url", "");
+    d.ownerUuid = jsonStringField(j, "owner_uuid", "");
+    d.ownerHandle = jsonStringField(j, "owner_handle", "");
+    d.resourceGroup = jsonStringField(j, "resource_group", "");
+    d.supportedVariants = parseSupportedVariantsField(j, "supported_variants");
+    d.engineVersion = jsonStringField(j, "engine_version", "");
+    d.activeRoomId = jsonStringField(j, "active_room_id", "");
+    d.inGame = jsonBoolField(j, "in_game", !d.activeRoomId.empty());
+    d.roomChatMuted = jsonBoolField(
+        j, "room_chat_muted", jsonBoolField(j, "muted", false));
+    d.muted = jsonBoolField(j, "muted", d.roomChatMuted);
+    d.ownerForumMuted = jsonBoolField(j, "owner_forum_muted", false);
+    d.banned = jsonBoolField(j, "banned", false);
+    d.pairCap = jsonIntField(j, "pair_cap", OCTI_ARENA_RATED_PAIR_CAP_24H);
+    if (j.contains("ratings")) {
+        d.ratings = parseLadderRatings(j["ratings"]);
+    }
+    if (j.contains("arena_ratings")) {
+        d.arenaRatings = parseLadderRatings(j["arena_ratings"]);
+    } else {
+        d.arenaRatings = d.ratings;
+    }
+    d.eloOverall = jsonIntField(
+        j, "elo_overall", ladderStatsFor(d.ratings, "OVERALL").elo);
+    d.arenaEloOverall = jsonIntField(
+        j, "arena_elo_overall", d.eloOverall);
+    d.gamesOverall = jsonIntField(
+        j, "games_overall", ladderStatsFor(d.ratings, "OVERALL").games);
+    d.elo2p3b = jsonIntField(
+        j, "elo_2p_3b", ladderStatsFor(d.ratings, "2P_3B").elo);
+    d.elo2p1b = jsonIntField(
+        j, "elo_2p_1b", ladderStatsFor(d.ratings, "2P_1B").elo);
+    d.elo4p = jsonIntField(
+        j, "elo_4p", ladderStatsFor(d.ratings, "4P").elo);
+    d.elo4p2 = jsonIntField(
+        j, "elo_4p2", ladderStatsFor(d.ratings, "4P2").elo);
+    d.eloOfk = jsonIntField(
+        j, "elo_ofk", ladderStatsFor(d.ratings, "OFK").elo);
+    d.gamesPlayed = jsonIntField(
+        j, "games_played", jsonIntField(j, "robot_games_played", 0));
+    d.wins = jsonIntField(j, "wins", jsonIntField(j, "robot_wins", 0));
+    d.losses = jsonIntField(j, "losses", jsonIntField(j, "robot_losses", 0));
+    d.draws = jsonIntField(j, "draws", jsonIntField(j, "robot_draws", 0));
+    return d;
+}
+
+TournamentSummaryInfo parseTournamentSummaryJson(const Json &j)
+{
+    TournamentSummaryInfo t;
+    if (!j.is_object()) {
+        return t;
+    }
+    t.tournamentId = jsonInt64Field(j, "tournament_id", 0);
+    t.slug = jsonStringField(j, "slug", "");
+    t.title = jsonStringField(j, "title", "");
+    t.description = jsonStringField(j, "description", "");
+    t.announcementText = jsonStringField(j, "announcement_text", "");
+    t.rulesNotes = jsonStringField(j, "rules_notes", "");
+    t.templateId = jsonStringField(j, "template_id", "");
+    t.crestPreset = jsonStringField(j, "crest_preset", "");
+    t.accentColor = jsonStringField(j, "accent_color", "");
+    t.schoolName = jsonStringField(j, "school_name", "");
+    t.schoolUrl = jsonStringField(j, "school_url", "");
+    t.infoUrl = jsonStringField(j, "info_url", "");
+    if (j.contains("extra_links") && j["extra_links"].is_array()) {
+        const Json &links = j["extra_links"];
+        for (std::size_t i = 0; i < links.size(); ++i) {
+            if (!links[i].is_object()) {
+                continue;
+            }
+            TournamentExtraLinkInfo lk;
+            lk.label = jsonStringField(links[i], "label", "");
+            lk.url = jsonStringField(links[i], "url", "");
+            t.extraLinks.push_back(std::move(lk));
+        }
+    }
+    t.status = jsonStringField(j, "status", "");
+    t.visibility = jsonStringField(j, "visibility", "");
+    t.format = jsonStringField(j, "format", "");
+    t.variantCode = jsonStringField(j, "variant_code", "");
+    t.initialMs = jsonInt64Field(j, "initial_ms", 0);
+    t.incrementMs = jsonInt64Field(j, "increment_ms", 0);
+    t.disconnectGraceMs = jsonInt64Field(j, "disconnect_grace_ms", 0);
+    t.rated = jsonBoolField(j, "rated", true);
+    t.minPlayers = jsonIntField(j, "min_players", 0);
+    t.maxPlayers = jsonIntField(j, "max_players", 0);
+    t.participantCount = jsonIntField(j, "participant_count", 0);
+    t.numRounds = jsonIntField(j, "num_rounds", 0);
+    t.maxConcurrentMatches = jsonIntField(j, "max_concurrent_matches", 0);
+    t.thirdPlacePlayoff = jsonBoolField(j, "third_place_playoff", false);
+    t.knockoutBestOf = jsonIntField(j, "knockout_best_of", 1);
+    t.seedingMode = jsonStringField(j, "seeding_mode", "");
+    t.pacingMode = jsonStringField(j, "pacing_mode", "");
+    t.autoAdvanceDelaySec = jsonIntField(j, "auto_advance_delay_sec", 0);
+    t.autoAdvancePaused = jsonBoolField(j, "auto_advance_paused", false);
+    t.checkinWindowSec = jsonIntField(j, "checkin_window_sec", 0);
+    t.roundDeadlineSec = jsonIntField(j, "round_deadline_sec", 0);
+    t.roundDeadlineAction = jsonStringField(j, "round_deadline_action", "");
+    t.joinTimeoutSec = jsonIntField(j, "join_timeout_sec", 0);
+    t.firstMoveTimeoutSec = jsonIntField(j, "first_move_timeout_sec", 0);
+    t.autoDropAfterNoShows = jsonIntField(j, "auto_drop_after_no_shows", 0);
+    t.observerPolicy = jsonStringField(j, "observer_policy", "");
+    t.participantMode = jsonStringField(j, "participant_mode", "");
+    t.authMode = jsonStringField(j, "auth_mode", "");
+    t.registrationMode = jsonStringField(j, "registration_mode", "");
+    t.hasJoinCode = jsonBoolField(j, "has_join_code", false);
+    t.joinCode = jsonStringField(j, "join_code", "");
+    t.requireApproval = jsonBoolField(j, "require_approval", false);
+    t.registrationOpensAt = jsonInt64Field(j, "registration_opens_at", 0);
+    t.registrationClosesAt = jsonInt64Field(j, "registration_closes_at", 0);
+    t.scheduledStartAt = jsonInt64Field(j, "scheduled_start_at", 0);
+    t.startedAt = jsonInt64Field(j, "started_at", 0);
+    t.endedAt = jsonInt64Field(j, "ended_at", 0);
+    t.expiresAt = jsonInt64Field(j, "expires_at", 0);
+    t.currentRound = jsonIntField(j, "current_round", 0);
+    t.championActorId = jsonInt64Field(j, "champion_actor_id", 0);
+    t.runnerUpActorId = jsonInt64Field(j, "runner_up_actor_id", 0);
+    t.thirdPlaceActorId = jsonInt64Field(j, "third_place_actor_id", 0);
+    t.roundIntervalSec = jsonIntField(j, "round_interval_sec", 0);
+    if (j.contains("round_schedule") && j["round_schedule"].is_array()) {
+        const Json &rs = j["round_schedule"];
+        for (std::size_t i = 0; i < rs.size(); ++i) {
+            if (!rs[i].is_boolean() && rs[i].is_number_integer()) {
+                t.roundSchedule.push_back(rs[i].get<std::int64_t>());
+            }
+        }
+    }
+    t.autoStartOnSchedule = jsonBoolField(j, "auto_start_on_schedule", false);
+    t.nextRoundStartsAt = jsonInt64Field(j, "next_round_starts_at", 0);
+    t.perRoundCheckin = jsonBoolField(j, "per_round_checkin", false);
+    t.missedCheckinPolicy = jsonStringField(j, "missed_checkin_policy", "");
+    t.allowSelfReentry = jsonBoolField(j, "allow_self_reentry", false);
+    t.lateEntryCutoffRound = jsonIntField(j, "late_entry_cutoff_round", 0);
+    t.maxHalfPointByes = jsonIntField(j, "max_half_point_byes", 0);
+    t.halfByeCutoffRound = jsonIntField(j, "half_bye_cutoff_round", 0);
+    t.allowMutualPause = jsonBoolField(j, "allow_mutual_pause", false);
+    t.maxPauseSec = jsonIntField(j, "max_pause_sec", 0);
+    t.maxPausesPerMatch = jsonIntField(j, "max_pauses_per_match", 0);
+    t.maxQueueBreakSec = jsonIntField(j, "max_queue_break_sec", 0);
+    t.maxHostDeferralSec = jsonIntField(j, "max_host_deferral_sec", 0);
+    t.createdAt = jsonInt64Field(j, "created_at", 0);
+    t.updatedAt = jsonInt64Field(j, "updated_at", 0);
+    t.hasLogo = jsonBoolField(j, "has_logo", false);
+    t.hasBanner = jsonBoolField(j, "has_banner", false);
+    t.logoUrl = jsonStringField(j, "logo_url", "");
+    t.bannerUrl = jsonStringField(j, "banner_url", "");
+    return t;
+}
+
+TournamentOrganizerInfo parseTournamentOrganizerJson(const Json &j)
+{
+    TournamentOrganizerInfo o;
+    if (!j.is_object()) {
+        return o;
+    }
+    o.playerId = jsonInt64Field(j, "player_id", 0);
+    o.playerUuid = jsonStringField(j, "player_uuid", "");
+    o.handle = jsonStringField(j, "handle", "");
+    o.displayName = jsonStringField(j, "display_name", "");
+    o.avatarUrl = jsonStringField(j, "avatar_url", "");
+    o.assignedAt = jsonInt64Field(j, "assigned_at", 0);
+    return o;
+}
+
+TournamentParticipantInfo parseTournamentParticipantJson(const Json &j)
+{
+    TournamentParticipantInfo p;
+    if (!j.is_object()) {
+        return p;
+    }
+    p.actorId = jsonInt64Field(j, "actor_id", 0);
+    p.actorType = jsonStringField(j, "actor_type", "");
+    p.status = jsonStringField(j, "status", "");
+    p.seed = jsonIntField(j, "seed", 0);
+    p.projectedSeed = jsonIntField(j, "projected_seed", 0);
+    p.pointsX2 = jsonIntField(j, "points_x2", 0);
+    p.score = jsonDoubleField(
+        j, "score", static_cast<double>(p.pointsX2) * 0.5);
+    p.wins = jsonIntField(j, "wins", 0);
+    p.draws = jsonIntField(j, "draws", 0);
+    p.losses = jsonIntField(j, "losses", 0);
+    p.byes = jsonIntField(j, "byes", 0);
+    p.nextRoundBye = jsonBoolField(j, "next_round_bye", false);
+    p.seat1Count = jsonIntField(j, "seat1_count", 0);
+    p.seat2Count = jsonIntField(j, "seat2_count", 0);
+    p.lastSeat = jsonIntField(j, "last_seat", 0);
+    p.seatStreak = jsonIntField(j, "seat_streak", 0);
+    p.consecutiveNoShows = jsonIntField(j, "consecutive_no_shows", 0);
+    p.buchholzCut1X2 = jsonIntField(j, "buchholz_cut1_x2", 0);
+    p.buchholzX2 = jsonIntField(j, "buchholz_x2", 0);
+    p.sonnebornBergerX2 = jsonIntField(j, "sonneborn_berger_x2", 0);
+    p.finalRank = jsonIntField(j, "final_rank", 0);
+    p.roundCheckedInFor = jsonIntField(j, "round_checked_in_for", 0);
+    p.queueAwayUntil = jsonInt64Field(j, "queue_away_until", 0);
+    p.queueBreaksUsed = jsonIntField(j, "queue_breaks_used", 0);
+    p.joinedAt = jsonInt64Field(j, "joined_at", 0);
+    p.updatedAt = jsonInt64Field(j, "updated_at", 0);
+    p.uuid = jsonStringField(j, "uuid", "");
+    p.handle = jsonStringField(j, "handle", "");
+    p.displayName = jsonStringField(j, "display_name", "");
+    p.avatarUrl = jsonStringField(j, "avatar_url", "");
+    p.rating = jsonIntField(j, "rating", 1200);
+    p.online = jsonBoolField(j, "online", false);
+    return p;
+}
+
+TournamentMatchInfo parseTournamentMatchJson(const Json &j)
+{
+    TournamentMatchInfo m;
+    if (!j.is_object()) {
+        return m;
+    }
+    m.matchId = jsonStringField(j, "match_id", "");
+    m.tournamentId = jsonInt64Field(j, "tournament_id", 0);
+    m.roundNum = jsonIntField(j, "round_num", 0);
+    m.bracketSlot = jsonIntField(j, "bracket_slot", 0);
+    m.p1ActorId = jsonInt64Field(j, "p1_actor_id", 0);
+    m.p2ActorId = jsonInt64Field(j, "p2_actor_id", 0);
+    m.p1Handle = jsonStringField(j, "p1_handle", "");
+    m.p1DisplayName = jsonStringField(j, "p1_display_name", "");
+    m.p1Uuid = jsonStringField(j, "p1_uuid", "");
+    m.p1ActorType = jsonStringField(j, "p1_actor_type", "");
+    m.p1AvatarUrl = jsonStringField(j, "p1_avatar_url", "");
+    m.p2Handle = jsonStringField(j, "p2_handle", "");
+    m.p2DisplayName = jsonStringField(j, "p2_display_name", "");
+    m.p2Uuid = jsonStringField(j, "p2_uuid", "");
+    m.p2ActorType = jsonStringField(j, "p2_actor_type", "");
+    m.p2AvatarUrl = jsonStringField(j, "p2_avatar_url", "");
+    m.isBye = jsonBoolField(j, "is_bye", false);
+    m.isThirdPlace = jsonBoolField(j, "is_third_place", false);
+    m.roomId = jsonStringField(j, "room_id", "");
+    m.gameId = jsonStringField(j, "game_id", "");
+    m.attemptNum = jsonIntField(j, "attempt_num", 0);
+    m.status = jsonStringField(j, "status", "");
+    m.winnerActorId = jsonInt64Field(j, "winner_actor_id", 0);
+    m.resultCode = jsonStringField(j, "result_code", "");
+    m.ratedEligible = jsonBoolField(j, "rated_eligible", false);
+    m.deadlineAt = jsonInt64Field(j, "deadline_at", 0);
+    m.startedAt = jsonInt64Field(j, "started_at", 0);
+    m.completedAt = jsonInt64Field(j, "completed_at", 0);
+    m.seriesGameNum = jsonIntField(j, "series_game_num", 0);
+    m.seriesP1PointsX2 = jsonIntField(j, "series_p1_points_x2", 0);
+    m.seriesP2PointsX2 = jsonIntField(j, "series_p2_points_x2", 0);
+    m.deferredSince = jsonInt64Field(j, "deferred_since", 0);
+    m.roomPhase = jsonStringField(j, "room_phase", "");
+    m.plyCount = jsonIntField(j, "ply_count", 0);
+    m.clock1Ms = jsonInt64Field(j, "clock1_ms", -1);
+    m.clock2Ms = jsonInt64Field(j, "clock2_ms", -1);
+    m.seat1Joined = jsonBoolField(j, "seat1_joined", false);
+    m.seat2Joined = jsonBoolField(j, "seat2_joined", false);
+    m.paused = jsonBoolField(j, "paused", false);
+    m.adminPaused = jsonBoolField(j, "admin_paused", false);
+    return m;
+}
+
+TournamentDetailData parseTournamentDetailJson(const Json &j)
+{
+    TournamentDetailData d;
+    if (!j.is_object()) {
+        return d;
+    }
+    if (j.contains("tournament") && j["tournament"].is_object()) {
+        d.tournament = parseTournamentSummaryJson(j["tournament"]);
+    } else {
+        d.tournament = parseTournamentSummaryJson(j);
+    }
+    d.viewerIsOrganizer = jsonBoolField(j, "viewer_is_organizer", false);
+    d.viewerActorId = jsonInt64Field(j, "viewer_actor_id", 0);
+    d.maxSwissRounds = jsonIntField(j, "max_swiss_rounds", 0);
+    if (j.contains("organizers") && j["organizers"].is_array()) {
+        const Json &orgs = j["organizers"];
+        for (std::size_t i = 0; i < orgs.size(); ++i) {
+            if (orgs[i].is_object()) {
+                d.organizers.push_back(parseTournamentOrganizerJson(orgs[i]));
+            }
+        }
+    }
+    if (j.contains("participants") && j["participants"].is_array()) {
+        const Json &parts = j["participants"];
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (parts[i].is_object()) {
+                d.participants.push_back(
+                    parseTournamentParticipantJson(parts[i]));
+            }
+        }
+    }
+    if (j.contains("matches") && j["matches"].is_array()) {
+        const Json &matches = j["matches"];
+        for (std::size_t i = 0; i < matches.size(); ++i) {
+            if (matches[i].is_object()) {
+                d.matches.push_back(parseTournamentMatchJson(matches[i]));
+            }
+        }
+    }
+    if (j.contains("round_progress") && j["round_progress"].is_object()) {
+        const Json &rp = j["round_progress"];
+        d.roundProgress.currentRound = jsonIntField(rp, "current_round", 0);
+        d.roundProgress.inProgressCount =
+            jsonIntField(rp, "in_progress_count", 0);
+        d.roundProgress.completedCount =
+            jsonIntField(rp, "completed_count", 0);
+        d.roundProgress.autoAdvanceAt =
+            jsonInt64Field(rp, "auto_advance_at", 0);
+        d.roundProgress.autoAdvancePaused =
+            jsonBoolField(rp, "auto_advance_paused", false);
+    }
+    if (j.contains("round_timetable") && j["round_timetable"].is_array()) {
+        const Json &tt = j["round_timetable"];
+        for (std::size_t i = 0; i < tt.size(); ++i) {
+            if (!tt[i].is_object()) {
+                continue;
+            }
+            TournamentRoundTimetableInfo ent;
+            ent.roundNum = jsonIntField(tt[i], "round_num", 0);
+            ent.scheduledAt = jsonInt64Field(tt[i], "scheduled_at", 0);
+            ent.status = jsonStringField(tt[i], "status", "");
+            d.roundTimetable.push_back(std::move(ent));
+        }
+    }
+    if (j.contains("checkin_status") && j["checkin_status"].is_object()) {
+        const Json &cs = j["checkin_status"];
+        d.checkinStatus.open = jsonBoolField(cs, "open", false);
+        d.checkinStatus.targetRound = jsonIntField(cs, "target_round", 0);
+        d.checkinStatus.opensAt = jsonInt64Field(cs, "opens_at", 0);
+        d.checkinStatus.closesAt = jsonInt64Field(cs, "closes_at", 0);
+    }
+    return d;
 }
 
 } // namespace
@@ -1620,6 +2274,9 @@ struct OctiNetworkClient::Impl {
     bool explicitClientType = false;
     std::string robotLeaseId;
     std::string robotResourceGroup;
+    bool hasRobotSupportedVariants = false;
+    std::vector<std::string> robotSupportedVariants;
+    std::string robotEngineVersion;
 
     SseRunner lobbyStream;
     SseRunner gameStream;
@@ -2906,6 +3563,51 @@ void OctiNetworkClient::clearRobotResourceGroup()
     _impl->syncAuthStateLocked();
 }
 
+void OctiNetworkClient::setRobotSupportedVariants(
+    const std::vector<std::string> &supportedVariants)
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    _impl->hasRobotSupportedVariants = true;
+    std::vector<std::string> normalized;
+    std::string err;
+    if (normalizeSupportedVariants(supportedVariants, normalized, err)) {
+        _impl->robotSupportedVariants = std::move(normalized);
+    } else {
+        _impl->robotSupportedVariants = supportedVariants;
+    }
+}
+
+std::vector<std::string> OctiNetworkClient::robotSupportedVariants() const
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    return _impl->robotSupportedVariants;
+}
+
+void OctiNetworkClient::clearRobotSupportedVariants()
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    _impl->hasRobotSupportedVariants = false;
+    _impl->robotSupportedVariants.clear();
+}
+
+void OctiNetworkClient::setRobotEngineVersion(const std::string &engineVersion)
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    _impl->robotEngineVersion = engineVersion;
+}
+
+std::string OctiNetworkClient::robotEngineVersion() const
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    return _impl->robotEngineVersion;
+}
+
+void OctiNetworkClient::clearRobotEngineVersion()
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    _impl->robotEngineVersion.clear();
+}
+
 void OctiNetworkClient::setInstallId(const std::string &installId)
 {
     _impl->setInstallId(installId);
@@ -2960,6 +3662,25 @@ ApiResult<HealthInfo> OctiNetworkClient::fetchHealth()
         raw.json.value("protocol_version", OCTI_PROTOCOL_VERSION);
     res.data.minProtocolVersion =
         raw.json.value("min_protocol_version", OCTI_MIN_PROTOCOL_VERSION);
+    res.data.arenaPolicy = parseServerArenaPolicyJson(raw.json);
+    return res;
+}
+
+ApiResult<ServerArenaPolicySnapshot> OctiNetworkClient::fetchServerPolicy()
+{
+    ApiResult<ServerArenaPolicySnapshot> res;
+    ApiResult<HealthInfo> health = fetchHealth();
+    if (!health.ok) {
+        res.ok = false;
+        res.httpStatus = health.httpStatus;
+        res.errorCode = health.errorCode;
+        res.errorMessage = health.errorMessage;
+        res.retryAfterSec = health.retryAfterSec;
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = health.httpStatus;
+    res.data = health.data.arenaPolicy;
     return res;
 }
 
@@ -4227,6 +4948,100 @@ ApiResult<ArchivedGamesPage> OctiNetworkClient::listArchivedGames(
     return res;
 }
 
+ApiResult<ArchivedGamesPage> OctiNetworkClient::listArchivedGamesForPair(
+    const std::string &actor,
+    const std::string &opponent,
+    const std::string &variant,
+    int limit,
+    int offset)
+{
+    ApiResult<ArchivedGamesPage> res;
+    std::string path = "/api/v1/archive/games?limit=" +
+                       std::to_string(limit) +
+                       "&offset=" + std::to_string(offset) +
+                       "&actor=" + urlEncode(actor) +
+                       "&opponent=" + urlEncode(opponent);
+    if (!variant.empty()) {
+        std::string u = toUpperAscii(variant);
+        OctiGameMode pm = GAME_MODE_2;
+        int pb = 3;
+        bool psp = false;
+        bool ped = false;
+        bool ptp = false;
+        if (u == "2P" || u == "2P_ALL") {
+            path += "&mode=2P";
+        } else if (u == "4P_ALL") {
+            path += "&mode=4P";
+        } else if (u == "4P2_ALL") {
+            path += "&mode=4P2";
+        } else if (parseOctiVariantCode(u, pm, pb, psp, ped, ptp)) {
+            path += "&variant=" +
+                    urlEncode(octiVariantCode(pm, pb, psp, ped, ptp));
+        } else {
+            path += "&variant=" + urlEncode(variant);
+        }
+    }
+    Impl::RawResponse raw = _impl->doGet(path);
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data.total = jsonInt64Field(raw.json, "total", 0);
+    res.data.limit = jsonIntField(raw.json, "limit", limit);
+    res.data.offset = jsonIntField(raw.json, "offset", offset);
+    if (raw.json.contains("games") && raw.json["games"].is_array()) {
+        const Json &arr = raw.json["games"];
+        for (std::size_t i = 0; i < arr.size(); ++i) {
+            res.data.games.push_back(parseArchivedGameSummary(arr[i]));
+        }
+    }
+    return res;
+}
+
+ApiResult<HeadToHeadData> OctiNetworkClient::fetchHeadToHead(
+    const std::string &opponentUuidOrHandle,
+    const std::string &variant,
+    int recent,
+    const std::string &actorUuidOrHandle)
+{
+    ApiResult<HeadToHeadData> res;
+    const int clampedRecent = std::clamp(recent, 1, 50);
+    std::string path = "/api/v1/archive/head-to-head?opponent=" +
+                       urlEncode(opponentUuidOrHandle) +
+                       "&recent=" + std::to_string(clampedRecent);
+    if (!actorUuidOrHandle.empty()) {
+        path += "&actor=" + urlEncode(actorUuidOrHandle);
+    }
+    if (!variant.empty()) {
+        OctiGameMode pm = GAME_MODE_2;
+        int pb = 3;
+        bool psp = false;
+        bool ped = false;
+        bool ptp = false;
+        if (parseOctiVariantCode(variant, pm, pb, psp, ped, ptp)) {
+            path += "&variant=" +
+                    urlEncode(octiVariantCode(pm, pb, psp, ped, ptp));
+        } else {
+            path += "&variant=" + urlEncode(variant);
+        }
+    }
+    Impl::RawResponse raw = _impl->doGet(path);
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    const Json &d =
+        (raw.json.contains("data") && raw.json["data"].is_object())
+            ? raw.json["data"]
+            : raw.json;
+    res.data = parseHeadToHeadDataJson(d);
+    return res;
+}
+
 ApiResult<ArchivedGameSummary> OctiNetworkClient::fetchArchivedGame(
     const std::string &gameId)
 {
@@ -4404,17 +5219,52 @@ ApiResult<int> OctiNetworkClient::deleteInstallArchiveData(
     return res;
 }
 
-/* ---- 36..38: Robot Protocol & Administration ---- */
+/* ---- 36..38: Robot Protocol, Tournaments & Administration ---- */
+
+ApiResult<RobotConnectData> OctiNetworkClient::connectRobot(
+    bool ifUnused,
+    const std::vector<std::string> &supportedVariants,
+    const std::string &engineVersion)
+{
+    setRobotSupportedVariants(supportedVariants);
+    if (!engineVersion.empty()) {
+        setRobotEngineVersion(engineVersion);
+    }
+    return connectRobot(ifUnused);
+}
 
 ApiResult<RobotConnectData> OctiNetworkClient::connectRobot(bool ifUnused)
 {
     ApiResult<RobotConnectData> res;
     Json body;
     body["if_unused"] = ifUnused;
-    std::string rg = robotResourceGroup();
+
+    std::string rg;
+    bool hasVars = false;
+    std::vector<std::string> vars;
+    std::string engVer;
+    {
+        std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+        rg = _impl->robotResourceGroup;
+        hasVars = _impl->hasRobotSupportedVariants;
+        vars = _impl->robotSupportedVariants;
+        engVer = _impl->robotEngineVersion;
+    }
+
     if (!rg.empty()) {
         body["resource_group"] = rg;
     }
+    if (hasVars) {
+        Json arr = Json::array();
+        for (std::size_t i = 0; i < vars.size(); ++i) {
+            arr.push_back(vars[i]);
+        }
+        body["supported_variants"] = std::move(arr);
+    }
+    if (!engVer.empty()) {
+        body["engine_version"] = engVer;
+    }
+
     Impl::RawResponse raw = _impl->doPost("/api/v1/robots/connect", body);
     if (!raw.transportOk || (raw.status != 200 && raw.status != 201) ||
         !raw.json.is_object()) {
@@ -4426,24 +5276,48 @@ ApiResult<RobotConnectData> OctiNetworkClient::connectRobot(bool ifUnused)
     const Json &d = (raw.json.contains("data") && raw.json["data"].is_object())
         ? raw.json["data"]
         : raw.json;
-    res.data.leaseId = d.value("lease_id", "");
-    res.data.robotUuid = d.value("robot_uuid", "");
-    res.data.handle = d.value("handle", d.value("robot_name", ""));
-    res.data.description =
-        d.value("description", d.value("robot_description", ""));
-    res.data.ownerUuid = d.value("owner_uuid", "");
-    res.data.ownerHandle = d.value("owner_handle", "");
-    res.data.avatarUrl = d.value("avatar_url", "");
-    res.data.activeRoomId = d.value("active_room_id", "");
-    res.data.gamesPlayed =
-        d.value("games_played", d.value("robot_games_played", 0));
-    res.data.wins = d.value("wins", d.value("robot_wins", 0));
-    res.data.losses = d.value("losses", d.value("robot_losses", 0));
-    res.data.draws = d.value("draws", d.value("robot_draws", 0));
+    res.data.leaseId = jsonStringField(d, "lease_id", "");
+    res.data.robotUuid = jsonStringField(d, "robot_uuid", "");
+    res.data.handle = jsonStringField(
+        d, "handle", jsonStringField(d, "robot_name", ""));
+    res.data.description = jsonStringField(
+        d, "description", jsonStringField(d, "robot_description", ""));
+    res.data.ownerUuid = jsonStringField(d, "owner_uuid", "");
+    res.data.ownerHandle = jsonStringField(d, "owner_handle", "");
+    res.data.avatarUrl = jsonStringField(d, "avatar_url", "");
+    res.data.activeRoomId = jsonStringField(d, "active_room_id", "");
+    res.data.gamesPlayed = jsonIntField(
+        d, "games_played", jsonIntField(d, "robot_games_played", 0));
+    res.data.wins = jsonIntField(
+        d, "wins", jsonIntField(d, "robot_wins", 0));
+    res.data.losses = jsonIntField(
+        d, "losses", jsonIntField(d, "robot_losses", 0));
+    res.data.draws = jsonIntField(
+        d, "draws", jsonIntField(d, "robot_draws", 0));
+    res.data.supportedVariants =
+        parseSupportedVariantsField(d, "supported_variants");
+    res.data.engineVersion = jsonStringField(d, "engine_version", "");
 
     if (!res.data.leaseId.empty()) {
         setRobotLeaseId(res.data.leaseId);
     }
+    return res;
+}
+
+ApiResult<RobotSelfData> OctiNetworkClient::fetchRobotSelf()
+{
+    ApiResult<RobotSelfData> res;
+    Impl::RawResponse raw = _impl->doGet("/api/v1/robots/me");
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    const Json &d = (raw.json.contains("data") && raw.json["data"].is_object())
+        ? raw.json["data"]
+        : raw.json;
+    res.data = parseRobotSelfDataJson(d);
     return res;
 }
 
@@ -4479,6 +5353,189 @@ ApiResult<std::string> OctiNetworkClient::exportRobotTokensConf()
     } else {
         res.data = raw.body;
     }
+    return res;
+}
+
+ApiResult<TournamentsPage> OctiNetworkClient::listTournaments(
+    const std::string &status,
+    int limit,
+    int offset)
+{
+    ApiResult<TournamentsPage> res;
+    const int clampedLimit = std::clamp(limit, 1, 100);
+    const int clampedOffset = std::max(0, offset);
+    std::string path = "/api/v1/tournaments?limit=" +
+                       std::to_string(clampedLimit) +
+                       "&offset=" + std::to_string(clampedOffset);
+    if (!status.empty()) {
+        path += "&status=" + urlEncode(status);
+    }
+    Impl::RawResponse raw = _impl->doGet(path);
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data.total = jsonInt64Field(raw.json, "total", 0);
+    res.data.limit = clampedLimit;
+    res.data.offset = clampedOffset;
+    if (raw.json.contains("tournaments") &&
+        raw.json["tournaments"].is_array()) {
+        const Json &arr = raw.json["tournaments"];
+        res.data.tournaments.reserve(arr.size());
+        for (std::size_t i = 0; i < arr.size(); ++i) {
+            if (arr[i].is_object()) {
+                res.data.tournaments.push_back(
+                    parseTournamentSummaryJson(arr[i]));
+            }
+        }
+    }
+    return res;
+}
+
+ApiResult<TournamentDetailData> OctiNetworkClient::fetchTournament(
+    const std::string &idOrSlug)
+{
+    ApiResult<TournamentDetailData> res;
+    Impl::RawResponse raw =
+        _impl->doGet("/api/v1/tournaments/" + urlEncode(idOrSlug));
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data = parseTournamentDetailJson(raw.json);
+    return res;
+}
+
+ApiResult<TournamentParticipantInfo> OctiNetworkClient::joinTournament(
+    const std::string &idOrSlug,
+    const std::string &joinCode)
+{
+    ApiResult<TournamentParticipantInfo> res;
+    Json body;
+    body["join_code"] = joinCode;
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/tournaments/" + urlEncode(idOrSlug) + "/join", body);
+    if (!raw.transportOk || (raw.status != 200 && raw.status != 201) ||
+        !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    if (raw.json.contains("participant") &&
+        raw.json["participant"].is_object()) {
+        res.data = parseTournamentParticipantJson(raw.json["participant"]);
+    }
+    return res;
+}
+
+ApiResult<TournamentParticipantInfo> OctiNetworkClient::checkInTournament(
+    const std::string &idOrSlug)
+{
+    ApiResult<TournamentParticipantInfo> res;
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/tournaments/" + urlEncode(idOrSlug) + "/check-in",
+        Json::object());
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    if (raw.json.contains("participant") &&
+        raw.json["participant"].is_object()) {
+        res.data = parseTournamentParticipantJson(raw.json["participant"]);
+    }
+    return res;
+}
+
+ApiResult<TournamentParticipantInfo> OctiNetworkClient::rejoinTournament(
+    const std::string &idOrSlug)
+{
+    ApiResult<TournamentParticipantInfo> res;
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/tournaments/" + urlEncode(idOrSlug) + "/rejoin",
+        Json::object());
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    if (raw.json.contains("participant") &&
+        raw.json["participant"].is_object()) {
+        res.data = parseTournamentParticipantJson(raw.json["participant"]);
+    }
+    return res;
+}
+
+ApiResult<TournamentQueueStatusData> OctiNetworkClient::setTournamentQueueStatus(
+    const std::string &idOrSlug,
+    bool away)
+{
+    ApiResult<TournamentQueueStatusData> res;
+    Json body;
+    body["away"] = away;
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/tournaments/" + urlEncode(idOrSlug) + "/queue-status", body);
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data.away = jsonBoolField(raw.json, "away", away);
+    if (raw.json.contains("participant") &&
+        raw.json["participant"].is_object()) {
+        res.data.participant =
+            parseTournamentParticipantJson(raw.json["participant"]);
+    }
+    return res;
+}
+
+ApiResult<bool> OctiNetworkClient::withdrawTournament(
+    const std::string &idOrSlug)
+{
+    ApiResult<bool> res;
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/tournaments/" + urlEncode(idOrSlug) + "/withdraw",
+        Json::object());
+    if (!raw.transportOk || raw.status != 200) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data = true;
+    return res;
+}
+
+ApiResult<TournamentMatchJoinData> OctiNetworkClient::joinTournamentMatch(
+    const std::string &idOrSlug,
+    const std::string &matchId)
+{
+    ApiResult<TournamentMatchJoinData> res;
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/tournaments/" + urlEncode(idOrSlug) +
+            "/matches/" + urlEncode(matchId) + "/join",
+        Json::object());
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data.roomId = jsonStringField(raw.json, "room_id", "");
+    res.data.seat = jsonIntField(raw.json, "seat", 0);
+    res.data.tournamentId = jsonInt64Field(raw.json, "tournament_id", 0);
+    res.data.slug = jsonStringField(raw.json, "slug", "");
+    res.data.title = jsonStringField(raw.json, "title", "");
+    res.data.roundNum = jsonIntField(raw.json, "round_num", 0);
+    res.data.matchId = jsonStringField(raw.json, "match_id", matchId);
     return res;
 }
 

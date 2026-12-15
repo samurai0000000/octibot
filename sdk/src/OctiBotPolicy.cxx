@@ -155,6 +155,8 @@ bool OctiBotPolicyEngine::configure(const OctiBotConfigStore &config, std::strin
     _minMoveThinkMs = config.getInt("min_move_think_ms", 0);
 
     _acceptTournamentMatches = config.getBool("accept_tournament_matches", true);
+    _autoJoinTournaments = config.getBool("auto_join_tournaments", false);
+    _autoCheckinTournaments = config.getBool("auto_checkin_tournaments", false);
     _tournamentPostGameLingerSec = std::max(0, config.getInt("tournament_post_game_linger_sec", 2));
     _tournamentSuppressCasualChat = config.getBool("tournament_suppress_casual_chat", true);
     _timedClockPolicy = TimedClockBudgetPolicy{};
@@ -223,7 +225,8 @@ bool OctiBotPolicyEngine::isTableCompatible(const TableSummaryInfo &table,
     if (table.phase != "WAITING_FOR_PLAYERS") {
         return false;
     }
-    if (table.isTournamentRoom && !_acceptTournamentMatches) {
+    const bool isOfficialRoom = table.isTournamentRoom || table.isExhibitionRoom;
+    if (isOfficialRoom && !_acceptTournamentMatches) {
         return false;
     }
     if (table.hasPasscode) {
@@ -245,36 +248,36 @@ bool OctiBotPolicyEngine::isTableCompatible(const TableSummaryInfo &table,
             ? std::string("4P2")
             : table.mode;
 
-    // Mode filter
-    if (!_acceptModes.empty() && _acceptModes.count(effectiveMode) == 0) {
-        return false;
-    }
-
-    // Bases filter (only applies to 2P; 4P, 4P2, and OFK have fixed base counts)
-    if (_acceptBases != "any" && effectiveMode != "OFK" &&
-        effectiveMode != "4P" && effectiveMode != "4P2" &&
-        std::to_string(table.bases) != _acceptBases) {
-        return false;
-    }
-
-    // Super prongs filter
-    if (_acceptSuperProngs != "any") {
-        bool wantSuper = (_acceptSuperProngs == "true" || _acceptSuperProngs == "1" || _acceptSuperProngs == "yes");
-        if (table.superProngs != wantSuper) {
+    // Casual variant, time-control, and takeback filters (tournament & exhibition rooms follow TD/organizer rules)
+    if (!isOfficialRoom) {
+        // Mode filter
+        if (!_acceptModes.empty() && _acceptModes.count(effectiveMode) == 0) {
             return false;
         }
-    }
 
-    // Edgeless filter
-    if (_acceptEdgeless != "any") {
-        bool wantEdgeless = (_acceptEdgeless == "true" || _acceptEdgeless == "1" || _acceptEdgeless == "yes");
-        if (table.edgeless != wantEdgeless) {
+        // Bases filter (only applies to 2P; 4P, 4P2, and OFK have fixed base counts)
+        if (_acceptBases != "any" && effectiveMode != "OFK" &&
+            effectiveMode != "4P" && effectiveMode != "4P2" &&
+            std::to_string(table.bases) != _acceptBases) {
             return false;
         }
-    }
 
-    // Casual time-control and takeback filters (tournament rooms follow TD rules)
-    if (!table.isTournamentRoom) {
+        // Super prongs filter
+        if (_acceptSuperProngs != "any") {
+            bool wantSuper = (_acceptSuperProngs == "true" || _acceptSuperProngs == "1" || _acceptSuperProngs == "yes");
+            if (table.superProngs != wantSuper) {
+                return false;
+            }
+        }
+
+        // Edgeless filter
+        if (_acceptEdgeless != "any") {
+            bool wantEdgeless = (_acceptEdgeless == "true" || _acceptEdgeless == "1" || _acceptEdgeless == "yes");
+            if (table.edgeless != wantEdgeless) {
+                return false;
+            }
+        }
+
         if (_acceptTimeControl == "timed_only" && !table.timeControlEnabled) {
             return false;
         }
@@ -308,7 +311,7 @@ bool OctiBotPolicyEngine::isTableCompatible(const TableSummaryInfo &table,
         if (caseInsensitiveEqual(seat.handle, myHandle)) {
             return false; // Already in table
         }
-        if (!table.isTournamentRoom) {
+        if (!isOfficialRoom) {
             if (_banList.count(toLower(seat.handle)) > 0) {
                 return false; // Banned player seated
             }
@@ -349,8 +352,10 @@ std::vector<TableSummaryInfo> OctiBotPolicyEngine::rankCompatibleTables(
 
     std::sort(compatible.begin(), compatible.end(),
         [this, &ownerHandle](const TableSummaryInfo &a, const TableSummaryInfo &b) {
-            if (a.isTournamentRoom != b.isTournamentRoom) {
-                return a.isTournamentRoom; // Tournament assignments first
+            const bool aOfficial = a.isTournamentRoom || a.isExhibitionRoom;
+            const bool bOfficial = b.isTournamentRoom || b.isExhibitionRoom;
+            if (aOfficial != bOfficial) {
+                return aOfficial; // Tournament & exhibition assignments first
             }
 
             bool aOwner = caseInsensitiveEqual(a.hostHandle, ownerHandle);
@@ -611,7 +616,7 @@ bool isMaxEffortTimedGame(const TimedClockBudgetPolicy &policy,
     case TimedMaxEffortMode::Auto:
         break;
     }
-    return game.isTournamentRoom || isBotToBotGame(game);
+    return game.isTournamentRoom || game.isExhibitionRoom || isBotToBotGame(game);
 }
 
 void applyConfigToTimedClockPolicy(const OctiBotConfigStore &config,

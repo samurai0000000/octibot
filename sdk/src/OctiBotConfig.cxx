@@ -663,6 +663,8 @@ void applyConfigToTuningProfile(const OctiBotConfigStore &config,
         config.getBool("lazy_smp_stagger_helpers", profile.lazySmpDiversifyHelpers);
     profile.lazySmpDiversifyHelpers =
         config.getBool("lazy_smp_diversify_helpers", profile.lazySmpDiversifyHelpers);
+    profile.contemptCp =
+        std::clamp(config.getInt("contempt", profile.contemptCp), -500, 500);
 
     profile.capturedEnemyBaseBonus = config.getInt("captured_enemy_base_bonus", profile.capturedEnemyBaseBonus);
     profile.lostAlliedBasePenalty = config.getInt("lost_allied_base_penalty", profile.lostAlliedBasePenalty);
@@ -779,6 +781,7 @@ void serializeTuningProfileToMap(const BotTuningProfile &prof,
     out["qsearch_use_tt"] = prof.qsearchUseTt ? "true" : "false";
     out["tt_size_log2"] = std::to_string(prof.ttSizeLog2);
     out["lazy_smp_diversify_helpers"] = prof.lazySmpDiversifyHelpers ? "true" : "false";
+    out["contempt"] = std::to_string(std::clamp(prof.contemptCp, -500, 500));
 
     out["captured_enemy_base_bonus"] = std::to_string(prof.capturedEnemyBaseBonus);
     out["lost_allied_base_penalty"] = std::to_string(prof.lostAlliedBasePenalty);

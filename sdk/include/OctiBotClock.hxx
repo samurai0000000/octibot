@@ -25,12 +25,12 @@ inline constexpr int kMaxSafeTimedBudgetMs = 36000000;
 
 // Selects when timed games run at max effort (tournament move cap and no
 // casual timed soft-stop):
-//   Auto   - official tournament rooms or bot-to-bot games (default)
+//   Auto   - official tournament/exhibition rooms or bot-to-bot games (default)
 //   Always - every timed game
 //   Never  - never (casual caps everywhere)
-// Untimed games are never max-effort. Room governance (tournament
+// Untimed games are never max-effort. Room governance (tournament/exhibition
 // acceptance, filter exemptions, linger, chat suppression) stays keyed on
-// GameViewData::isTournamentRoom alone.
+// (GameViewData::isTournamentRoom || GameViewData::isExhibitionRoom).
 enum class TimedMaxEffortMode {
     Auto = 0,
     Always = 1,
@@ -86,7 +86,7 @@ struct TimedClockBudgetPolicy {
 bool isBotToBotGame(const GameViewData &game) noexcept;
 
 // False for untimed games; otherwise resolved from policy.timedMaxEffortMode
-// (Auto: game.isTournamentRoom || isBotToBotGame(game)).
+// (Auto: game.isTournamentRoom || game.isExhibitionRoom || isBotToBotGame(game)).
 bool isMaxEffortTimedGame(const TimedClockBudgetPolicy &policy,
                           const GameViewData &game) noexcept;
 
