@@ -468,6 +468,7 @@ static std::map<std::string, std::string> buildEffectiveConfigMapImpl(
 
     // 2. Policy defaults
     effectiveDefaults["table_behavior"] = cfg.getString("table_behavior", "auto");
+    effectiveDefaults["accept_challenges"] = cfg.getBool("accept_challenges", true) ? "true" : "false";
     effectiveDefaults["accept_modes"] = cfg.getString("accept_modes", "2P, 4P, 4P2, OFK");
     effectiveDefaults["accept_bases"] = cfg.getString("accept_bases", "any");
     effectiveDefaults["accept_super_prongs"] = cfg.getString("accept_super_prongs", "any");
@@ -2878,6 +2879,9 @@ bool OctiBotRunner::joinRoomByIdImpl(const std::string &rawRoomId,
             _lastSeatedOpponents.clear();
         }
         _chatMutedRooms.erase(assignedRoomId);
+        if (_observingChallengeRoomId == assignedRoomId || roomChanged) {
+            _observingChallengeRoomId.clear();
+        }
         _currentRoomId = assignedRoomId;
         _currentSeat = assignedSeat;
         _lastLoggedPlyCount = -1;
@@ -3537,6 +3541,52 @@ bool OctiBotRunner::leaveRoomById(const std::string &rawRoomId, std::string &err
         errorOut = res.error;
         return false;
     }
+    return true;
+}
+
+bool OctiBotRunner::sendChallenge(const CreateChallengeRequest &req,
+                                  ChallengeInfo &outChallenge,
+                                  std::string &errorOut) {
+    outChallenge = ChallengeInfo();
+    errorOut.clear();
+    if (isLobbyOnly()) {
+        errorOut = "Robot is configured as lobby_only and cannot send challenges";
+        return false;
+    }
+    auto res = _client.createChallenge(req);
+    if (!res.ok) {
+        errorOut = !res.errorMessage.empty() ? res.errorMessage : res.errorCode;
+        return false;
+    }
+    outChallenge = res.data.challenge;
+    if (!outChallenge.challengeId.empty()) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (_outgoingRobotChallenges.size() >= 64) {
+            _outgoingRobotChallenges.erase(_outgoingRobotChallenges.begin());
+        }
+        _outgoingRobotChallenges[outChallenge.challengeId] = outChallenge.targetIsRobot;
+    }
+    logMsg(2, "Sent challenge " + outChallenge.challengeId + " to @" +
+           outChallenge.targetHandle + " (" + outChallenge.variantCode() + ")");
+    return true;
+}
+
+bool OctiBotRunner::cancelChallenge(const std::string &challengeId, std::string &errorOut) {
+    errorOut.clear();
+    if (challengeId.empty()) {
+        errorOut = "challenge_id is required";
+        return false;
+    }
+    auto res = _client.cancelChallenge(challengeId);
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _outgoingRobotChallenges.erase(challengeId);
+    }
+    if (!res.ok) {
+        errorOut = !res.errorMessage.empty() ? res.errorMessage : res.errorCode;
+        return false;
+    }
+    logMsg(2, "Cancelled challenge " + challengeId);
     return true;
 }
 
@@ -4479,6 +4529,311 @@ void OctiBotRunner::drainPendingSseActions() {
             }
             break;
         }
+        case PendingSseActionType::HANDLE_CHALLENGE_RECEIVED: {
+            handleIncomingChallengeOnWorker(act.challenge);
+            break;
+        }
+        case PendingSseActionType::HANDLE_CHALLENGE_ACCEPTED: {
+            handleChallengeAcceptedOnWorker(act.challenge);
+            break;
+        }
+        case PendingSseActionType::HANDLE_CHALLENGE_TERMINATED: {
+            if (!act.challenge.challengeId.empty()) {
+                {
+                    std::lock_guard<std::mutex> lock(_stateMutex);
+                    _outgoingRobotChallenges.erase(act.challenge.challengeId);
+                }
+                markChallengeIdHandled(act.challenge.challengeId);
+            }
+            logMsg(2, "Challenge " + act.challenge.challengeId + " " +
+                   act.challengeEventType +
+                   (act.challenge.rejectReason.empty()
+                        ? std::string("")
+                        : (" (" + act.challenge.rejectReason + ")")));
+            notifyEvent(act.challengeEventType.empty()
+                            ? std::string("CHALLENGE_TERMINATED")
+                            : act.challengeEventType);
+            break;
+        }
+        }
+    }
+}
+
+bool OctiBotRunner::hasHandledChallengeId(const std::string &key) const {
+    if (key.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return std::find(_handledChallengeIds.begin(), _handledChallengeIds.end(), key) !=
+           _handledChallengeIds.end();
+}
+
+void OctiBotRunner::markChallengeIdHandled(const std::string &key) {
+    if (key.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (std::find(_handledChallengeIds.begin(), _handledChallengeIds.end(), key) !=
+        _handledChallengeIds.end()) {
+        return;
+    }
+    _handledChallengeIds.push_back(key);
+    while (_handledChallengeIds.size() > kMaxHandledChallengeIds) {
+        _handledChallengeIds.pop_front();
+    }
+}
+
+void OctiBotRunner::observeChallengeRoomUnseated(const std::string &rawRoomId) {
+    const std::string roomId = normalizeHandleOrId(rawRoomId, '#');
+    if (roomId.empty()) {
+        return;
+    }
+    _client.observeTable(roomId);
+    auto gvRes = _client.fetchGameView(roomId);
+    invalidateCoalescedTablesCache();
+
+    bool roomChanged = false;
+    std::string departedRoom;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (!_currentRoomId.empty() && _currentRoomId != roomId) {
+            departedRoom = _currentRoomId;
+            _chatMutedRooms.erase(_currentRoomId);
+            roomChanged = true;
+        }
+        _lastSeatedOpponents.clear();
+        _chatMutedRooms.erase(roomId);
+        _observingChallengeRoomId = roomId;
+        _currentRoomId = roomId;
+        _currentSeat = 0;
+        _lastLoggedPlyCount = -1;
+        if (gvRes.ok) {
+            _activeGameView = gvRes.data;
+            _activeGameViewFetchedMs = nowMs();
+            _currentPhase = gvRes.data.phase;
+        } else {
+            _activeGameView = GameViewData();
+            _activeGameView.roomId = roomId;
+            _activeGameView.phase = "WAITING_FOR_PLAYERS";
+            _activeGameViewFetchedMs = 0;
+            _currentPhase = "WAITING_FOR_PLAYERS";
+        }
+    }
+    onRoomSwitched(roomChanged ? departedRoom : std::string(), roomId);
+    _client.stopGameEventStream();
+    if (!_client.isLobbyEventStreamActive()) {
+        _client.startLobbyEventStream(0,
+            [this](const SseEvent &ev) {
+                handleLobbySseEvent(ev.event, ev.dataJson);
+            });
+    }
+    _client.startGameEventStream(roomId, 0,
+        [this](const SseEvent &ev) {
+            handleGameSseEvent(ev.event, ev.dataJson);
+        });
+    logMsg(2, "Observing challenge table #" + roomId + " unseated (wait_for_human)");
+    notifyEvent("CHALLENGE_ACCEPTED");
+    wakeLoop(true, false);
+}
+
+void OctiBotRunner::handleIncomingChallengeOnWorker(const ChallengeInfo &ch) {
+    if (ch.challengeId.empty() || hasHandledChallengeId(ch.challengeId)) {
+        return;
+    }
+    if (!ch.status.empty() && ch.status != "PENDING") {
+        markChallengeIdHandled(ch.challengeId);
+        return;
+    }
+
+    auto rejectWith = [&](const std::string &reason) {
+        markChallengeIdHandled(ch.challengeId);
+        logMsg(2, "Rejecting challenge " + ch.challengeId + " from @" +
+               ch.challengerHandle + " (" + reason + ")");
+        _client.rejectChallenge(ch.challengeId, reason);
+        notifyEvent("CHALLENGE_REJECTED");
+    };
+
+    if (isLobbyOnly() || _policy.tableBehavior() == "lobby_only") {
+        rejectWith("lobby_only");
+        return;
+    }
+
+    std::string policyReason;
+    if (!_policy.isChallengeCompatible(
+            ch, _identity.ownerHandle, _identity.handle, policyReason)) {
+        rejectWith(policyReason.empty() ? std::string("policy_rejected") : policyReason);
+        return;
+    }
+
+    const OctiVariantSpec varSpec = OctiVariantSpec::fromCode(ch.variantCode());
+    std::string varReason;
+    if (!checkAgentSupportsVariant(varSpec, varReason)) {
+        rejectWith("variant_not_supported");
+        return;
+    }
+
+    std::string curRoom;
+    std::string curPhase;
+    bool curIsOfficial = false;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        curRoom = _currentRoomId;
+        curPhase = _currentPhase;
+        curIsOfficial = !_currentRoomId.empty() && isOfficialMatchRoom(_activeGameView);
+    }
+
+    if (!curRoom.empty() && (curPhase == "IN_PROGRESS" || curIsOfficial)) {
+        rejectWith("busy_in_game");
+        return;
+    }
+
+    std::string commitReason;
+    if (!canCommitToMatch(ch.challengeId, "challenge", commitReason)) {
+        rejectWith("busy_resources");
+        return;
+    }
+
+    if (!curRoom.empty()) {
+        bool transitionedToInProgress = false;
+        standUpFromWaitingRoomWithoutResign(curRoom, transitionedToInProgress);
+        if (transitionedToInProgress) {
+            rejectWith("busy_in_game");
+            return;
+        }
+    }
+
+    // Mark handled before calling accept so terminal 409 responses are never retried.
+    markChallengeIdHandled(ch.challengeId);
+    auto accRes = _client.acceptChallenge(ch.challengeId);
+    if (!accRes.ok) {
+        logMsg(2, "Accept challenge " + ch.challengeId + " failed (HTTP " +
+               std::to_string(accRes.httpStatus) + "): " + accRes.errorMessage);
+        return;
+    }
+
+    const std::string targetRoomId = normalizeHandleOrId(accRes.data.roomId, '#');
+    if (targetRoomId.empty()) {
+        return;
+    }
+
+    if (ch.challengerIsRobot) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _explicitAllowRobotsRoomId = targetRoomId;
+    }
+
+    std::string hs = _policy.hostSeat();
+    std::transform(hs.begin(), hs.end(), hs.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool waitForHuman =
+        !ch.challengerIsRobot &&
+        (hs == "wait_for_human" || hs == "0" || hs == "unseated");
+
+    if (waitForHuman) {
+        observeChallengeRoomUnseated(targetRoomId);
+    } else {
+        int joinedSeat = 0;
+        std::string joinErr;
+        if (!joinRoomByIdImpl(targetRoomId, 0, joinedSeat, joinErr, false, true, nullptr)) {
+            logMsg(2, "Failed to join accepted challenge room #" + targetRoomId + ": " + joinErr);
+            return;
+        }
+        notifyEvent("CHALLENGE_ACCEPTED");
+    }
+}
+
+void OctiBotRunner::handleChallengeAcceptedOnWorker(const ChallengeInfo &ch) {
+    const std::string dedupKey = ch.challengeId.empty()
+        ? ("acc_room:" + ch.roomId)
+        : ("acc:" + ch.challengeId);
+    if (hasHandledChallengeId(dedupKey)) {
+        return;
+    }
+    markChallengeIdHandled(dedupKey);
+
+    bool recordedTargetIsRobot = false;
+    if (!ch.challengeId.empty()) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        auto it = _outgoingRobotChallenges.find(ch.challengeId);
+        if (it != _outgoingRobotChallenges.end()) {
+            recordedTargetIsRobot = it->second;
+            _outgoingRobotChallenges.erase(it);
+        }
+    }
+
+    const std::string targetRoomId = normalizeHandleOrId(ch.roomId, '#');
+    if (targetRoomId.empty() || isLobbyOnly() || _policy.tableBehavior() == "lobby_only") {
+        return;
+    }
+
+    std::string curRoom;
+    std::string curPhase;
+    bool curIsOfficial = false;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        curRoom = _currentRoomId;
+        curPhase = _currentPhase;
+        curIsOfficial = !_currentRoomId.empty() && isOfficialMatchRoom(_activeGameView);
+    }
+    if (curRoom == targetRoomId) {
+        return;
+    }
+    if (!curRoom.empty()) {
+        if (curPhase == "IN_PROGRESS" || curIsOfficial) {
+            return;
+        }
+        bool transitionedToInProgress = false;
+        standUpFromWaitingRoomWithoutResign(curRoom, transitionedToInProgress);
+        if (transitionedToInProgress) {
+            return;
+        }
+    }
+
+    const bool isRobotTarget = ch.targetIsRobot || recordedTargetIsRobot;
+    if (isRobotTarget) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _explicitAllowRobotsRoomId = targetRoomId;
+    }
+
+    int joinedSeat = 0;
+    std::string joinErr;
+    if (!joinRoomByIdImpl(targetRoomId, 0, joinedSeat, joinErr, false, true, nullptr)) {
+        logMsg(2, "Failed to join accepted outgoing challenge room #" +
+               targetRoomId + ": " + joinErr);
+        return;
+    }
+    notifyEvent("CHALLENGE_ACCEPTED");
+}
+
+void OctiBotRunner::pollPendingChallengesFallback() {
+    if (!_running || _superseded) {
+        return;
+    }
+    const bool sseActive = _client.isLobbyEventStreamActive();
+    std::string curPhase;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        curPhase = _currentPhase;
+    }
+    if (sseActive && curPhase == "IN_PROGRESS") {
+        return;
+    }
+    const std::int64_t now = nowMs();
+    const std::int64_t intervalMs = sseActive ? 5000 : 1500;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (now - _lastChallengePollMs < intervalMs) {
+            return;
+        }
+        _lastChallengePollMs = now;
+    }
+    auto res = _client.listChallenges();
+    if (!res.ok) {
+        return;
+    }
+    for (const auto &ch : res.data.incoming) {
+        if (ch.status == "PENDING" && !ch.challengeId.empty() &&
+            !hasHandledChallengeId(ch.challengeId)) {
+            handleIncomingChallengeOnWorker(ch);
         }
     }
 }
@@ -4509,6 +4864,7 @@ void OctiBotRunner::loopStep() {
 
     pollRecentLobbyChat();
     drainPendingSseActions();
+    pollPendingChallengesFallback();
 
     if (_running && !_superseded && !_client.isLobbyEventStreamActive()) {
         std::int64_t nowCheck = nowMs();
@@ -4519,8 +4875,10 @@ void OctiBotRunner::loopStep() {
             if (nowCheck - _lastLobbyStreamRestartMs >= 2000) {
                 _lastLobbyStreamRestartMs = nowCheck;
                 shouldRestartLobby = true;
-                if (_lastProcessedLobbyChatSeq > 0) {
-                    resumeSeq = static_cast<std::uint64_t>(_lastProcessedLobbyChatSeq);
+                const std::int64_t maxSeq =
+                    std::max(_lastProcessedLobbyChatSeq, _lastProcessedLobbyEventSeq);
+                if (maxSeq > 0) {
+                    resumeSeq = static_cast<std::uint64_t>(maxSeq);
                 }
             }
         }
@@ -5186,6 +5544,9 @@ void OctiBotRunner::loopStep() {
                         if (_explicitAllowRobotsRoomId == roomId) {
                             _explicitAllowRobotsRoomId.clear();
                         }
+                        if (_observingChallengeRoomId == roomId) {
+                            _observingChallengeRoomId.clear();
+                        }
                         if (_currentRoomId != roomId) {
                             return;
                         }
@@ -5254,10 +5615,14 @@ void OctiBotRunner::loopStep() {
                          : (!_identity.ownerUuid.empty() &&
                             gvRes.data.hostUuid == _identity.ownerUuid));
 
+                const bool isObservingChallenge =
+                    (!_observingChallengeRoomId.empty() && _observingChallengeRoomId == roomId);
+
                 if (gvRes.data.phase == "WAITING_FOR_PLAYERS" &&
                     !isOfficialMatchRoom(gvRes.data) &&
                     foundSeat == 0 &&
-                    !isSelfHost) {
+                    !isSelfHost &&
+                    !isObservingChallenge) {
                     _chatMutedRooms.erase(roomId);
                     if (_explicitAllowRobotsRoomId == roomId) {
                         _explicitAllowRobotsRoomId.clear();
@@ -5672,6 +6037,9 @@ void OctiBotRunner::loopStep() {
                     {
                         std::lock_guard<std::mutex> lock(_stateMutex);
                         _currentSeat = joinRes.data.seat;
+                        if (_observingChallengeRoomId == roomId) {
+                            _observingChallengeRoomId.clear();
+                        }
                     }
                     wakeLoop(true, false);
                     logMsg(2, "Joined remaining seat " + std::to_string(joinRes.data.seat) +
@@ -6939,6 +7307,41 @@ void OctiBotRunner::handleLobbySseEvent(const std::string &eventType, const std:
             return;
         }
         wakeLoop(false, true);
+        return;
+    }
+
+    if (eventType == "CHALLENGE_RECEIVED" ||
+        eventType == "CHALLENGE_ACCEPTED" ||
+        eventType == "CHALLENGE_REJECTED" ||
+        eventType == "CHALLENGE_CANCELLED" ||
+        eventType == "CHALLENGE_EXPIRED") {
+        std::int64_t evSeq = 0;
+        try {
+            auto j = nlohmann::json::parse(data);
+            if (j.is_object() && j.contains("seq") && j["seq"].is_number_integer()) {
+                evSeq = j["seq"].get<std::int64_t>();
+            }
+        } catch (...) {
+        }
+        if (evSeq > 0) {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            if (evSeq <= _lastProcessedLobbyEventSeq) {
+                return;
+            }
+            _lastProcessedLobbyEventSeq = evSeq;
+        }
+
+        PendingSseAction act;
+        act.challenge = OctiNetworkClient::parseChallenge(data);
+        act.challengeEventType = eventType;
+        if (eventType == "CHALLENGE_RECEIVED") {
+            act.type = PendingSseActionType::HANDLE_CHALLENGE_RECEIVED;
+        } else if (eventType == "CHALLENGE_ACCEPTED") {
+            act.type = PendingSseActionType::HANDLE_CHALLENGE_ACCEPTED;
+        } else {
+            act.type = PendingSseActionType::HANDLE_CHALLENGE_TERMINATED;
+        }
+        enqueuePendingSseAction(std::move(act));
         return;
     }
 

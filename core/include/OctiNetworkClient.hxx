@@ -349,6 +349,8 @@ struct LobbyChatEntry {
     std::string robotUuid;
     std::string ownerUuid;
     std::string ownerHandle;
+    bool isSystem = false;
+    std::string announcementJson;
 };
 using LobbyChatMessage = LobbyChatEntry;
 
@@ -509,6 +511,91 @@ struct MatchmakingStatusData {
     int window = 0;
     int rating = 1200;
     std::string matchedRoomId;
+};
+
+struct ChallengeInfo {
+    std::string challengeId;
+    std::string status;
+    std::string challengerUuid;
+    std::string challengerHandle;
+    bool challengerIsRobot = false;
+    int challengerElo = 1200;
+    std::string challengerAvatarUrl;
+    std::string challengerOwnerUuid;
+    std::string challengerOwnerHandle;
+    std::string targetUuid;
+    std::string targetHandle;
+    bool targetIsRobot = false;
+    int targetElo = 1200;
+    std::string targetAvatarUrl;
+    std::string mode = "2P";
+    int bases = 3;
+    bool superProngs = false;
+    bool edgeless = false;
+    bool twoPrincipals = false;
+    std::string variant;
+    bool rated = true;
+    bool timeControlEnabled = false;
+    std::int64_t initialMs = 0;
+    std::int64_t incrementMs = 0;
+    std::int64_t disconnectGraceMs = 90000;
+    std::int64_t createdAtMs = 0;
+    std::int64_t expiresAtMs = 0;
+    std::int64_t expiresInMs = 0;
+    int secondsRemaining = 0;
+    std::string rejectReason;
+    std::string roomId;
+
+    std::string variantCode() const
+    {
+        if (!variant.empty() && isValidOctiVariantCode(variant)) {
+            return octiVariantCodeFromModeStr(
+                variant, bases, superProngs, edgeless, twoPrincipals);
+        }
+        return octiVariantCodeFromModeStr(
+            mode, bases, superProngs, edgeless, twoPrincipals);
+    }
+};
+
+struct CreateChallengeRequest {
+    std::string targetUuid;
+    std::string targetHandle;
+    std::string mode = "2P";
+    int bases = 3;
+    bool superProngs = false;
+    bool edgeless = false;
+    bool twoPrincipals = false;
+    std::string variant;
+    bool rated = true;
+    bool timeControlEnabled = false;
+    std::int64_t initialMs = 600000;
+    std::int64_t incrementMs = 5000;
+    std::int64_t disconnectGraceMs = 90000;
+
+    std::string variantCode() const
+    {
+        if (!variant.empty() && isValidOctiVariantCode(variant)) {
+            return octiVariantCodeFromModeStr(
+                variant, bases, superProngs, edgeless, twoPrincipals);
+        }
+        return octiVariantCodeFromModeStr(
+            mode, bases, superProngs, edgeless, twoPrincipals);
+    }
+};
+
+struct CreateChallengeResponse {
+    ChallengeInfo challenge;
+};
+
+struct AcceptChallengeResponse {
+    std::string challengeId;
+    std::string roomId;
+    ChallengeInfo challenge;
+};
+
+struct ListChallengesResponse {
+    std::vector<ChallengeInfo> incoming;
+    std::vector<ChallengeInfo> outgoing;
 };
 
 struct GameSeatInfo {
@@ -1275,7 +1362,13 @@ public:
         const std::string &sessionId = "",
         const std::string &reason = "app_close");
     static LobbyPlayerInfo parsePresenceSseEvent(const std::string &dataJson);
+    static LobbyChatEntry parseLobbyChatEntry(const std::string &dataJson);
+    static LobbyChatEntry parseLobbyChatSseEvent(const std::string &dataJson)
+    {
+        return parseLobbyChatEntry(dataJson);
+    }
     static TableSummaryInfo parseTableSummary(const std::string &dataJson);
+    static ChallengeInfo parseChallenge(const std::string &dataJson);
     static GameViewData parseGameView(const std::string &dataJson);
     static GameEventData parseGameEvent(const std::string &dataJson);
     ApiResult<std::int64_t> postLobbyChat(const std::string &text);
@@ -1305,6 +1398,18 @@ public:
         const MatchmakingRequest &req = MatchmakingRequest());
     ApiResult<bool> dequeueMatchmaking();
     ApiResult<MatchmakingStatusData> fetchMatchmakingStatus();
+
+    /* ---- Direct Player/Robot Challenges ---- */
+    ApiResult<CreateChallengeResponse> createChallenge(
+        const CreateChallengeRequest &req);
+    ApiResult<ListChallengesResponse> listChallenges();
+    ApiResult<AcceptChallengeResponse> acceptChallenge(
+        const std::string &challengeId);
+    ApiResult<bool> rejectChallenge(
+        const std::string &challengeId,
+        const std::string &reason = "");
+    ApiResult<bool> cancelChallenge(
+        const std::string &challengeId);
 
     /* ---- 23..30: Live Game, Chat & Moderation ---- */
     ApiResult<GameViewData> fetchGameView(const std::string &roomId);

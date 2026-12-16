@@ -11132,6 +11132,704 @@ TEST(OctiBotCapabilitiesAndContemptEnvelope3Test,
         tourHumanOnly.tournamentId, botActorId, dummyPart));
 }
 
+TEST_GROUP(OctiBotChallengeSdkTest) {
+    std::unique_ptr<TestServerEnv> env;
+
+    void setup() override
+    {
+        OctiBotRunner::clearCoalescedTablesCacheForTest();
+        env = std::make_unique<TestServerEnv>();
+    }
+
+    void teardown() override
+    {
+        env.reset();
+        OctiBotRunner::clearCoalescedTablesCacheForTest();
+    }
+};
+
+TEST(OctiBotChallengeSdkTest, PolicyAcceptChallengesAndEffectiveConfigMap)
+{
+    OctiBotConfigStore cfg;
+    cfg.set("robot_name", "pol_ch_bot");
+    cfg.set("accept_modes", "2P");
+    cfg.set("accept_bases", "3");
+    cfg.set("accept_time_control", "timed_only");
+    cfg.set("min_initial_time_sec", "60");
+    cfg.set("max_initial_time_sec", "600");
+    cfg.set("ban_list", "griefer");
+    cfg.set("opponent_filter", "humans_only");
+
+    OctiBotPolicyEngine pol(cfg);
+    CHECK_TRUE(pol.acceptChallenges());
+
+    ChallengeInfo ch;
+    ch.challengeId = "c-1";
+    ch.status = "PENDING";
+    ch.challengerHandle = "alice";
+    ch.challengerIsRobot = false;
+    ch.mode = "2P";
+    ch.bases = 3;
+    ch.variant = "2P_3B";
+    ch.timeControlEnabled = true;
+    ch.initialMs = 180000;
+    ch.incrementMs = 2000;
+
+    std::string reason;
+    CHECK_TRUE(pol.isChallengeCompatible(ch, "owner", "pol_ch_bot", reason));
+
+    // Banned sender
+    ChallengeInfo chBan = ch;
+    chBan.challengerHandle = "griefer";
+    CHECK_FALSE(pol.isChallengeCompatible(chBan, "owner", "pol_ch_bot", reason));
+    STRCMP_EQUAL("banned", reason.c_str());
+
+    // Robot challenger rejected under humans_only
+    ChallengeInfo chRob = ch;
+    chRob.challengerIsRobot = true;
+    CHECK_FALSE(pol.isChallengeCompatible(chRob, "owner", "pol_ch_bot", reason));
+    STRCMP_EQUAL("humans_only", reason.c_str());
+
+    // Disallowed mode
+    ChallengeInfo chOfk = ch;
+    chOfk.mode = "OFK";
+    chOfk.bases = 1;
+    chOfk.variant = "OFK";
+    CHECK_FALSE(pol.isChallengeCompatible(chOfk, "owner", "pol_ch_bot", reason));
+    STRCMP_EQUAL("mode_not_accepted", reason.c_str());
+
+    // Untimed rejected under timed_only
+    ChallengeInfo chUntimed = ch;
+    chUntimed.timeControlEnabled = false;
+    CHECK_FALSE(pol.isChallengeCompatible(chUntimed, "owner", "pol_ch_bot", reason));
+    STRCMP_EQUAL("timed_only", reason.c_str());
+
+    // accept_challenges = false
+    cfg.set("accept_challenges", "false");
+    pol.configure(cfg);
+    CHECK_FALSE(pol.acceptChallenges());
+    CHECK_FALSE(pol.isChallengeCompatible(ch, "owner", "pol_ch_bot", reason));
+    STRCMP_EQUAL("challenges_disabled", reason.c_str());
+
+    // Verify effective config map registration and isPolicyOnlyConfigKey
+    CHECK_TRUE(OctiBotRunner::isPolicyOnlyConfigKey("accept_challenges"));
+    OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    const auto eff = runner.buildEffectiveConfigMap();
+    CHECK_TRUE(eff.count("accept_challenges") == 1u);
+    STRCMP_EQUAL("false", eff.at("accept_challenges").c_str());
+}
+
+TEST(OctiBotChallengeSdkTest, HumanToRobotWaitForHumanObserveAndAutoSit)
+{
+    CHECK_TRUE(env != nullptr && env->port > 0);
+
+    auto owner = loginTestHuman(*env, "sub-ch-wfh-owner", "ch_wfh_owner");
+    auto alice = loginTestHuman(*env, "sub-ch-wfh-alice", "ch_wfh_alice");
+    auto rBot = env->store.createRobot(owner.profile.playerId, "ch_wfh_bot", "WFH Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rBot.status));
+
+    OctiNetworkClient aliceClient;
+    aliceClient.setEndpoint("127.0.0.1", env->port);
+    aliceClient.setSessionToken(alice.sessionToken);
+    CHECK_TRUE(aliceClient.sendPresenceHeartbeat("IN_LOBBY").ok);
+
+    OctiBotConfigStore cfg;
+    cfg.set("server_host", "127.0.0.1");
+    cfg.set("server_port", std::to_string(env->port));
+    cfg.set("robot_name", "ch_wfh_bot");
+    cfg.set("bot_token", rBot.rawToken);
+    cfg.set("table_behavior", "idle");
+    cfg.set("host_seat", "wait_for_human");
+    cfg.set("accept_challenges", "true");
+    cfg.set("time_budget_ms", "100");
+    cfg.set("max_search_depth", "2");
+    cfg.set("verbosity", "quiet");
+
+    OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+
+    CreateChallengeRequest req;
+    req.targetHandle = "ch_wfh_bot";
+    req.mode = "2P";
+    req.bases = 3;
+    const auto cr = aliceClient.createChallenge(req);
+    CHECK_TRUE_TEXT(cr.ok, cr.errorMessage.c_str());
+
+    // Wait for robot to accept and observe unseated (_currentSeat == 0)
+    std::string roomId;
+    bool observedUnseated = false;
+    for (int i = 0; i < 150; ++i) {
+        std::string cur = runner.currentRoomId();
+        if (!cur.empty() && runner.currentSeat() == 0 &&
+            runner.currentPhase() == "WAITING_FOR_PLAYERS") {
+            roomId = cur;
+            observedUnseated = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE_TEXT(observedUnseated, "Robot did not observe accepted challenge room unseated");
+
+    // Human chooses Seat 2; robot must auto-sit in Seat 1 and start the game
+    const auto jRes = aliceClient.joinTable(roomId, 2);
+    CHECK_TRUE_TEXT(jRes.ok, jRes.errorMessage.c_str());
+
+    bool robotAutoSat = false;
+    for (int i = 0; i < 150; ++i) {
+        if (runner.currentRoomId() == roomId &&
+            runner.currentSeat() == 1 &&
+            runner.currentPhase() == "IN_PROGRESS") {
+            robotAutoSat = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    runner.stop();
+    CHECK_TRUE_TEXT(robotAutoSat, "Robot did not auto-sit in remaining seat after human SEAT_JOINED");
+}
+
+TEST(OctiBotChallengeSdkTest, HumanToRobotImmediateSitWhenHostSeatConfigured)
+{
+    CHECK_TRUE(env != nullptr && env->port > 0);
+
+    auto owner = loginTestHuman(*env, "sub-ch-imm-owner", "ch_imm_owner");
+    auto bob = loginTestHuman(*env, "sub-ch-imm-bob", "ch_imm_bob");
+    auto rBot = env->store.createRobot(owner.profile.playerId, "ch_imm_bot", "Imm Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rBot.status));
+
+    OctiNetworkClient bobClient;
+    bobClient.setEndpoint("127.0.0.1", env->port);
+    bobClient.setSessionToken(bob.sessionToken);
+    CHECK_TRUE(bobClient.sendPresenceHeartbeat("IN_LOBBY").ok);
+
+    OctiBotConfigStore cfg;
+    cfg.set("server_host", "127.0.0.1");
+    cfg.set("server_port", std::to_string(env->port));
+    cfg.set("robot_name", "ch_imm_bot");
+    cfg.set("bot_token", rBot.rawToken);
+    cfg.set("table_behavior", "idle");
+    cfg.set("host_seat", "1");
+    cfg.set("accept_challenges", "true");
+    cfg.set("verbosity", "quiet");
+
+    OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+
+    CreateChallengeRequest req;
+    req.targetHandle = "ch_imm_bot";
+    req.mode = "2P";
+    req.bases = 3;
+    const auto cr = bobClient.createChallenge(req);
+    CHECK_TRUE_TEXT(cr.ok, cr.errorMessage.c_str());
+
+    bool satImmediately = false;
+    for (int i = 0; i < 150; ++i) {
+        if (!runner.currentRoomId().empty() && runner.currentSeat() > 0) {
+            satImmediately = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    runner.stop();
+    CHECK_TRUE_TEXT(satImmediately, "Robot did not immediately sit when host_seat != wait_for_human");
+}
+
+TEST(OctiBotChallengeSdkTest, RobotToRobotChallengeUnderHumansOnlyDoesNotAutoResign)
+{
+    CHECK_TRUE(env != nullptr && env->port > 0);
+
+    auto owner = loginTestHuman(*env, "sub-ch-r2r-owner", "ch_r2r_owner");
+    auto rBotA = env->store.createRobot(owner.profile.playerId, "ch_r2r_a", "Bot A");
+    auto rBotB = env->store.createRobot(owner.profile.playerId, "ch_r2r_b", "Bot B");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rBotA.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rBotB.status));
+
+    OctiBotConfigStore cfgA;
+    cfgA.set("server_host", "127.0.0.1");
+    cfgA.set("server_port", std::to_string(env->port));
+    cfgA.set("robot_name", "ch_r2r_a");
+    cfgA.set("bot_token", rBotA.rawToken);
+    cfgA.set("table_behavior", "idle");
+    cfgA.set("opponent_filter", "humans_only");
+    cfgA.set("host_seat", "1");
+    cfgA.set("time_budget_ms", "80");
+    cfgA.set("max_search_depth", "2");
+    cfgA.set("verbosity", "quiet");
+
+    OctiBotConfigStore cfgB = cfgA;
+    cfgB.set("robot_name", "ch_r2r_b");
+    cfgB.set("bot_token", rBotB.rawToken);
+    cfgB.set("opponent_filter", "any");
+
+    OctiBotRunner runnerA(std::make_unique<StockAlphaBetaAgent>(cfgA), cfgA);
+    OctiBotRunner runnerB(std::make_unique<StockAlphaBetaAgent>(cfgB), cfgB);
+    std::string errA, errB;
+    CHECK_TRUE_TEXT(runnerA.connectAndAuthenticate(errA), errA.c_str());
+    CHECK_TRUE_TEXT(runnerB.connectAndAuthenticate(errB), errB.c_str());
+    runnerA.start();
+    runnerB.start();
+
+    CreateChallengeRequest req;
+    req.targetHandle = "ch_r2r_b";
+    req.mode = "2P";
+    req.bases = 3;
+    ChallengeInfo sentCh;
+    std::string sendErr;
+    CHECK_TRUE_TEXT(runnerA.sendChallenge(req, sentCh, sendErr), sendErr.c_str());
+    CHECK_FALSE(sentCh.challengeId.empty());
+    CHECK_TRUE(sentCh.targetIsRobot);
+
+    bool bothInProgressAndMoved = false;
+    std::string matchRoom;
+    for (int i = 0; i < 200; ++i) {
+        std::string rA = runnerA.currentRoomId();
+        std::string rB = runnerB.currentRoomId();
+        if (!rA.empty() && rA == rB &&
+            runnerA.currentPhase() == "IN_PROGRESS" &&
+            runnerB.currentPhase() == "IN_PROGRESS" &&
+            runnerA.plyCount() >= 2) {
+            matchRoom = rA;
+            bothInProgressAndMoved = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    // Verify neither robot resigned due to opponent_filter=humans_only
+    if (!matchRoom.empty()) {
+        OctiNetworkClient viewer;
+        viewer.setEndpoint("127.0.0.1", env->port);
+        auto gv = viewer.fetchGameView(matchRoom);
+        CHECK_TRUE(gv.ok);
+        CHECK_TRUE(gv.data.termination != "RESIGNATION");
+    }
+
+    runnerA.stop();
+    runnerB.stop();
+    CHECK_TRUE_TEXT(bothInProgressAndMoved,
+                    "Robot-vs-robot challenge failed to reach IN_PROGRESS and play moves without auto-resign");
+}
+
+TEST(OctiBotChallengeSdkTest, WaitingRoomAutoVacateAndPolicyAutoRejects)
+{
+    CHECK_TRUE(env != nullptr && env->port > 0);
+
+    auto owner = loginTestHuman(*env, "sub-ch-vac-owner", "ch_vac_owner");
+    auto carol = loginTestHuman(*env, "sub-ch-vac-carol", "ch_vac_carol");
+    auto bannedUser = loginTestHuman(*env, "sub-ch-vac-banned", "ch_vac_banned");
+    auto rVac = env->store.createRobot(owner.profile.playerId, "ch_vac_bot", "Vac Bot");
+    auto rOff = env->store.createRobot(owner.profile.playerId, "ch_off_bot", "Off Bot");
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rVac.status));
+    CHECK_EQUAL(static_cast<int>(RobotStatus::OK), static_cast<int>(rOff.status));
+
+    OctiNetworkClient carolClient;
+    carolClient.setEndpoint("127.0.0.1", env->port);
+    carolClient.setSessionToken(carol.sessionToken);
+    CHECK_TRUE(carolClient.sendPresenceHeartbeat("IN_LOBBY").ok);
+
+    OctiNetworkClient bannedClient;
+    bannedClient.setEndpoint("127.0.0.1", env->port);
+    bannedClient.setSessionToken(bannedUser.sessionToken);
+    CHECK_TRUE(bannedClient.sendPresenceHeartbeat("IN_LOBBY").ok);
+
+    // 1. Robot hosting a WAITING_FOR_PLAYERS table auto-vacates on valid challenge,
+    //    and auto-rejects banned user.
+    OctiBotConfigStore cfgVac;
+    cfgVac.set("server_host", "127.0.0.1");
+    cfgVac.set("server_port", std::to_string(env->port));
+    cfgVac.set("robot_name", "ch_vac_bot");
+    cfgVac.set("bot_token", rVac.rawToken);
+    cfgVac.set("table_behavior", "host_only");
+    cfgVac.set("host_seat", "1");
+    cfgVac.set("ban_list", "ch_vac_banned");
+    cfgVac.set("verbosity", "quiet");
+
+    OctiBotRunner vacRunner(std::make_unique<StockAlphaBetaAgent>(cfgVac), cfgVac);
+    std::string err;
+    CHECK_TRUE_TEXT(vacRunner.connectAndAuthenticate(err), err.c_str());
+    vacRunner.start();
+
+    std::string hostedRoom;
+    for (int i = 0; i < 150; ++i) {
+        if (!vacRunner.currentRoomId().empty() &&
+            vacRunner.currentPhase() == "WAITING_FOR_PLAYERS") {
+            hostedRoom = vacRunner.currentRoomId();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_FALSE(hostedRoom.empty());
+
+    // Banned user challenges vacRunner -> rejected, vacRunner stays in hostedRoom
+    CreateChallengeRequest banReq;
+    banReq.targetHandle = "ch_vac_bot";
+    banReq.mode = "2P";
+    banReq.bases = 3;
+    const auto banCr = bannedClient.createChallenge(banReq);
+    CHECK_TRUE_TEXT(banCr.ok, banCr.errorMessage.c_str());
+    bool banRejected = false;
+    for (int i = 0; i < 150; ++i) {
+        const auto listed = bannedClient.listChallenges();
+        if (listed.ok && listed.data.outgoing.empty()) {
+            banRejected = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE_TEXT(banRejected, "Banned challenger was not auto-rejected");
+    STRCMP_EQUAL(hostedRoom.c_str(), vacRunner.currentRoomId().c_str());
+
+    // Carol challenges vacRunner -> vacRunner vacates hostedRoom and joins new challenge room
+    CreateChallengeRequest vacReq;
+    vacReq.targetHandle = "ch_vac_bot";
+    vacReq.mode = "2P";
+    vacReq.bases = 3;
+    const auto vacCr = carolClient.createChallenge(vacReq);
+    CHECK_TRUE_TEXT(vacCr.ok, vacCr.errorMessage.c_str());
+
+    bool vacatedAndJoinedNew = false;
+    for (int i = 0; i < 150; ++i) {
+        std::string cur = vacRunner.currentRoomId();
+        if (!cur.empty() && cur != hostedRoom && vacRunner.currentSeat() > 0) {
+            vacatedAndJoinedNew = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    vacRunner.stop();
+    CHECK_TRUE_TEXT(vacatedAndJoinedNew, "Robot did not vacate waiting room to accept challenge");
+
+    // 2. Robot with accept_challenges = false auto-rejects incoming challenge
+    OctiBotConfigStore cfgOff;
+    cfgOff.set("server_host", "127.0.0.1");
+    cfgOff.set("server_port", std::to_string(env->port));
+    cfgOff.set("robot_name", "ch_off_bot");
+    cfgOff.set("bot_token", rOff.rawToken);
+    cfgOff.set("table_behavior", "idle");
+    cfgOff.set("accept_challenges", "false");
+    cfgOff.set("verbosity", "quiet");
+
+    OctiBotRunner offRunner(std::make_unique<StockAlphaBetaAgent>(cfgOff), cfgOff);
+    CHECK_TRUE_TEXT(offRunner.connectAndAuthenticate(err), err.c_str());
+    offRunner.start();
+
+    CreateChallengeRequest offReq;
+    offReq.targetHandle = "ch_off_bot";
+    offReq.mode = "2P";
+    offReq.bases = 3;
+    const auto offCr = carolClient.createChallenge(offReq);
+    CHECK_TRUE_TEXT(offCr.ok, offCr.errorMessage.c_str());
+
+    bool offRejected = false;
+    for (int i = 0; i < 150; ++i) {
+        const auto listed = carolClient.listChallenges();
+        if (listed.ok && listed.data.outgoing.empty()) {
+            offRejected = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    offRunner.stop();
+    CHECK_TRUE_TEXT(offRejected, "Robot with accept_challenges=false did not auto-reject");
+}
+
+TEST(OctiBotChallengeSdkTest, MidFlightInProgressRejectLobbyOnlyUnsupportedVariantAndSseExpiry)
+{
+    using Json = nlohmann::json;
+    httplib::Server mockSrv;
+
+    std::mutex mu;
+    std::map<std::string, std::string> rejectedReasons;
+    std::atomic<int> acceptCalls{0};
+    std::atomic<int> resignCalls{0};
+    std::atomic<bool> sendEvents{false};
+    std::atomic<bool> sseClosed{false};
+
+    mockSrv.Post("/api/v1/robots/connect", [](const httplib::Request &, httplib::Response &res) {
+        res.set_content(Json{
+            {"lease_id", "0123456789abcdef0123456789abcdef"},
+            {"robot_uuid", "r-mock-1"},
+            {"handle", "mock_bot"},
+            {"owner_uuid", "u-owner-1"},
+            {"owner_handle", "owner_one"},
+            {"active_room_id", ""}
+        }.dump(), "application/json");
+    });
+    mockSrv.Post("/api/v1/robots/disconnect", [](const httplib::Request &, httplib::Response &res) {
+        res.set_content(Json{{"status", "disconnected"}}.dump(), "application/json");
+    });
+    mockSrv.Post("/api/v1/lobby/presence/heartbeat", [](const httplib::Request &, httplib::Response &res) {
+        res.set_content(Json{{"ok", true}, {"status", "IN_LOBBY"}}.dump(), "application/json");
+    });
+    mockSrv.Get("/api/v1/tables", [](const httplib::Request &, httplib::Response &res) {
+        res.set_content(Json{{"tables", Json::array()}}.dump(), "application/json");
+    });
+    mockSrv.Get("/api/v1/lobby/state", [](const httplib::Request &, httplib::Response &res) {
+        res.set_content(Json{
+            {"players", Json::array()},
+            {"tables", Json::array()},
+            {"recent_chat", Json::array()},
+            {"latest_seq", 1}
+        }.dump(), "application/json");
+    });
+    mockSrv.Get("/api/v1/challenges", [](const httplib::Request &, httplib::Response &res) {
+        res.set_content(Json{
+            {"ok", true},
+            {"incoming", Json::array()},
+            {"outgoing", Json::array()}
+        }.dump(), "application/json");
+    });
+    mockSrv.Post("/api/v1/tables", [](const httplib::Request &, httplib::Response &res) {
+        res.status = 201;
+        res.set_content(Json{{"room_id", "room-waiting-race"}, {"seat", 1}}.dump(), "application/json");
+    });
+    mockSrv.Get("/api/v1/games/room-waiting-race", [&](const httplib::Request &, httplib::Response &res) {
+        // Once challenge arrives, simulate a third player having just started the waiting room!
+        const std::string phase = sendEvents.load() ? "IN_PROGRESS" : "WAITING_FOR_PLAYERS";
+        res.set_content(Json{
+            {"room_id", "room-waiting-race"},
+            {"mode", "2P"},
+            {"bases", 3},
+            {"variant", "2P_3B"},
+            {"phase", phase},
+            {"turn_seat", 2},
+            {"ply_count", 0},
+            {"fen", "40/40/40/40/40/40/40/40/40 A"},
+            {"seats", Json::array({
+                {{"seat", 1}, {"handle", "mock_bot"}, {"robot_uuid", "r-mock-1"}, {"is_robot", true}, {"connected", true}},
+                {{"seat", 2}, {"handle", "third_player"}, {"player_uuid", "u-3"}, {"is_robot", false}, {"connected", true}}
+            })}
+        }.dump(), "application/json");
+    });
+    mockSrv.Post("/api/v1/games/room-waiting-race/resign", [&](const httplib::Request &, httplib::Response &res) {
+        ++resignCalls;
+        res.set_content(Json{{"ok", true}}.dump(), "application/json");
+    });
+    mockSrv.Post("/api/v1/tables/room-waiting-race/leave", [](const httplib::Request &, httplib::Response &res) {
+        res.set_content(Json{{"ok", true}}.dump(), "application/json");
+    });
+    mockSrv.Post("/api/v1/tables/room-waiting-race/join", [](const httplib::Request &, httplib::Response &res) {
+        res.set_content(Json{{"room_id", "room-waiting-race"}, {"seat", 1}, {"game_started", true}}.dump(), "application/json");
+    });
+    mockSrv.Get("/api/v1/games/room-waiting-race/events", [&](const httplib::Request &, httplib::Response &res) {
+        res.set_content("event: heartbeat\ndata: {}\n\n", "text/event-stream");
+    });
+    mockSrv.Post(R"(/api/v1/challenges/([^/]+)/reject)",
+                 [&](const httplib::Request &req, httplib::Response &res) {
+        const std::string id = req.matches[1];
+        Json body = Json::parse(req.body, nullptr, false);
+        std::string r = (body.is_object() && body.contains("reason") && body["reason"].is_string())
+            ? body["reason"].get<std::string>()
+            : "";
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            rejectedReasons[id] = r;
+        }
+        res.set_content(Json{{"ok", true}, {"challenge_id", id}}.dump(), "application/json");
+    });
+    mockSrv.Post(R"(/api/v1/challenges/([^/]+)/accept)",
+                 [&](const httplib::Request &, httplib::Response &res) {
+        ++acceptCalls;
+        res.status = 409;
+        res.set_content(Json{{"error", "CONFLICT"}, {"message", "expired"}}.dump(), "application/json");
+    });
+
+    std::atomic<int> sseMode{0}; // 0: race + unsupported + expired, 1: lobby_only
+    mockSrv.Get("/api/v1/lobby/events", [&](const httplib::Request &, httplib::Response &res) {
+        res.set_chunked_content_provider("text/event-stream",
+            [&](std::size_t, httplib::DataSink &sink) -> bool {
+                for (int w = 0; w < 1000 && !sendEvents.load() && !sseClosed.load(); ++w) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (sseClosed.load() || !sendEvents.load()) {
+                    sink.done();
+                    return false;
+                }
+                if (sseMode.load() == 0) {
+                    // 1. Unsupported variant (OFK on 2P_3B-only agent)
+                    const Json ev1 = {
+                        {"seq", 10}, {"type", "CHALLENGE_RECEIVED"}, {"challenge_id", "c-unsup"},
+                        {"challenge", {
+                            {"challenge_id", "c-unsup"}, {"status", "PENDING"},
+                            {"challenger_handle", "alice"}, {"challenger_is_robot", false},
+                            {"mode", "OFK"}, {"bases", 1}, {"variant", "OFK"}
+                        }}
+                    };
+                    // 2. Supported variant arriving right as waiting room turned IN_PROGRESS
+                    const Json ev2 = {
+                        {"seq", 11}, {"type", "CHALLENGE_RECEIVED"}, {"challenge_id", "c-race"},
+                        {"challenge", {
+                            {"challenge_id", "c-race"}, {"status", "PENDING"},
+                            {"challenger_handle", "bob"}, {"challenger_is_robot", false},
+                            {"mode", "2P"}, {"bases", 3}, {"variant", "2P_3B"}
+                        }}
+                    };
+                    // 3. CHALLENGE_EXPIRED event
+                    const Json ev3 = {
+                        {"seq", 12}, {"type", "CHALLENGE_EXPIRED"}, {"challenge_id", "c-exp"},
+                        {"challenge", {
+                            {"challenge_id", "c-exp"}, {"status", "EXPIRED"},
+                            {"challenger_handle", "eve"}, {"challenger_is_robot", false},
+                            {"mode", "2P"}, {"bases", 3}, {"variant", "2P_3B"}
+                        }}
+                    };
+                    const std::string payload =
+                        "id: 10\nevent: CHALLENGE_RECEIVED\ndata: " + ev1.dump() + "\n\n" +
+                        "id: 11\nevent: CHALLENGE_RECEIVED\ndata: " + ev2.dump() + "\n\n" +
+                        "id: 12\nevent: CHALLENGE_EXPIRED\ndata: " + ev3.dump() + "\n\n";
+                    sink.write(payload.data(), payload.size());
+                } else {
+                    const Json evL = {
+                        {"seq", 20}, {"type", "CHALLENGE_RECEIVED"}, {"challenge_id", "c-lobby"},
+                        {"challenge", {
+                            {"challenge_id", "c-lobby"}, {"status", "PENDING"},
+                            {"challenger_handle", "alice"}, {"challenger_is_robot", false},
+                            {"mode", "2P"}, {"bases", 3}, {"variant", "2P_3B"}
+                        }}
+                    };
+                    const std::string payload =
+                        "id: 20\nevent: CHALLENGE_RECEIVED\ndata: " + evL.dump() + "\n\n";
+                    sink.write(payload.data(), payload.size());
+                }
+                while (!sseClosed.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                }
+                sink.done();
+                return false;
+            });
+    });
+
+    const int mockPort = mockSrv.bind_to_any_port("127.0.0.1");
+    CHECK_TRUE(mockPort > 0);
+    std::thread mockThread([&mockSrv]() { mockSrv.listen_after_bind(); });
+    mockSrv.wait_until_ready();
+    struct MockServerGuard {
+        httplib::Server &srv;
+        std::thread &thr;
+        std::atomic<bool> &closed;
+        ~MockServerGuard() {
+            closed.store(true);
+            srv.stop();
+            if (thr.joinable()) {
+                thr.join();
+            }
+        }
+    } mockGuard{mockSrv, mockThread, sseClosed};
+
+    // Run 1: Selective agent (only 2P_3B), hosting waiting room that turns IN_PROGRESS mid-flight
+    {
+        OctiBotConfigStore cfg;
+        cfg.set("server_host", "127.0.0.1");
+        cfg.set("server_port", std::to_string(mockPort));
+        cfg.set("robot_name", "mock_bot");
+        cfg.set("bot_token", "octi_bot_0000000000000000000000000000000000000000000000000000000000000001");
+        cfg.set("table_behavior", "host_only");
+        cfg.set("host_seat", "1");
+        cfg.set("verbosity", "quiet");
+
+        auto selAgent = std::make_unique<SelectiveCapabilityProbeAgent>(
+            cfg, std::set<std::string>{"2P_3B"}, "mock/1.0");
+        OctiBotRunner runner(std::move(selAgent), cfg);
+        std::string err;
+        CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+        runner.start();
+
+        // Wait until runner hosts room-waiting-race and fetches WAITING_FOR_PLAYERS
+        for (int i = 0; i < 100; ++i) {
+            if (runner.currentRoomId() == "room-waiting-race" &&
+                runner.currentPhase() == "WAITING_FOR_PLAYERS") {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        STRCMP_EQUAL("room-waiting-race", runner.currentRoomId().c_str());
+
+        // Trigger SSE events (room-waiting-race now reports IN_PROGRESS!)
+        sendEvents.store(true);
+
+        bool gotBothRejects = false;
+        for (int i = 0; i < 150; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (rejectedReasons.count("c-unsup") > 0 && rejectedReasons.count("c-race") > 0) {
+                    gotBothRejects = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        sseClosed.store(true);
+        runner.stop();
+
+        std::string rejectedSummary;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto &kv : rejectedReasons) {
+                if (!rejectedSummary.empty()) {
+                    rejectedSummary += ",";
+                }
+                rejectedSummary += kv.first + "=" + kv.second;
+            }
+        }
+        CHECK_TRUE_TEXT(gotBothRejects,
+                        ("Runner did not reject unsupported variant and mid-flight IN_PROGRESS race; "
+                         "rejected={" + rejectedSummary + "}"
+                         " acceptCalls=" + std::to_string(acceptCalls.load()) +
+                         " phase=" + runner.currentPhase()).c_str());
+        CHECK_EQUAL(0, resignCalls.load());
+        CHECK_EQUAL(0, acceptCalls.load());
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            STRCMP_EQUAL("variant_not_supported", rejectedReasons["c-unsup"].c_str());
+            STRCMP_EQUAL("busy_in_game", rejectedReasons["c-race"].c_str());
+        }
+    }
+
+    // Run 2: lobby_only runner rejects incoming challenge with "lobby_only"
+    {
+        sseMode.store(1);
+        sseClosed.store(false);
+        sendEvents.store(true);
+
+        OctiBotConfigStore cfg;
+        cfg.set("server_host", "127.0.0.1");
+        cfg.set("server_port", std::to_string(mockPort));
+        cfg.set("robot_name", "mock_bot");
+        cfg.set("bot_token", "octi_bot_0000000000000000000000000000000000000000000000000000000000000002");
+        cfg.set("lobby_only", "true");
+        cfg.set("verbosity", "quiet");
+
+        OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+        std::string err;
+        CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+        runner.start();
+
+        bool gotLobbyReject = false;
+        for (int i = 0; i < 150; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (rejectedReasons.count("c-lobby") > 0) {
+                    gotLobbyReject = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        sseClosed.store(true);
+        runner.stop();
+
+        CHECK_TRUE_TEXT(gotLobbyReject, "lobby_only runner did not reject incoming challenge");
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            STRCMP_EQUAL("lobby_only", rejectedReasons["c-lobby"].c_str());
+        }
+    }
+}
+
 int main(int argc, char **argv) {
 #if !defined(_WIN32)
     ::signal(SIGPIPE, SIG_IGN);

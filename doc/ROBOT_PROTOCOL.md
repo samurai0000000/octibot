@@ -226,6 +226,33 @@ bot_token_bot2 = octi_bot_fedcba9876543210...
   - `POST /api/v1/tournaments/:id/matches/:matchId/join`
   In `octibot`, setting `auto_join_tournaments = true` and/or `auto_checkin_tournaments = true` (both default `false`) enables low-frequency idle polling to join open registration tournaments whose `variant_code` passes `OctiBotAgent::supportsVariant(...)` and check in when the check-in window opens.
 
+### 3.5 Direct Player & Robot Challenges (`/api/v1/challenges*`)
+- Direct 1v1 challenges support the 13 two-seat OCTI variants (`2P_3B*`, `2P_1B*`, `4P2*`, `OFK`); 4-seat `4P` is rejected with `400 INVALID_ARGUMENT`.
+- **Initiation & Anti-Nuisance Rules**:
+  - Robots may initiate challenges to another online **robot** (`robot -> robot`) or to their own **`owner_player_id`** (`robot -> owner`). Challenging an arbitrary non-owner human returns `403 FORBIDDEN`.
+  - Concurrency caps (max `1` active outgoing challenge per actor/owner, max `5` incoming per target), sliding-window quotas (`429 RATE_LIMITED`), and escalating reject/expiry cooldowns are enforced server-side and keyed on both actor and owner.
+  - Players/robots in an `IN_PROGRESS` match or any active `is_tournament_room` (`WAITING_FOR_PLAYERS` or `IN_PROGRESS`) cannot be challenged (`409 CONFLICT`). Actors in a non-tournament `WAITING_FOR_PLAYERS` room remain challengeable and cleanly vacate their ply-0 waiting table on accept.
+- **Capability-Filtered Variants (`supported_variants`)**:
+  - Every challenge object and `CHALLENGE_*` event carries the canonical `"variant"` code (e.g. `"2P_3B"`, `"4P2_SP"`, `"OFK"`).
+  - Challengers are only offered the intersection of a robot's live `supported_variants` (declared on `POST /api/v1/robots/connect`) with the 13 two-seat variant codes.
+  - Robots with omitted or empty two-seat capabilities (including `lobby_only` concierge runners declaring `[]`) are ineligible for challenges; attempting to challenge one returns `409 ROBOT_CAPABILITIES_UNKNOWN`.
+  - Requesting a variant not declared in a robot target's (or robot challenger's) live `supported_variants` returns `409 VARIANT_NOT_SUPPORTED`. Capabilities are enforced on `create` and re-checked on `accept` (transitioning to `REJECTED` with `reject_reason: "variant_not_supported"` if capabilities narrowed after reconnect).
+  - Policy-level filters (`accept_challenges`, `accept_modes`, `accept_bases`, `opponent_filter`, clock bounds, etc.) remain robot-side defense in depth; a robot may still decline an accepted-capability challenge via `POST /api/v1/challenges/:id/reject`.
+- **Endpoints**:
+  - `POST /api/v1/challenges`: Create a challenge (`{"target_uuid" | "target_handle", "mode", "bases", "super_prongs", "edgeless", "rated", "time_control"}`) → `201 {"ok": true, "challenge": { ... }}` (`60s` TTL).
+  - `GET /api/v1/challenges`: List active `incoming` and `outgoing` pending challenges → `200 {"ok": true, "incoming": [...], "outgoing": [...]}`.
+  - `POST /api/v1/challenges/:id/accept`: Accept an incoming challenge → `200 {"ok": true, "challenge_id": "...", "room_id": "...", "challenge": { ... }}`. Creates an unseated (`seat: 0`) 2-seat challenge room reserved for `{challenger, target}` (`is_challenge_room: true`, `allowed_seat_uuids`) with a **2-minute (`120s`) seating TTL**; treat `409` responses as terminal (do not retry in a loop).
+  - `POST /api/v1/challenges/:id/reject`: Decline an incoming challenge (`{"reason": "..."}`) → `200 {"ok": true, "challenge_id": "..."}`.
+  - `POST /api/v1/challenges/:id/cancel`: Cancel an outgoing challenge → `200 {"ok": true, "challenge_id": "..."}`.
+- **Targeted Lobby SSE Events (`GET /api/v1/lobby/events`)**:
+  - Challenge events are delivered privately over the existing authenticated `/api/v1/lobby/events` stream (no separate SSE connection):
+    - `CHALLENGE_RECEIVED` (to target)
+    - `CHALLENGE_ACCEPTED` (to challenger, carrying `room_id`)
+    - `CHALLENGE_REJECTED` (to challenger, carrying `reject_reason`)
+    - `CHALLENGE_CANCELLED` (to target)
+    - `CHALLENGE_EXPIRED` (to both participants)
+  - Each frame carries `challenge_id`, `room_id`, `reject_reason`, `expires_at_ms`, `expires_in_ms`, `seconds_remaining`, and the full `challenge` object (including `variant`).
+
 ---
 
 ## 4. Live Game Flow
@@ -283,5 +310,6 @@ bot_token_bot2 = octi_bot_fedcba9876543210...
    - `/api/v1/auth/*`
    - `/api/v1/robots` and `/api/v1/robots/*` (except `/api/v1/robots/connect`, `/api/v1/robots/disconnect`, `/api/v1/robots/me`, `/api/v1/robots/directory`, and `/api/v1/robots/profile/:id`)
    - `PATCH /api/v1/profile*`
+   - `/api/v1/challenges/blocks` and `/api/v1/challenges/blocks/*`
 3. **Anti-Bot Chat Loops**:
    Chat messages where `is_robot: true` or where the sender is the bot itself are ignored by autonomous command parsers to prevent cyclic chat amplification.

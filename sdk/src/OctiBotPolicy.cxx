@@ -154,6 +154,7 @@ bool OctiBotPolicyEngine::configure(const OctiBotConfigStore &config, std::strin
     _claimForfeitDelaySec = config.getInt("claim_forfeit_delay_sec", 10);
     _minMoveThinkMs = config.getInt("min_move_think_ms", 0);
 
+    _acceptChallenges = config.getBool("accept_challenges", true);
     _acceptTournamentMatches = config.getBool("accept_tournament_matches", true);
     _autoJoinTournaments = config.getBool("auto_join_tournaments", false);
     _autoCheckinTournaments = config.getBool("auto_checkin_tournaments", false);
@@ -332,6 +333,105 @@ bool OctiBotPolicyEngine::isTableCompatible(const TableSummaryInfo &table,
                 !caseInsensitiveEqual(seat.handle, ownerHandle)) {
                 return false;
             }
+        }
+    }
+
+    return true;
+}
+
+bool OctiBotPolicyEngine::isChallengeCompatible(const ChallengeInfo &challenge,
+                                                const std::string &ownerHandle,
+                                                const std::string &myHandle,
+                                                std::string &outRejectReason) const {
+    std::lock_guard<std::mutex> lock(_mutex);
+    outRejectReason.clear();
+
+    if (!_acceptChallenges) {
+        outRejectReason = "challenges_disabled";
+        return false;
+    }
+
+    if (!myHandle.empty() && caseInsensitiveEqual(challenge.challengerHandle, myHandle)) {
+        outRejectReason = "self_challenge";
+        return false;
+    }
+
+    if (!challenge.challengerHandle.empty()) {
+        if (_banList.count(toLower(challenge.challengerHandle)) > 0) {
+            outRejectReason = "banned";
+            return false;
+        }
+        if (_friendsOnly &&
+            _friendList.count(toLower(challenge.challengerHandle)) == 0 &&
+            !caseInsensitiveEqual(challenge.challengerHandle, ownerHandle)) {
+            outRejectReason = "friends_only";
+            return false;
+        }
+        if (_opponentFilter == "humans_only" && challenge.challengerIsRobot) {
+            outRejectReason = "humans_only";
+            return false;
+        }
+        if (_opponentFilter == "robots_only" && !challenge.challengerIsRobot &&
+            !caseInsensitiveEqual(challenge.challengerHandle, ownerHandle)) {
+            outRejectReason = "robots_only";
+            return false;
+        }
+        if (_opponentFilter == "owner_only" &&
+            !caseInsensitiveEqual(challenge.challengerHandle, ownerHandle)) {
+            outRejectReason = "owner_only";
+            return false;
+        }
+    }
+
+    const std::string effectiveMode =
+        (challenge.twoPrincipals &&
+         (challenge.mode == "4P" || challenge.mode == "4p" || challenge.mode == "4"))
+            ? std::string("4P2")
+            : challenge.mode;
+
+    if (!_acceptModes.empty() && _acceptModes.count(effectiveMode) == 0) {
+        outRejectReason = "mode_not_accepted";
+        return false;
+    }
+
+    if (_acceptBases != "any" && effectiveMode != "OFK" &&
+        effectiveMode != "4P" && effectiveMode != "4P2" &&
+        std::to_string(challenge.bases) != _acceptBases) {
+        outRejectReason = "bases_not_accepted";
+        return false;
+    }
+
+    if (_acceptSuperProngs != "any") {
+        bool wantSuper = (_acceptSuperProngs == "true" || _acceptSuperProngs == "1" || _acceptSuperProngs == "yes");
+        if (challenge.superProngs != wantSuper) {
+            outRejectReason = "super_prongs_not_accepted";
+            return false;
+        }
+    }
+
+    if (_acceptEdgeless != "any") {
+        bool wantEdgeless = (_acceptEdgeless == "true" || _acceptEdgeless == "1" || _acceptEdgeless == "yes");
+        if (challenge.edgeless != wantEdgeless) {
+            outRejectReason = "edgeless_not_accepted";
+            return false;
+        }
+    }
+
+    if (_acceptTimeControl == "timed_only" && !challenge.timeControlEnabled) {
+        outRejectReason = "timed_only";
+        return false;
+    }
+    if (_acceptTimeControl == "untimed_only" && challenge.timeControlEnabled) {
+        outRejectReason = "untimed_only";
+        return false;
+    }
+    if (challenge.timeControlEnabled) {
+        int initialSec = static_cast<int>(challenge.initialMs / 1000);
+        int incSec = static_cast<int>(challenge.incrementMs / 1000);
+        if (initialSec < _minInitialTimeSec || initialSec > _maxInitialTimeSec ||
+            incSec < _minIncrementSec) {
+            outRejectReason = "time_control_not_accepted";
+            return false;
         }
     }
 

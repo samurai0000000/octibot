@@ -870,6 +870,86 @@ TableSummaryInfo parseTableSummaryJson(const Json &j)
     return t;
 }
 
+ChallengeInfo parseChallengeJson(const Json &raw)
+{
+    ChallengeInfo c;
+    if (!raw.is_object()) {
+        return c;
+    }
+    const Json &j =
+        (raw.contains("challenge") && raw["challenge"].is_object())
+            ? raw["challenge"]
+            : raw;
+    const Json *cfg =
+        (j.contains("config") && j["config"].is_object()) ? &j["config"] : nullptr;
+
+    c.challengeId = j.value("challenge_id", raw.value("challenge_id", std::string("")));
+    c.status = j.value("status", raw.value("status", std::string("")));
+    c.challengerUuid = j.value("challenger_uuid", std::string(""));
+    c.challengerHandle = j.value("challenger_handle", std::string(""));
+    c.challengerIsRobot = j.value("challenger_is_robot", false);
+    c.challengerElo = j.value("challenger_elo", 1200);
+    c.challengerAvatarUrl = j.value("challenger_avatar_url", std::string(""));
+    c.challengerOwnerUuid = j.value("challenger_owner_uuid", std::string(""));
+    c.challengerOwnerHandle = j.value("challenger_owner_handle", std::string(""));
+    c.targetUuid = j.value("target_uuid", std::string(""));
+    c.targetHandle = j.value("target_handle", std::string(""));
+    c.targetIsRobot = j.value("target_is_robot", false);
+    c.targetElo = j.value("target_elo", 1200);
+    c.targetAvatarUrl = j.value("target_avatar_url", std::string(""));
+
+    if (j.contains("mode") && j["mode"].is_string()) {
+        c.mode = j["mode"].get<std::string>();
+    } else if (cfg != nullptr && cfg->contains("mode") && (*cfg)["mode"].is_string()) {
+        c.mode = (*cfg)["mode"].get<std::string>();
+    } else {
+        c.mode = "2P";
+    }
+    c.bases = j.value("bases", (cfg != nullptr) ? cfg->value("bases", 3) : 3);
+    c.superProngs = j.value("super_prongs",
+                            (cfg != nullptr) ? cfg->value("super_prongs", false) : false);
+    c.edgeless = j.value("edgeless",
+                         (cfg != nullptr) ? cfg->value("edgeless", false) : false);
+    c.variant = j.value("variant",
+                        (cfg != nullptr) ? cfg->value("variant", std::string("")) : std::string(""));
+    c.twoPrincipals = parseTwoPrincipalsFromJson(j, cfg, c.mode, c.variant);
+    if (c.variant.empty() || !isValidOctiVariantCode(c.variant)) {
+        c.variant = octiVariantCodeFromModeStr(
+            c.mode, c.bases, c.superProngs, c.edgeless, c.twoPrincipals);
+    } else {
+        c.variant = octiVariantCodeFromModeStr(
+            c.variant, c.bases, c.superProngs, c.edgeless, c.twoPrincipals);
+    }
+    c.rated = j.value("rated", (cfg != nullptr) ? cfg->value("rated", true) : true);
+
+    const Json *tc = nullptr;
+    if (j.contains("time_control") && j["time_control"].is_object()) {
+        tc = &j["time_control"];
+    } else if (cfg != nullptr && cfg->contains("time_control") &&
+               (*cfg)["time_control"].is_object()) {
+        tc = &(*cfg)["time_control"];
+    }
+    if (tc != nullptr) {
+        c.timeControlEnabled = tc->value("enabled", false);
+        c.initialMs = tc->value("initial_ms", static_cast<std::int64_t>(0));
+        c.incrementMs = tc->value("increment_ms", static_cast<std::int64_t>(0));
+        c.disconnectGraceMs =
+            tc->value("disconnect_grace_ms", static_cast<std::int64_t>(90000));
+    }
+
+    c.createdAtMs = j.value("created_at_ms", static_cast<std::int64_t>(0));
+    c.expiresAtMs = j.value("expires_at_ms",
+                            raw.value("expires_at_ms", static_cast<std::int64_t>(0)));
+    c.expiresInMs = j.value("expires_in_ms",
+                            raw.value("expires_in_ms", static_cast<std::int64_t>(0)));
+    c.secondsRemaining = j.value("seconds_remaining",
+                                 raw.value("seconds_remaining", 0));
+    c.rejectReason = j.value("reject_reason",
+                             raw.value("reject_reason", std::string("")));
+    c.roomId = j.value("room_id", raw.value("room_id", std::string("")));
+    return c;
+}
+
 GameViewData parseGameViewJson(const Json &j)
 {
     GameViewData v;
@@ -4130,22 +4210,8 @@ ApiResult<LobbyStateData> OctiNetworkClient::fetchLobbyState()
             if (!ch[i].is_object()) {
                 continue;
             }
-            LobbyChatEntry c;
-            c.seq = ch[i].value("seq", static_cast<std::int64_t>(0));
-            std::int64_t createdMs =
-                ch[i].value("created_at_ms", static_cast<std::int64_t>(0));
-            std::int64_t rawAtMs =
-                ch[i].value("at_ms", static_cast<std::int64_t>(0));
-            c.createdAtMs = createdMs > 0 ? createdMs : rawAtMs;
-            c.atMs = c.createdAtMs;
-            c.playerUuid = ch[i].value("player_uuid", "");
-            c.handle = ch[i].value("handle", "");
-            c.text = ch[i].value("text", "");
-            c.isRobot = ch[i].value("is_robot", false);
-            c.robotUuid = ch[i].value("robot_uuid", "");
-            c.ownerUuid = ch[i].value("owner_uuid", "");
-            c.ownerHandle = ch[i].value("owner_handle", "");
-            res.data.recentChat.push_back(c);
+            res.data.recentChat.push_back(
+                OctiNetworkClient::parseLobbyChatEntry(ch[i].dump()));
         }
     }
     res.data.latestSeq =
@@ -4268,6 +4334,49 @@ LobbyPlayerInfo OctiNetworkClient::parsePresenceSseEvent(
     return parseLobbyPlayerInfoJson(j);
 }
 
+LobbyChatEntry OctiNetworkClient::parseLobbyChatEntry(
+    const std::string &dataJson)
+{
+    LobbyChatEntry c;
+    if (dataJson.empty()) {
+        return c;
+    }
+    Json j = Json::parse(dataJson, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        return c;
+    }
+    c.seq = jsonInt64Field(j, "seq", 0);
+    const std::int64_t createdMs = jsonInt64Field(j, "created_at_ms", 0);
+    const std::int64_t rawAtMs = jsonInt64Field(j, "at_ms", 0);
+    c.createdAtMs = (createdMs > 0) ? createdMs : rawAtMs;
+    c.atMs = c.createdAtMs;
+    c.playerUuid = jsonStringField(j, "player_uuid", "");
+    c.handle = jsonStringField(j, "handle", "");
+    c.text = jsonStringField(j, "text", "");
+    c.isRobot = jsonBoolField(j, "is_robot", false);
+    c.robotUuid = jsonStringField(j, "robot_uuid", "");
+    c.ownerUuid = jsonStringField(j, "owner_uuid", "");
+    c.ownerHandle = jsonStringField(j, "owner_handle", "");
+    c.isSystem = jsonBoolField(j, "is_system", false);
+    if (c.isSystem && c.handle.empty()) {
+        c.handle = "system";
+    }
+    if (j.contains("announcement")) {
+        if (j["announcement"].is_object()) {
+            c.announcementJson = j["announcement"].dump();
+        } else if (j["announcement"].is_string()) {
+            const std::string rawAnn = j["announcement"].get<std::string>();
+            if (!rawAnn.empty()) {
+                Json parsedAnn = Json::parse(rawAnn, nullptr, false);
+                if (!parsedAnn.is_discarded() && parsedAnn.is_object()) {
+                    c.announcementJson = parsedAnn.dump();
+                }
+            }
+        }
+    }
+    return c;
+}
+
 TableSummaryInfo OctiNetworkClient::parseTableSummary(
     const std::string &dataJson)
 {
@@ -4279,6 +4388,19 @@ TableSummaryInfo OctiNetworkClient::parseTableSummary(
         return TableSummaryInfo();
     }
     return parseTableSummaryJson(j);
+}
+
+ChallengeInfo OctiNetworkClient::parseChallenge(
+    const std::string &dataJson)
+{
+    if (dataJson.empty()) {
+        return ChallengeInfo();
+    }
+    Json j = Json::parse(dataJson, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        return ChallengeInfo();
+    }
+    return parseChallengeJson(j);
 }
 
 GameViewData OctiNetworkClient::parseGameView(
@@ -4682,6 +4804,183 @@ ApiResult<MatchmakingStatusData> OctiNetworkClient::fetchMatchmakingStatus()
     res.data.window = raw.json.value("window", 0);
     res.data.rating = raw.json.value("rating", 1200);
     res.data.matchedRoomId = raw.json.value("matched_room_id", "");
+    return res;
+}
+
+/* ---- Direct Player/Robot Challenges ---- */
+
+ApiResult<CreateChallengeResponse> OctiNetworkClient::createChallenge(
+    const CreateChallengeRequest &req)
+{
+    ApiResult<CreateChallengeResponse> res;
+    Json body = Json::object();
+    if (!req.targetUuid.empty()) {
+        body["target_uuid"] = req.targetUuid;
+    }
+    if (!req.targetHandle.empty()) {
+        body["target_handle"] = req.targetHandle;
+    }
+
+    std::string mode = req.mode;
+    int bases = req.bases;
+    bool sp = req.superProngs;
+    bool ed = req.edgeless;
+    bool tp = req.twoPrincipals;
+    {
+        const std::string um = toUpperAscii(mode);
+        if (um == "4P2") {
+            tp = true;
+            mode = "4P2";
+            bases = 3;
+        } else if ((um == "4P" || um == "4") && tp) {
+            mode = "4P2";
+            bases = 3;
+        } else if (um != "4P" && um != "4" && um != "4P2") {
+            tp = false;
+        }
+    }
+    if (!req.variant.empty()) {
+        OctiGameMode vm = GAME_MODE_2;
+        int vb = 3;
+        bool vsp = false;
+        bool ved = false;
+        bool vtp = false;
+        if (parseOctiVariantCode(req.variant, vm, vb, vsp, ved, vtp)) {
+            tp = (vm == GAME_MODE_4) && (vtp || req.twoPrincipals);
+            mode = (vm == GAME_MODE_OFK) ? "OFK"
+                 : (vm == GAME_MODE_4)   ? (tp ? "4P2" : "4P")
+                                         : "2P";
+            bases = vb;
+            sp = vsp;
+            ed = ved;
+            body["variant"] = octiVariantCode(vm, vb, vsp, ved, tp);
+        } else {
+            body["variant"] = req.variant;
+        }
+    }
+    body["mode"] = mode;
+    if (tp) {
+        body["principals"] = 2;
+    }
+    body["bases"] = bases;
+    body["super_prongs"] = sp;
+    body["edgeless"] = ed;
+    body["rated"] = req.rated;
+    if (req.timeControlEnabled && req.initialMs > 0) {
+        Json tc;
+        tc["enabled"] = true;
+        tc["initial_ms"] = req.initialMs;
+        tc["increment_ms"] = req.incrementMs;
+        tc["disconnect_grace_ms"] = req.disconnectGraceMs;
+        body["time_control"] = tc;
+    } else {
+        body["time_control"] = "untimed";
+    }
+
+    Impl::RawResponse raw = _impl->doPost("/api/v1/challenges", body);
+    if (!raw.transportOk || (raw.status != 201 && raw.status != 200) ||
+        !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data.challenge = parseChallengeJson(raw.json);
+    return res;
+}
+
+ApiResult<ListChallengesResponse> OctiNetworkClient::listChallenges()
+{
+    ApiResult<ListChallengesResponse> res;
+    Impl::RawResponse raw = _impl->doGet("/api/v1/challenges");
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    if (raw.json.contains("incoming") && raw.json["incoming"].is_array()) {
+        const Json &inc = raw.json["incoming"];
+        for (std::size_t i = 0; i < inc.size(); ++i) {
+            if (inc[i].is_object()) {
+                res.data.incoming.push_back(parseChallengeJson(inc[i]));
+            }
+        }
+    }
+    if (raw.json.contains("outgoing") && raw.json["outgoing"].is_array()) {
+        const Json &out = raw.json["outgoing"];
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            if (out[i].is_object()) {
+                res.data.outgoing.push_back(parseChallengeJson(out[i]));
+            }
+        }
+    }
+    return res;
+}
+
+ApiResult<AcceptChallengeResponse> OctiNetworkClient::acceptChallenge(
+    const std::string &challengeId)
+{
+    ApiResult<AcceptChallengeResponse> res;
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/challenges/" + urlEncode(challengeId) + "/accept",
+        Json::object());
+    if (!raw.transportOk || raw.status != 200 || !raw.json.is_object()) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data.challengeId = raw.json.value("challenge_id", challengeId);
+    res.data.roomId = raw.json.value("room_id", std::string(""));
+    if (raw.json.contains("challenge") && raw.json["challenge"].is_object()) {
+        res.data.challenge = parseChallengeJson(raw.json["challenge"]);
+    }
+    if (res.data.challenge.challengeId.empty()) {
+        res.data.challenge.challengeId = res.data.challengeId;
+    }
+    if (res.data.challenge.roomId.empty()) {
+        res.data.challenge.roomId = res.data.roomId;
+    }
+    return res;
+}
+
+ApiResult<bool> OctiNetworkClient::rejectChallenge(
+    const std::string &challengeId,
+    const std::string &reason)
+{
+    ApiResult<bool> res;
+    Json body = Json::object();
+    if (!reason.empty()) {
+        body["reason"] = reason;
+    }
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/challenges/" + urlEncode(challengeId) + "/reject",
+        body);
+    if (!raw.transportOk || raw.status != 200) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data = true;
+    return res;
+}
+
+ApiResult<bool> OctiNetworkClient::cancelChallenge(
+    const std::string &challengeId)
+{
+    ApiResult<bool> res;
+    Impl::RawResponse raw = _impl->doPost(
+        "/api/v1/challenges/" + urlEncode(challengeId) + "/cancel",
+        Json::object());
+    if (!raw.transportOk || raw.status != 200) {
+        Impl::populateError(raw, res);
+        return res;
+    }
+    res.ok = true;
+    res.httpStatus = raw.status;
+    res.data = true;
     return res;
 }
 

@@ -17219,6 +17219,300 @@ TEST(OctiFourPlayerTwoPrincipalModeTest, Rulebook17VariantsAnd18LaddersAcrossAll
     }
 }
 
+TEST(OctiCore_NetworkClient, ChallengeApiAndVariantParsing)
+{
+    using Json = nlohmann::json;
+    httplib::Server srv;
+
+    std::string lastCreateBody;
+    std::string lastRejectBody;
+    int acceptCalls = 0;
+    int cancelCalls = 0;
+
+    srv.Post("/api/v1/challenges", [&](const httplib::Request &req, httplib::Response &res) {
+        lastCreateBody = req.body;
+        Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_object() && body.value("target_handle", "") == "unsupported_bot") {
+            res.status = 409;
+            res.set_content(Json{
+                {"error", "VARIANT_NOT_SUPPORTED"},
+                {"message", "this robot does not support the requested variant"}
+            }.dump(), "application/json");
+            return;
+        }
+        if (body.is_object() && body.value("target_handle", "") == "lobby_bot") {
+            res.status = 409;
+            res.set_content(Json{
+                {"error", "ROBOT_CAPABILITIES_UNKNOWN"},
+                {"message", "this robot has not declared any playable 2-seat variants"}
+            }.dump(), "application/json");
+            return;
+        }
+        res.status = 201;
+        Json ch = {
+            {"challenge_id", "c-20261216-0001"},
+            {"status", "PENDING"},
+            {"challenger_uuid", "u-alice"},
+            {"challenger_handle", "alice"},
+            {"challenger_is_robot", false},
+            {"challenger_elo", 1480},
+            {"challenger_avatar_url", "/avatars/alice.png"},
+            {"target_uuid", "r-stock"},
+            {"target_handle", "stock"},
+            {"target_is_robot", true},
+            {"target_elo", 1620},
+            {"target_avatar_url", "/avatars/stock.png"},
+            {"mode", "4P2"},
+            {"bases", 3},
+            {"super_prongs", true},
+            {"edgeless", false},
+            {"two_principals", true},
+            {"variant", "4P2_SP"},
+            {"rated", true},
+            {"time_control", {
+                {"enabled", true},
+                {"initial_ms", 300000},
+                {"increment_ms", 5000},
+                {"disconnect_grace_ms", 90000}
+            }},
+            {"created_at_ms", 1700000000000LL},
+            {"expires_at_ms", 1700000060000LL},
+            {"expires_in_ms", 59500LL},
+            {"seconds_remaining", 60},
+            {"reject_reason", ""},
+            {"room_id", ""}
+        };
+        res.set_content(Json{{"ok", true}, {"challenge", ch}}.dump(), "application/json");
+    });
+
+    srv.Get("/api/v1/challenges", [](const httplib::Request &, httplib::Response &res) {
+        Json payload = {
+            {"ok", true},
+            {"incoming", Json::array({
+                {
+                    {"challenge_id", "c-20261216-0002"},
+                    {"status", "PENDING"},
+                    {"challenger_uuid", "r-other"},
+                    {"challenger_handle", "other_bot"},
+                    {"challenger_is_robot", true},
+                    {"challenger_elo", 1510},
+                    {"challenger_owner_uuid", "u-owner"},
+                    {"challenger_owner_handle", "owner_dev"},
+                    {"target_uuid", "r-stock"},
+                    {"target_handle", "stock"},
+                    {"target_is_robot", true},
+                    {"target_elo", 1620},
+                    {"mode", "OFK"},
+                    {"bases", 1},
+                    {"super_prongs", false},
+                    {"edgeless", false},
+                    {"two_principals", false},
+                    {"variant", "OFK"},
+                    {"rated", false},
+                    {"time_control", {{"enabled", false}, {"initial_ms", 0}, {"increment_ms", 0}}},
+                    {"created_at_ms", 1700000010000LL},
+                    {"expires_at_ms", 1700000070000LL},
+                    {"expires_in_ms", 45000LL},
+                    {"seconds_remaining", 45},
+                    {"reject_reason", ""},
+                    {"room_id", ""}
+                }
+            })},
+            {"outgoing", Json::array({
+                {
+                    {"challenge_id", "c-20261216-0001"},
+                    {"status", "PENDING"},
+                    {"challenger_uuid", "u-alice"},
+                    {"challenger_handle", "alice"},
+                    {"challenger_is_robot", false},
+                    {"target_uuid", "r-stock"},
+                    {"target_handle", "stock"},
+                    {"target_is_robot", true},
+                    {"mode", "2P"},
+                    {"bases", 1},
+                    {"super_prongs", false},
+                    {"edgeless", true},
+                    {"two_principals", false},
+                    {"variant", "2P_1B_ED"},
+                    {"rated", true},
+                    {"seconds_remaining", 52}
+                }
+            })}
+        };
+        res.set_content(payload.dump(), "application/json");
+    });
+
+    srv.Post("/api/v1/challenges/c-20261216-0002/accept",
+             [&](const httplib::Request &, httplib::Response &res) {
+        ++acceptCalls;
+        if (acceptCalls > 1) {
+            res.status = 409;
+            res.set_content(Json{
+                {"error", "CONFLICT"},
+                {"message", "challenge already handled"}
+            }.dump(), "application/json");
+            return;
+        }
+        res.status = 200;
+        res.set_content(Json{
+            {"ok", true},
+            {"challenge_id", "c-20261216-0002"},
+            {"room_id", "g-20261216-0099"},
+            {"challenge", {
+                {"challenge_id", "c-20261216-0002"},
+                {"status", "ACCEPTED"},
+                {"variant", "OFK"},
+                {"mode", "OFK"},
+                {"bases", 1},
+                {"room_id", "g-20261216-0099"}
+            }}
+        }.dump(), "application/json");
+    });
+
+    srv.Post("/api/v1/challenges/c-20261216-0003/reject",
+             [&](const httplib::Request &req, httplib::Response &res) {
+        lastRejectBody = req.body;
+        res.status = 200;
+        res.set_content(Json{
+            {"ok", true},
+            {"challenge_id", "c-20261216-0003"}
+        }.dump(), "application/json");
+    });
+
+    srv.Post("/api/v1/challenges/c-20261216-0001/cancel",
+             [&](const httplib::Request &, httplib::Response &res) {
+        ++cancelCalls;
+        res.status = 200;
+        res.set_content(Json{
+            {"ok", true},
+            {"challenge_id", "c-20261216-0001"}
+        }.dump(), "application/json");
+    });
+
+    const int port = srv.bind_to_any_port("127.0.0.1");
+    CHECK_TRUE(port > 0);
+    std::thread srvThread([&srv]() { srv.listen_after_bind(); });
+    srv.wait_until_ready();
+
+    auto client = octi::OctiNetworkClient::createForLoopbackTest(port);
+
+    octi::CreateChallengeRequest req;
+    req.targetHandle = "stock";
+    req.mode = "4P2";
+    req.bases = 3;
+    req.superProngs = true;
+    req.edgeless = false;
+    req.rated = true;
+    req.timeControlEnabled = true;
+    req.initialMs = 300000;
+    req.incrementMs = 5000;
+    const auto cr = client->createChallenge(req);
+    CHECK_TRUE(cr.ok);
+    CHECK_EQUAL(201, cr.httpStatus);
+    STRCMP_EQUAL("c-20261216-0001", cr.data.challenge.challengeId.c_str());
+    STRCMP_EQUAL("PENDING", cr.data.challenge.status.c_str());
+    STRCMP_EQUAL("alice", cr.data.challenge.challengerHandle.c_str());
+    STRCMP_EQUAL("stock", cr.data.challenge.targetHandle.c_str());
+    CHECK_TRUE(cr.data.challenge.targetIsRobot);
+    STRCMP_EQUAL("4P2_SP", cr.data.challenge.variant.c_str());
+    STRCMP_EQUAL("4P2_SP", cr.data.challenge.variantCode().c_str());
+    CHECK_TRUE(cr.data.challenge.twoPrincipals);
+    CHECK_TRUE(cr.data.challenge.timeControlEnabled);
+    CHECK_EQUAL(300000, cr.data.challenge.initialMs);
+    CHECK_EQUAL(5000, cr.data.challenge.incrementMs);
+    CHECK_EQUAL(60, cr.data.challenge.secondsRemaining);
+
+    const Json sentReq = Json::parse(lastCreateBody);
+    STRCMP_EQUAL("stock", sentReq["target_handle"].get<std::string>().c_str());
+    STRCMP_EQUAL("4P2", sentReq["mode"].get<std::string>().c_str());
+    CHECK_EQUAL(2, sentReq["principals"].get<int>());
+    CHECK_TRUE(sentReq["time_control"].is_object());
+    CHECK_EQUAL(300000, sentReq["time_control"]["initial_ms"].get<int>());
+
+    // Capability error codes
+    octi::CreateChallengeRequest badVarReq;
+    badVarReq.targetHandle = "unsupported_bot";
+    badVarReq.variant = "OFK";
+    const auto badVarRes = client->createChallenge(badVarReq);
+    CHECK_FALSE(badVarRes.ok);
+    CHECK_EQUAL(409, badVarRes.httpStatus);
+    STRCMP_EQUAL("VARIANT_NOT_SUPPORTED", badVarRes.errorCode.c_str());
+
+    octi::CreateChallengeRequest unkCapReq;
+    unkCapReq.targetHandle = "lobby_bot";
+    const auto unkCapRes = client->createChallenge(unkCapReq);
+    CHECK_FALSE(unkCapRes.ok);
+    CHECK_EQUAL(409, unkCapRes.httpStatus);
+    STRCMP_EQUAL("ROBOT_CAPABILITIES_UNKNOWN", unkCapRes.errorCode.c_str());
+
+    // List challenges
+    const auto listed = client->listChallenges();
+    CHECK_TRUE(listed.ok);
+    CHECK_EQUAL(1u, listed.data.incoming.size());
+    CHECK_EQUAL(1u, listed.data.outgoing.size());
+    STRCMP_EQUAL("c-20261216-0002", listed.data.incoming[0].challengeId.c_str());
+    CHECK_TRUE(listed.data.incoming[0].challengerIsRobot);
+    STRCMP_EQUAL("owner_dev", listed.data.incoming[0].challengerOwnerHandle.c_str());
+    STRCMP_EQUAL("OFK", listed.data.incoming[0].variant.c_str());
+    CHECK_FALSE(listed.data.incoming[0].timeControlEnabled);
+    STRCMP_EQUAL("2P_1B_ED", listed.data.outgoing[0].variant.c_str());
+
+    // Accept challenge (200 then 409)
+    const auto acc1 = client->acceptChallenge("c-20261216-0002");
+    CHECK_TRUE(acc1.ok);
+    STRCMP_EQUAL("c-20261216-0002", acc1.data.challengeId.c_str());
+    STRCMP_EQUAL("g-20261216-0099", acc1.data.roomId.c_str());
+    STRCMP_EQUAL("OFK", acc1.data.challenge.variant.c_str());
+
+    const auto acc2 = client->acceptChallenge("c-20261216-0002");
+    CHECK_FALSE(acc2.ok);
+    CHECK_EQUAL(409, acc2.httpStatus);
+
+    // Reject & cancel
+    const auto rej = client->rejectChallenge("c-20261216-0003", "busy_in_game");
+    CHECK_TRUE(rej.ok);
+    const Json sentRej = Json::parse(lastRejectBody);
+    STRCMP_EQUAL("busy_in_game", sentRej["reason"].get<std::string>().c_str());
+
+    const auto can = client->cancelChallenge("c-20261216-0001");
+    CHECK_TRUE(can.ok);
+    CHECK_EQUAL(1, cancelCalls);
+
+    // Parse SSE challenge envelope
+    const Json sseEnvelope = {
+        {"seq", 99},
+        {"type", "CHALLENGE_ACCEPTED"},
+        {"challenge_id", "c-20261216-0004"},
+        {"room_id", "g-20261216-0100"},
+        {"challenge", {
+            {"challenge_id", "c-20261216-0004"},
+            {"status", "ACCEPTED"},
+            {"challenger_handle", "bot_a"},
+            {"challenger_is_robot", true},
+            {"target_handle", "bot_b"},
+            {"target_is_robot", true},
+            {"mode", "2P"},
+            {"bases", 3},
+            {"super_prongs", true},
+            {"edgeless", true},
+            {"variant", "2P_3B_SPED"},
+            {"room_id", "g-20261216-0100"}
+        }}
+    };
+    const octi::ChallengeInfo parsed =
+        octi::OctiNetworkClient::parseChallenge(sseEnvelope.dump());
+    STRCMP_EQUAL("c-20261216-0004", parsed.challengeId.c_str());
+    STRCMP_EQUAL("g-20261216-0100", parsed.roomId.c_str());
+    STRCMP_EQUAL("2P_3B_SPED", parsed.variant.c_str());
+    CHECK_TRUE(parsed.challengerIsRobot);
+    CHECK_TRUE(parsed.targetIsRobot);
+
+    srv.stop();
+    if (srvThread.joinable()) {
+        srvThread.join();
+    }
+}
+
 int main(int argc, char **argv)
 {
     MemoryLeakWarningPlugin::turnOffNewDeleteOverloads();

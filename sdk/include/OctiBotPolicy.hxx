@@ -53,6 +53,11 @@ public:
                            const std::string &ownerHandle,
                            const std::string &myHandle) const;
 
+    bool isChallengeCompatible(const ChallengeInfo &challenge,
+                               const std::string &ownerHandle,
+                               const std::string &myHandle,
+                               std::string &outRejectReason) const;
+
     std::vector<TableSummaryInfo> rankCompatibleTables(
         const std::vector<TableSummaryInfo> &tables,
         const std::string &ownerHandle,
@@ -82,6 +87,9 @@ public:
     int claimForfeitDelaySec() const { return _claimForfeitDelaySec; }
     int minMoveThinkMs() const { return _minMoveThinkMs; }
     int maxConsecutiveRematches() const { return _maxConsecutiveRematches; }
+
+    bool acceptChallenges() const { return _acceptChallenges; }
+    void setAcceptChallenges(bool val) { _acceptChallenges = val; }
 
     bool acceptTournamentMatches() const { return _acceptTournamentMatches; }
     void setAcceptTournamentMatches(bool val) { _acceptTournamentMatches = val; }
@@ -119,6 +127,7 @@ private:
     int _claimForfeitDelaySec = 10;
     int _minMoveThinkMs = 0;
 
+    bool _acceptChallenges = true;
     bool _acceptTournamentMatches = true;
     bool _autoJoinTournaments = false;
     bool _autoCheckinTournaments = false;

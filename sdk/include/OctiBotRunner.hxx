@@ -89,7 +89,10 @@ struct LeaveRoomResult {
 enum class PendingSseActionType {
     HANDLE_GAME_PROPOSAL,
     LEAVE_ROOM,
-    CUSTOM_ACTION
+    CUSTOM_ACTION,
+    HANDLE_CHALLENGE_RECEIVED,
+    HANDLE_CHALLENGE_ACCEPTED,
+    HANDLE_CHALLENGE_TERMINATED
 };
 
 struct RunnerResourceStatus {
@@ -126,6 +129,8 @@ struct PendingSseAction {
     std::string senderHandle;
     std::string roomId;
     std::function<void()> customAction;
+    ChallengeInfo challenge;
+    std::string challengeEventType;
 };
 
 class OctiBotRunner {
@@ -248,6 +253,12 @@ public:
                                          bool allowResign,
                                          bool preferPly0Abort = true);
     bool leaveRoomById(const std::string &roomId, std::string &errorOut);
+
+    // Direct player/robot challenges (explicit/programmatic; never auto-initiated in loopStep)
+    bool sendChallenge(const CreateChallengeRequest &req,
+                       ChallengeInfo &outChallenge,
+                       std::string &errorOut);
+    bool cancelChallenge(const std::string &challengeId, std::string &errorOut);
 
     BotMatchOverride matchOverride() const;
     bool applyMatchOverride(const BotMatchOverride &ov, std::string &outSummary, std::string &errorOut);
@@ -409,6 +420,12 @@ private:
     void pollRecentLobbyChat();
     void enqueuePendingSseAction(PendingSseAction action);
     void drainPendingSseActions();
+    bool hasHandledChallengeId(const std::string &key) const;
+    void markChallengeIdHandled(const std::string &key);
+    void handleIncomingChallengeOnWorker(const ChallengeInfo &ch);
+    void handleChallengeAcceptedOnWorker(const ChallengeInfo &ch);
+    void observeChallengeRoomUnseated(const std::string &roomId);
+    void pollPendingChallengesFallback();
     void handleLobbySseEvent(const std::string &eventType, const std::string &data);
     void handleGameSseEvent(const std::string &eventType, const std::string &data);
     ServerArenaPolicySnapshot resolveCachedServerPolicy();
@@ -478,8 +495,13 @@ private:
     std::string _excludedPlayerHandle;
     std::int64_t _excludedPlayerUntilMs = 0;
     std::int64_t _lastProcessedLobbyChatSeq = 0;
+    std::int64_t _lastProcessedLobbyEventSeq = 0;
     std::int64_t _lastLobbyChatPollMs = 0;
+    std::int64_t _lastChallengePollMs = 0;
     std::deque<PendingSseAction> _pendingSseActions;
+    static constexpr std::size_t kMaxHandledChallengeIds = 128;
+    std::deque<std::string> _handledChallengeIds;
+    std::map<std::string, bool> _outgoingRobotChallenges;
     std::set<std::string> _chatMutedRooms;
     std::set<std::string> _lastSeatedOpponents;
     std::int64_t _matchOverrideJoinGraceUntilMs = 0;
@@ -487,6 +509,7 @@ private:
     std::atomic<bool> _pendingTournamentPreemptCheck{false};
     std::string _pendingMatchFoundRoomId;
     std::string _explicitAllowRobotsRoomId;
+    std::string _observingChallengeRoomId;
 
     std::mutex _eventMutex;
     std::condition_variable _eventCv;

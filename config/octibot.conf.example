@@ -13,6 +13,7 @@ verbosity = verbose              # verbose (3), info (2), error (1), quiet (0)
 
 # Table & Match Policy
 table_behavior = auto            # Options: auto, join_only, host_only, matchmaking, idle
+accept_challenges = true         # Accept incoming direct challenges (human or robot)
 accept_modes = 2P, 4P, 4P2, OFK
 accept_bases = any               # any, 1, 3
 accept_super_prongs = any        # any, true, false
