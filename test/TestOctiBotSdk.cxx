@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -81,6 +82,7 @@ struct TestServerEnv {
         cfg.ssePollMs = 15;
         cfg.sseHeartbeatMs = 200;
         cfg.sseSessionRecheckMs = 100;
+        cfg.enforceActorPollFloors = false;
 
         server = std::make_unique<OctiHttpServer>(store, verifier, *rooms, cfg);
         if (server->start(err)) {
@@ -7976,6 +7978,15 @@ struct WireSpyOctiServer {
     std::atomic<int> listTablesHits{0};
     std::atomic<int> listTablesDelayMs{0};
     std::atomic<int> nextListTablesStatus{200};
+    std::atomic<int> retryAfterSec{0};
+    std::atomic<int> challengesHits{0};
+    std::atomic<int> nextChallengesStatus{200};
+    std::atomic<int> lobbyStateHits{0};
+    std::atomic<int> gameView429Remaining{0};
+    std::atomic<int> lobbyStreamConnects{0};
+    std::atomic<int> gameStreamConnects{0};
+    std::atomic<bool> rejectLobbySseConnect{false};
+    std::int64_t roomSeq = 1;
     std::atomic<bool> allowCreateTable{true};
     std::atomic<bool> rejectGameSseConnect{false};
     std::atomic<int> headToHeadStatus{200};
@@ -8186,8 +8197,28 @@ struct WireSpyOctiServer {
                      res.set_content("{\"ok\":true,\"seq\":1}", "application/json");
                  });
 
+        srv.Get("/api/v1/challenges",
+                [this](const httplib::Request &, httplib::Response &res) {
+                    challengesHits.fetch_add(1);
+                    const int status = nextChallengesStatus.load();
+                    if (status != 200) {
+                        res.status = status;
+                        if (status == 429) {
+                            res.set_header("Retry-After",
+                                           std::to_string(std::max(1, retryAfterSec.load())));
+                        }
+                        res.set_content("{\"ok\":false,\"error\":\"INJECTED_HTTP_ERROR\"}",
+                                        "application/json");
+                        return;
+                    }
+                    res.set_content(
+                        "{\"ok\":true,\"incoming\":[],\"outgoing\":[],\"latest_lobby_seq\":1}",
+                        "application/json");
+                });
+
         srv.Get("/api/v1/lobby/state",
                 [this](const httplib::Request &, httplib::Response &res) {
+                    lobbyStateHits.fetch_add(1);
                     nlohmann::json tablesArr = nlohmann::json::array();
                     std::int64_t seq = 1;
                     {
@@ -8213,6 +8244,13 @@ struct WireSpyOctiServer {
                         res.set_content("{\"ok\":true,\"events\":[]}", "application/json");
                         return;
                     }
+                    if (rejectLobbySseConnect.load()) {
+                        res.status = 404;
+                        res.set_content("{\"ok\":false,\"error\":\"STREAM_CLOSED\"}",
+                                        "application/json");
+                        return;
+                    }
+                    lobbyStreamConnects.fetch_add(1);
                     auto sub = std::make_shared<SseSubscriber>();
                     sub->token = extractBearerToken(req);
                     sub->frames.push_back(": connected\n\n");
@@ -8273,6 +8311,9 @@ struct WireSpyOctiServer {
                     const int status = nextListTablesStatus.load();
                     if (status != 200) {
                         res.status = status;
+                        if (status == 429 && retryAfterSec.load() > 0) {
+                            res.set_header("Retry-After", std::to_string(retryAfterSec.load()));
+                        }
                         res.set_content("{\"ok\":false,\"error\":\"INJECTED_HTTP_ERROR\"}",
                                         "application/json");
                         return;
@@ -8452,14 +8493,28 @@ struct WireSpyOctiServer {
                     const std::string roomId = req.matches[1].str();
                     nlohmann::json viewJson;
                     bool found = false;
+                    bool rateLimited = false;
                     {
                         std::lock_guard<std::mutex> lock(mu);
                         gameViewHitsByRoom[roomId] += 1;
+                        int remaining = gameView429Remaining.load();
+                        if (remaining > 0) {
+                            gameView429Remaining.store(remaining - 1);
+                            rateLimited = true;
+                        }
                         auto it = rooms.find(roomId);
-                        if (it != rooms.end()) {
+                        if (!rateLimited && it != rooms.end()) {
                             found = true;
                             viewJson = roomToGameViewJson(it->second);
+                            viewJson["seq"] = roomSeq;
                         }
+                    }
+                    if (rateLimited) {
+                        res.status = 429;
+                        res.set_header("Retry-After", std::to_string(std::max(1, retryAfterSec.load())));
+                        res.set_content("{\"ok\":false,\"error\":\"RATE_LIMITED\"}",
+                                        "application/json");
+                        return;
                     }
                     if (!found) {
                         res.status = 404;
@@ -8486,6 +8541,7 @@ struct WireSpyOctiServer {
                      const std::string roomId = req.matches[1].str();
                      nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
                      const std::string mv = body.is_object() ? body.value("move", "") : "";
+                     std::int64_t moveSeq = 0;
                      {
                          std::lock_guard<std::mutex> lock(mu);
                          recordedMoves.emplace_back(roomId, mv);
@@ -8494,12 +8550,13 @@ struct WireSpyOctiServer {
                              it->second.plyCount += 1;
                              it->second.turnSeat = (it->second.turnSeat == 1) ? 2 : 1;
                          }
+                         moveSeq = ++roomSeq;
                      }
                      nlohmann::json resp = {
                          {"ok", true},
                          {"move", mv},
                          {"game_over", false},
-                         {"seq", 2}
+                         {"seq", moveSeq}
                      };
                      res.set_content(resp.dump(), "application/json");
                  });
@@ -8532,6 +8589,7 @@ struct WireSpyOctiServer {
                                         "application/json");
                         return;
                     }
+                    gameStreamConnects.fetch_add(1);
                     auto sub = std::make_shared<SseSubscriber>();
                     sub->token = extractBearerToken(req);
                     sub->roomId = roomId;
@@ -8722,6 +8780,54 @@ struct WireSpyOctiServer {
         }
         sseCv.notify_all();
     }
+
+    void sendGameSse(const std::string &roomId,
+                     const std::string &eventType,
+                     std::uint64_t seq,
+                     nlohmann::json payload)
+    {
+        if (seq > 0) {
+            payload["seq"] = seq;
+        }
+        payload["room_id"] = roomId;
+        const std::string frame = formatSseFrame(seq, eventType, payload);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (static_cast<std::int64_t>(seq) > roomSeq) {
+                roomSeq = static_cast<std::int64_t>(seq);
+            }
+            for (auto &sub : gameSubs) {
+                if (sub->roomId == roomId) {
+                    sub->frames.push_back(frame);
+                }
+            }
+        }
+        sseCv.notify_all();
+    }
+
+    bool setRoomTurn(const std::string &roomId, int turnSeat, int plyCount)
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = rooms.find(roomId);
+        if (it == rooms.end()) {
+            return false;
+        }
+        it->second.turnSeat = turnSeat;
+        it->second.plyCount = plyCount;
+        return true;
+    }
+
+    std::int64_t currentRoomSeq() const
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        return roomSeq;
+    }
+
+    std::size_t recordedMoveCount() const
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        return recordedMoves.size();
+    }
 };
 
 static OctiBotConfigStore makeTrafficTestConfig(int port,
@@ -8754,11 +8860,24 @@ TEST_GROUP(OctiBotTrafficReductionTest) {
     void setup() override
     {
         OctiBotRunner::clearCoalescedTablesCacheForTest();
+        // These Envelope 2 cases pin the pre-floor coalescing semantics
+        // (2s seq-aware freshness, no idle floor, 250 ms SSE-down room
+        // poll); the per-actor floors are covered by
+        // OctiBotPollFloorsAndRetryAfterTest.
+        RunnerPollFloors legacy;
+        legacy.lobbyTablesFloorMs = 0;
+        legacy.lobbyTablesFreshMs = 2000;
+        legacy.challengePollSseMs = 5000;
+        legacy.challengePollNoSseMs = 1500;
+        legacy.lobbyChatPollMs = 2000;
+        legacy.roomPollFallbackMs = 250;
+        OctiBotRunner::setPollFloorsForTest(legacy);
     }
 
     void teardown() override
     {
         OctiBotRunner::clearCoalescedTablesCacheForTest();
+        OctiBotRunner::resetPollFloorsForTest();
     }
 };
 
@@ -9257,6 +9376,369 @@ TEST(OctiBotTrafficReductionTest,
                     "Disconnected IN_PROGRESS fallback fetchGameView poll did not fire within 600 ms");
     CHECK_TRUE_TEXT(cadenceMs <= 500,
                     "Disconnected IN_PROGRESS fallback fetchGameView interval exceeded 500 ms");
+
+    runner.stop();
+}
+
+// ============================================================================
+// Per-Actor Polling Floors, 429 Retry-After Discipline & Own-Move Seq Dedup
+// ============================================================================
+
+namespace {
+
+static bool waitUntilTrue(const std::function<bool()> &pred, int timeoutMs, int stepMs = 10)
+{
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(stepMs));
+    }
+    return pred();
+}
+
+static std::int64_t steadyMsSince(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+}
+
+static WireSpyOctiServer::RoomRecord makeFloorInProgressRoom(const std::string &roomId,
+                                                             const std::string &botHandle,
+                                                             const std::string &botUuid)
+{
+    WireSpyOctiServer::RoomRecord room;
+    room.roomId = roomId;
+    room.mode = "2P";
+    room.bases = 3;
+    room.phase = "IN_PROGRESS";
+    room.allowRobots = false;
+    room.hostUuid = "puuid-floor-human";
+    room.hostHandle = "floor_human";
+    room.turnSeat = 2;
+    room.plyCount = 1;
+    WireSpyOctiServer::RoomRecord::SeatEntry s1;
+    s1.seat = 1;
+    s1.handle = botHandle;
+    s1.playerUuid = botUuid;
+    s1.robotUuid = botUuid;
+    s1.isRobot = true;
+    s1.connected = true;
+    room.seats.push_back(s1);
+    WireSpyOctiServer::RoomRecord::SeatEntry s2;
+    s2.seat = 2;
+    s2.handle = "floor_human";
+    s2.playerUuid = "puuid-floor-human";
+    s2.isRobot = false;
+    s2.connected = true;
+    room.seats.push_back(s2);
+    return room;
+}
+
+} // namespace
+
+TEST_GROUP(OctiBotPollFloorsAndRetryAfterTest) {
+    void setup() override
+    {
+        OctiBotRunner::clearCoalescedTablesCacheForTest();
+        OctiBotRunner::resetPollFloorsForTest();
+    }
+
+    void teardown() override
+    {
+        OctiBotRunner::clearCoalescedTablesCacheForTest();
+        OctiBotRunner::resetPollFloorsForTest();
+    }
+};
+
+TEST(OctiBotPollFloorsAndRetryAfterTest, NominalDefaultsAndCoalescedFloorHoldsAcrossSeqAdvance) {
+    const RunnerPollFloors def = OctiBotRunner::pollFloors();
+    CHECK_EQUAL(10000, def.lobbyTablesFloorMs);
+    CHECK_EQUAL(10000, def.lobbyTablesFreshMs);
+    CHECK_EQUAL(30000, def.challengePollSseMs);
+    CHECK_EQUAL(15000, def.challengePollNoSseMs);
+    CHECK_EQUAL(10000, def.lobbyChatPollMs);
+    CHECK_EQUAL(2000, def.roomPollFallbackMs);
+    CHECK_EQUAL(1000, def.retryAfterUnitMs);
+
+    RunnerPollFloors floors;
+    floors.lobbyTablesFloorMs = 400;
+    floors.lobbyTablesFreshMs = 1500;
+    OctiBotRunner::setPollFloorsForTest(floors);
+
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+    WireSpyOctiServer::RoomRecord r1;
+    r1.roomId = "floor-room-1";
+    r1.hostHandle = "floor_host";
+    spy.upsertRoom(r1);
+
+    const std::string kTok = "octi_bot_e3_floor_a_1111111111111111111111111111111111111111";
+    spy.registerBot(kTok, "ruuid-floor-a", "floor_bot_a");
+    auto cfg = makeTrafficTestConfig(spy.port, "floor_bot_a", kTok, "idle", false);
+    TrafficProbeRunnerT<OctiBotRunner> runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+    CHECK_TRUE(waitUntilTrue([&]() { return spy.connectedLobbyStreamCount() >= 1; }, 2000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    spy.listTablesHits.store(0);
+
+    auto s1 = runner.probeListTablesCoalesced(false);
+    CHECK_TRUE(s1.ok);
+    CHECK_EQUAL(1, spy.listTablesHits.load());
+
+    // Unrelated lobby churn advances the seq: the floor still serves the cache.
+    spy.broadcastLobbySse("TABLE_UPDATED", 2, {{"room_id", "floor-room-other"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    auto s2 = runner.probeListTablesCoalesced(false);
+    CHECK_TRUE(s2.ok);
+    CHECK_EQUAL(1, spy.listTablesHits.load());
+
+    // Floor elapsed with a pending seq advance: exactly one refetch.
+    std::this_thread::sleep_for(std::chrono::milliseconds(450));
+    auto s3 = runner.probeListTablesCoalesced(false);
+    CHECK_TRUE(s3.ok);
+    CHECK_EQUAL(2, spy.listTablesHits.load());
+    (void) runner.probeListTablesCoalesced(false);
+    CHECK_EQUAL(2, spy.listTablesHits.load());
+
+    // Past the floor but inside the freshness window without a seq advance.
+    std::this_thread::sleep_for(std::chrono::milliseconds(450));
+    (void) runner.probeListTablesCoalesced(false);
+    CHECK_EQUAL(2, spy.listTablesHits.load());
+
+    // Explicit forceFresh (room exit / MATCH_FOUND / directive) bypasses.
+    auto s6 = runner.probeListTablesCoalesced(true);
+    CHECK_TRUE(s6.ok);
+    CHECK_EQUAL(3, spy.listTablesHits.load());
+
+    runner.stop();
+}
+
+TEST(OctiBotPollFloorsAndRetryAfterTest, BoundaryDefaultFloorsSuppressSseChurnAndMatchFoundBypassesOnce) {
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+    const std::string kTok = "octi_bot_e3_floor_b_2222222222222222222222222222222222222222";
+    spy.registerBot(kTok, "ruuid-floor-b", "floor_bot_b");
+    auto cfg = makeTrafficTestConfig(spy.port, "floor_bot_b", kTok, "join_only", false);
+    TrafficProbeRunnerT<OctiBotRunner> runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+
+    CHECK_TRUE_TEXT(waitUntilTrue([&]() {
+                        return spy.connectedLobbyStreamCount() >= 1 &&
+                               spy.listTablesHits.load() >= 1 &&
+                               spy.challengesHits.load() >= 1;
+                    }, 3000),
+                    "runner did not perform its initial lobby scan and challenge poll");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const int tables0 = spy.listTablesHits.load();
+    const int challenges0 = spy.challengesHits.load();
+
+    // 1.5 s of unrelated lobby churn: the 10 s lobby floor and the 30 s
+    // SSE-active challenge floor allow zero further REST reads.
+    for (int i = 0; i < 15; ++i) {
+        spy.broadcastLobbySse("TABLE_UPDATED", static_cast<std::uint64_t>(10 + i),
+                              {{"room_id", "churn-room-" + std::to_string(i)}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    CHECK_EQUAL(tables0, spy.listTablesHits.load());
+    CHECK_EQUAL(challenges0, spy.challengesHits.load());
+    CHECK_TRUE(runner.networkClient().isLobbyEventStreamActive());
+
+    // A MATCH_FOUND for this robot is a state transition: one immediate scan.
+    spy.broadcastLobbySse("MATCH_FOUND", 40,
+                          {{"room_id", "floor-match-room"}, {"handle", "floor_bot_b"}});
+    CHECK_TRUE_TEXT(waitUntilTrue([&]() { return spy.listTablesHits.load() >= tables0 + 1; }, 1500),
+                    "MATCH_FOUND did not bypass the lobby floor");
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    CHECK_EQUAL(tables0 + 1, spy.listTablesHits.load());
+
+    runner.stop();
+}
+
+TEST(OctiBotPollFloorsAndRetryAfterTest, Fault429ListTablesAndChallengesBackOffWithoutDroppingSse) {
+    RunnerPollFloors floors;
+    floors.lobbyTablesFloorMs = 0;
+    floors.lobbyTablesFreshMs = 2000;
+    floors.challengePollSseMs = 120;
+    floors.challengePollNoSseMs = 120;
+    floors.retryAfterUnitMs = 200;
+    OctiBotRunner::setPollFloorsForTest(floors);
+
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+    spy.retryAfterSec.store(2);
+    WireSpyOctiServer::RoomRecord r1;
+    r1.roomId = "rl-room-1";
+    r1.hostHandle = "rl_host";
+    spy.upsertRoom(r1);
+
+    const std::string kTok = "octi_bot_e3_rl_c_33333333333333333333333333333333333333333";
+    spy.registerBot(kTok, "ruuid-rl-c", "rl_bot_c");
+    auto cfg = makeTrafficTestConfig(spy.port, "rl_bot_c", kTok, "idle", false);
+    TrafficProbeRunnerT<OctiBotRunner> runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+    CHECK_TRUE(waitUntilTrue([&]() {
+        return spy.connectedLobbyStreamCount() >= 1 && spy.challengesHits.load() >= 1;
+    }, 2000));
+    const int lobbyConnects0 = spy.lobbyStreamConnects.load();
+
+    // /tables 429 Retry-After: 2 (x200 ms) -> no further /tables read for 400 ms,
+    // not even a forceFresh one.
+    spy.nextListTablesStatus.store(429);
+    spy.listTablesHits.store(0);
+    auto r429 = runner.probeListTablesCoalesced(false);
+    CHECK_FALSE(r429.ok);
+    CHECK_EQUAL(429, r429.httpStatus);
+    CHECK_EQUAL(2, r429.retryAfterSec);
+    CHECK_EQUAL(1, spy.listTablesHits.load());
+    auto held = runner.probeListTablesCoalesced(false);
+    CHECK_FALSE(held.ok);
+    CHECK_EQUAL(429, held.httpStatus);
+    auto heldForced = runner.probeListTablesCoalesced(true);
+    CHECK_FALSE(heldForced.ok);
+    CHECK_EQUAL(1, spy.listTablesHits.load());
+    spy.nextListTablesStatus.store(200);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    auto recovered = runner.probeListTablesCoalesced(false);
+    CHECK_TRUE(recovered.ok);
+    CHECK_EQUAL(2, spy.listTablesHits.load());
+
+    // /challenges 429: the 120 ms poll pauses for the whole Retry-After.
+    spy.nextChallengesStatus.store(429);
+    const int ch0 = spy.challengesHits.load();
+    CHECK_TRUE(waitUntilTrue([&]() { return spy.challengesHits.load() > ch0; }, 1500));
+    const auto t429 = std::chrono::steady_clock::now();
+    const int chAt429 = spy.challengesHits.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    CHECK_EQUAL(chAt429, spy.challengesHits.load());
+    spy.nextChallengesStatus.store(200);
+    CHECK_TRUE(waitUntilTrue([&]() { return spy.challengesHits.load() > chAt429; }, 2000));
+    CHECK_TRUE_TEXT(steadyMsSince(t429) >= 350,
+                    "challenge poll resumed before Retry-After elapsed");
+
+    // Rate limiting never tears down or reconnects the lobby SSE stream.
+    CHECK_TRUE(runner.networkClient().isLobbyEventStreamActive());
+    CHECK_EQUAL(lobbyConnects0, spy.lobbyStreamConnects.load());
+    runner.stop();
+}
+
+TEST(OctiBotPollFloorsAndRetryAfterTest, Fault429GameViewKeepsRoomDirtyPlaysMoveAndSkipsOwnMoveEcho) {
+    RunnerPollFloors floors;
+    floors.retryAfterUnitMs = 200;
+    OctiBotRunner::setPollFloorsForTest(floors);
+
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+    const std::string kTok = "octi_bot_e3_rl_d_44444444444444444444444444444444444444444";
+    const std::string kRoom = "rl-game-room-1";
+    spy.registerBot(kTok, "ruuid-rl-d", "rl_bot_d");
+    spy.upsertRoom(makeFloorInProgressRoom(kRoom, "rl_bot_d", "ruuid-rl-d"));
+
+    auto cfg = makeTrafficTestConfig(spy.port, "rl_bot_d", kTok, "auto", false);
+    OctiBotRunner runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+    CHECK_TRUE_TEXT(waitUntilTrue([&]() {
+                        return runner.currentRoomId() == kRoom &&
+                               runner.currentPhase() == "IN_PROGRESS" &&
+                               runner.networkClient().isGameEventStreamActive() &&
+                               spy.connectedGameStreamCount(kRoom) >= 1 &&
+                               spy.gameViewHits(kRoom) >= 1;
+                    }, 3000),
+                    "runner did not adopt the IN_PROGRESS room");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const int gameConnects0 = spy.gameStreamConnects.load();
+    const int lobbyConnects0 = spy.lobbyStreamConnects.load();
+    CHECK_EQUAL(static_cast<std::size_t>(0u), spy.recordedMoveCount());
+
+    // Opponent moves; the reactive room read gets 429 Retry-After: 2 (400 ms).
+    spy.retryAfterSec.store(2);
+    spy.gameView429Remaining.store(1);
+    CHECK_TRUE(spy.setRoomTurn(kRoom, 1, 2));
+    const int hits0 = spy.gameViewHits(kRoom);
+    const auto tOpp = std::chrono::steady_clock::now();
+    spy.sendGameSse(kRoom, "MOVE",
+                    static_cast<std::uint64_t>(spy.currentRoomSeq() + 1),
+                    {{"move", "opp"}});
+    CHECK_TRUE_TEXT(waitUntilTrue([&]() { return spy.recordedMoveCount() >= 1; }, 5000),
+                    "runner dropped its move after a 429 on GET /api/v1/games/:id");
+    const std::int64_t moveLatencyMs = steadyMsSince(tOpp);
+    CHECK_TRUE_TEXT(moveLatencyMs >= 350, "room re-read did not wait for Retry-After");
+    CHECK_EQUAL(0, spy.gameView429Remaining.load());
+    const int hitsAtMove = spy.gameViewHits(kRoom);
+    CHECK_TRUE(hitsAtMove >= hits0 + 2);
+    CHECK_TRUE(hitsAtMove <= hits0 + 3);
+    CHECK_TRUE(runner.networkClient().isGameEventStreamActive());
+    CHECK_TRUE(runner.networkClient().isLobbyEventStreamActive());
+    CHECK_EQUAL(gameConnects0, spy.gameStreamConnects.load());
+    CHECK_EQUAL(lobbyConnects0, spy.lobbyStreamConnects.load());
+
+    // Own-move echo: MOVE with seq == our submitMove seq triggers no re-read.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const int hitsSettled = spy.gameViewHits(kRoom);
+    const std::int64_t ownSeq = spy.currentRoomSeq();
+    spy.sendGameSse(kRoom, "MOVE", static_cast<std::uint64_t>(ownSeq), {{"move", "own"}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK_EQUAL(hitsSettled, spy.gameViewHits(kRoom));
+
+    // A newer opponent MOVE still refreshes the room and gets answered.
+    CHECK_TRUE(spy.setRoomTurn(kRoom, 1, 4));
+    spy.sendGameSse(kRoom, "MOVE", static_cast<std::uint64_t>(ownSeq + 1), {{"move", "opp2"}});
+    CHECK_TRUE_TEXT(waitUntilTrue([&]() { return spy.recordedMoveCount() >= 2; }, 4000),
+                    "runner did not answer the next opponent MOVE");
+    CHECK_TRUE(spy.gameViewHits(kRoom) > hitsSettled);
+
+    runner.stop();
+}
+
+TEST(OctiBotPollFloorsAndRetryAfterTest, NominalIdleLoopRespectsInjectedFloorsWithoutLobbySse) {
+    RunnerPollFloors floors;
+    floors.lobbyTablesFloorMs = 600;
+    floors.lobbyTablesFreshMs = 600;
+    floors.challengePollSseMs = 900;
+    floors.challengePollNoSseMs = 450;
+    floors.lobbyChatPollMs = 600;
+    OctiBotRunner::setPollFloorsForTest(floors);
+
+    WireSpyOctiServer spy;
+    CHECK_TRUE(spy.port > 0);
+    spy.rejectLobbySseConnect.store(true);
+    const std::string kTok = "octi_bot_e3_floor_e_5555555555555555555555555555555555555555";
+    spy.registerBot(kTok, "ruuid-floor-e", "floor_bot_e");
+    auto cfg = makeTrafficTestConfig(spy.port, "floor_bot_e", kTok, "join_only", false);
+    TrafficProbeRunnerT<OctiBotRunner> runner(std::make_unique<StockAlphaBetaAgent>(cfg), cfg);
+    std::string err;
+    CHECK_TRUE_TEXT(runner.connectAndAuthenticate(err), err.c_str());
+    runner.start();
+    CHECK_TRUE(waitUntilTrue([&]() {
+        return !runner.networkClient().isLobbyEventStreamActive() &&
+               spy.listTablesHits.load() >= 1 &&
+               spy.challengesHits.load() >= 1;
+    }, 2000));
+    CHECK_FALSE(runner.networkClient().isLobbyEventStreamActive());
+
+    spy.listTablesHits.store(0);
+    spy.lobbyStateHits.store(0);
+    spy.challengesHits.store(0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+    const int tables = spy.listTablesHits.load();
+    const int lobby = spy.lobbyStateHits.load();
+    const int challenges = spy.challengesHits.load();
+
+    // 1.8 s window: floor 600 ms -> <= 4 reads, challenges 450 ms -> <= 5.
+    CHECK_TRUE_TEXT(tables >= 2 && tables <= 4, ("listTables=" + std::to_string(tables)).c_str());
+    CHECK_TRUE_TEXT(lobby >= 2 && lobby <= 4, ("lobbyState=" + std::to_string(lobby)).c_str());
+    CHECK_TRUE_TEXT(challenges >= 2 && challenges <= 5,
+                    ("challenges=" + std::to_string(challenges)).c_str());
 
     runner.stop();
 }

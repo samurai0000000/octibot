@@ -16,6 +16,20 @@
 #endif
 #include <windows.h>
 #include <winhttp.h>
+
+/*
+ * Standard WinHTTP SDK constants (Windows 8.1+) that older MinGW-w64
+ * <winhttp.h> revisions omit.
+ */
+#ifndef WINHTTP_OPTION_DECOMPRESSION
+#define WINHTTP_OPTION_DECOMPRESSION 118
+#endif
+#ifndef WINHTTP_DECOMPRESSION_FLAG_GZIP
+#define WINHTTP_DECOMPRESSION_FLAG_GZIP 0x00000001
+#endif
+#ifndef WINHTTP_DECOMPRESSION_FLAG_DEFLATE
+#define WINHTTP_DECOMPRESSION_FLAG_DEFLATE 0x00000002
+#endif
 #endif
 
 #include "OctiNetworkClient.hxx"
@@ -33,9 +47,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <list>
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 
 namespace octi {
 
@@ -2125,6 +2141,7 @@ struct OctiNetworkClient::Impl {
         std::string contentType;
         std::string transportError;
         int retryAfterSec = 0;
+        std::string etag;
         Json json;
     };
 
@@ -2354,6 +2371,8 @@ struct OctiNetworkClient::Impl {
     bool explicitClientType = false;
     std::string robotLeaseId;
     std::string robotResourceGroup;
+    bool hasRobotHostResources = false;
+    RobotHostCapacity robotHostResources;
     bool hasRobotSupportedVariants = false;
     std::vector<std::string> robotSupportedVariants;
     std::string robotEngineVersion;
@@ -2372,6 +2391,26 @@ struct OctiNetworkClient::Impl {
     mutable std::mutex _restPoolMutex;
     mutable std::uint64_t _restPoolGeneration = 0;
     mutable std::vector<PooledRestClient> _idleRestClients;
+
+    /*
+     * Per-instance ETag / If-None-Match snapshot cache.  Keys embed the
+     * endpoint and bearer token so a token or endpoint switch can never
+     * replay another principal's cached body.  _etagGeneration advances on
+     * every clear so an in-flight request issued before the clear never
+     * stores its response afterwards.
+     */
+    struct EtagCacheEntry {
+        std::string etag;
+        std::string body;
+        std::string contentType;
+    };
+    typedef std::list<std::pair<std::string, EtagCacheEntry>> EtagLruList;
+
+    static constexpr std::size_t kMaxEtagCacheEntries = 64;
+    mutable std::mutex _etagMutex;
+    mutable EtagLruList _etagLru;
+    mutable std::unordered_map<std::string, EtagLruList::iterator> _etagCache;
+    mutable std::uint64_t _etagGeneration = 0;
 
     Impl(const std::string &h, int p)
         : auth(std::make_shared<AuthState>(h, p)),
@@ -2581,17 +2620,24 @@ struct OctiNetworkClient::Impl {
         r.status = res->status;
         r.body = res->body;
         r.contentType = res->get_header_value("Content-Type");
+        /* httplib::Headers compares field names case-insensitively. */
+        r.etag = res->get_header_value("ETag");
         if (res->has_header("Retry-After")) {
             r.retryAfterSec =
                 std::max(0, std::atoi(res->get_header_value("Retry-After").c_str()));
         }
+        parseJsonBody(r);
+        return r;
+    }
+
+    static void parseJsonBody(RawResponse &r)
+    {
         if (!r.body.empty() && (r.body[0] == '{' || r.body[0] == '[')) {
             r.json = Json::parse(r.body, nullptr, false);
             if (r.json.is_discarded()) {
                 r.json = Json();
             }
         }
-        return r;
     }
 
     static httplib::Result executeHttplib(
@@ -2624,7 +2670,56 @@ struct OctiNetworkClient::Impl {
     }
 
 #ifdef _WIN32
+    static bool isLoopbackHost(const std::string &h)
+    {
+        return h == "127.0.0.1" || h == "localhost" || h == "::1" ||
+               h == "[::1]";
+    }
+
+    static std::string winHttpQueryCustomHeader(
+        HINTERNET hRequest, const wchar_t *name)
+    {
+        DWORD size = 0;
+        WinHttpQueryHeaders(
+            hRequest,
+            WINHTTP_QUERY_CUSTOM,
+            name,
+            nullptr,
+            &size,
+            WINHTTP_NO_HEADER_INDEX);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0) {
+            return std::string();
+        }
+        std::vector<wchar_t> buf(size / sizeof(wchar_t) + 1, 0);
+        if (!WinHttpQueryHeaders(
+                hRequest,
+                WINHTTP_QUERY_CUSTOM,
+                name,
+                buf.data(),
+                &size,
+                WINHTTP_NO_HEADER_INDEX)) {
+            return std::string();
+        }
+        std::wstring wVal(buf.data());
+        int len = WideCharToMultiByte(
+            CP_UTF8, 0, wVal.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (len <= 1) {
+            return std::string();
+        }
+        std::vector<char> out(static_cast<std::size_t>(len), 0);
+        WideCharToMultiByte(
+            CP_UTF8, 0, wVal.c_str(), -1, out.data(), len, nullptr, nullptr);
+        return std::string(out.data());
+    }
+
+    /*
+     * Universal Windows REST transport: every _WIN32 REST request (HTTPS
+     * :443, plain HTTP :6874 fallback, loopback test servers) goes through
+     * WinHTTP with native gzip/deflate decompression.  Never used for SSE.
+     */
     httplib::Result executeWinHttp(
+        const std::string &targetHost,
+        int targetPort,
         const std::string &verb,
         const std::string &path,
         const httplib::Headers &headers,
@@ -2634,9 +2729,11 @@ struct OctiNetworkClient::Impl {
     {
         try {
             std::string ua = std::string("octi-") + currentClientType() + "/" + OCTI_APP_VERSION;
+            const bool loopback = isLoopbackHost(targetHost);
             HINTERNET hSession = WinHttpOpen(
                 toWide(ua).c_str(),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                loopback ? WINHTTP_ACCESS_TYPE_NO_PROXY
+                         : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                 WINHTTP_NO_PROXY_NAME,
                 WINHTTP_NO_PROXY_BYPASS,
                 0);
@@ -2651,11 +2748,11 @@ struct OctiNetworkClient::Impl {
                 timeoutSec * 1000,
                 timeoutSec * 1000);
 
-            std::wstring wideHost = toWide(host);
+            std::wstring wideHost = toWide(targetHost);
             HINTERNET hConnect = WinHttpConnect(
                 hSession,
                 wideHost.c_str(),
-                static_cast<INTERNET_PORT>(port),
+                static_cast<INTERNET_PORT>(targetPort),
                 0);
             if (!hConnect) {
                 WinHttpCloseHandle(hSession);
@@ -2664,7 +2761,7 @@ struct OctiNetworkClient::Impl {
 
             std::wstring wideVerb = toWide(verb);
             std::wstring widePath = toWide(path);
-            DWORD flags = (port == 443) ? WINHTTP_FLAG_SECURE : 0;
+            DWORD flags = (targetPort == 443) ? WINHTTP_FLAG_SECURE : 0;
             HINTERNET hRequest = WinHttpOpenRequest(
                 hConnect,
                 wideVerb.c_str(),
@@ -2679,6 +2776,22 @@ struct OctiNetworkClient::Impl {
                 return httplib::Result(nullptr, httplib::Error::Connection);
             }
 
+            /*
+             * WinHTTP adds "Accept-Encoding: gzip, deflate" and inflates the
+             * body transparently once decompression is enabled.  If the
+             * option is rejected (pre-8.1 WinHTTP), advertise identity
+             * explicitly: a request without Accept-Encoding permits any
+             * coding (RFC 9110 12.5.3), and we could not inflate it.  The
+             * server then answers identity or 406 COMPRESSION_REQUIRED.
+             */
+            DWORD decompFlags = WINHTTP_DECOMPRESSION_FLAG_GZIP |
+                                WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+            const BOOL decompOk = WinHttpSetOption(
+                hRequest,
+                WINHTTP_OPTION_DECOMPRESSION,
+                &decompFlags,
+                sizeof(decompFlags));
+
             std::string headerStr;
             for (const auto &kv : headers) {
                 headerStr += kv.first + ": " + kv.second + "\r\n";
@@ -2687,6 +2800,9 @@ struct OctiNetworkClient::Impl {
                 headerStr += "Content-Type: " + contentType + "\r\n";
             }
             headerStr += "User-Agent: " + ua + "\r\n";
+            if (!decompOk) {
+                headerStr += "Accept-Encoding: identity\r\n";
+            }
 
             std::wstring wideHeaders = toWide(headerStr);
             if (!wideHeaders.empty()) {
@@ -2792,6 +2908,24 @@ struct OctiNetworkClient::Impl {
                 }
             }
 
+            /*
+             * ETag drives the If-None-Match cache and Retry-After the 429
+             * back-off; query them by name if the raw block lacked them.
+             */
+            if (!res->has_header("ETag")) {
+                std::string etagVal = winHttpQueryCustomHeader(hRequest, L"ETag");
+                if (!etagVal.empty()) {
+                    res->set_header("ETag", etagVal);
+                }
+            }
+            if (!res->has_header("Retry-After")) {
+                std::string retryVal =
+                    winHttpQueryCustomHeader(hRequest, L"Retry-After");
+                if (!retryVal.empty()) {
+                    res->set_header("Retry-After", retryVal);
+                }
+            }
+
             for (;;) {
                 DWORD bytesAvail = 0;
                 if (!WinHttpQueryDataAvailable(hRequest, &bytesAvail) || bytesAvail == 0) {
@@ -2827,38 +2961,35 @@ struct OctiNetworkClient::Impl {
             httplib::Result res;
 
 #ifdef _WIN32
-            if (port == 443) {
-                for (int attempt = 1; attempt <= 5; ++attempt) {
-                    res = executeWinHttp(verb, path, headers, body, contentType);
-                    if (res) {
-                        return wrapResult(res);
-                    }
-                    if (attempt < 5) {
-                        std::this_thread::sleep_for(
-                            std::chrono::milliseconds(100 * attempt));
-                    }
+            /*
+             * Every Windows REST request uses WinHTTP (native gzip/deflate
+             * decompression, no zlib1.dll): primary endpoint on any port,
+             * then the plain-HTTP fallback host for the canonical server.
+             */
+            std::string curHost;
+            int curPort = 0;
+            auth->getEndpoint(curHost, curPort);
+            for (int attempt = 1; attempt <= 5; ++attempt) {
+                res = executeWinHttp(
+                    curHost, curPort, verb, path, headers, body, contentType);
+                if (res) {
+                    return wrapResult(res);
                 }
-                if (host == OCTI_SERVER_HOST && port == OCTI_SERVER_PORT) {
-                    try {
-                        std::unique_ptr<httplib::Client> fbCli(
-                            new httplib::Client(
-                                OCTI_SERVER_FALLBACK_HOST,
-                                OCTI_SERVER_FALLBACK_PORT));
-                        fbCli->set_connection_timeout(5, 0);
-                        fbCli->set_read_timeout(10, 0);
-                        fbCli->set_write_timeout(10, 0);
-                        httplib::Result fbRes = executeHttplib(
-                            fbCli.get(), verb, path, headers, body, contentType);
-                        if (fbRes) {
-                            return wrapResult(fbRes);
-                        }
-                    } catch (...) {
-                    }
+                if (attempt < 5) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(100 * attempt));
                 }
-                return wrapResult(res);
             }
-#endif
-
+            if (curHost == OCTI_SERVER_HOST && curPort == OCTI_SERVER_PORT) {
+                httplib::Result fbRes = executeWinHttp(
+                    OCTI_SERVER_FALLBACK_HOST, OCTI_SERVER_FALLBACK_PORT,
+                    verb, path, headers, body, contentType);
+                if (fbRes) {
+                    return wrapResult(fbRes);
+                }
+            }
+            return wrapResult(res);
+#else
             for (int attempt = 1; attempt <= 5; ++attempt) {
                 std::string usedEndpoint;
                 std::uint64_t usedGen = 0;
@@ -2898,7 +3029,10 @@ struct OctiNetworkClient::Impl {
                 }
             }
 
-            if (host == OCTI_SERVER_HOST && port == OCTI_SERVER_PORT) {
+            std::string curHost;
+            int curPort = 0;
+            auth->getEndpoint(curHost, curPort);
+            if (curHost == OCTI_SERVER_HOST && curPort == OCTI_SERVER_PORT) {
                 try {
                     std::unique_ptr<httplib::Client> fbCli(
                         new httplib::Client(
@@ -2916,6 +3050,7 @@ struct OctiNetworkClient::Impl {
                 }
             }
             return wrapResult(res);
+#endif
         } catch (const std::exception &e) {
             RawResponse err;
             err.transportOk = false;
@@ -2929,10 +3064,194 @@ struct OctiNetworkClient::Impl {
         }
     }
 
+    /*
+     * Snapshot GET routes whose server responses carry an ETag and honour
+     * If-None-Match.  Streams (?stream=1) never pass through doGet(), but
+     * are excluded defensively.
+     */
+    static bool isEtagCacheablePath(const std::string &path)
+    {
+        if (path.find("stream=1") != std::string::npos) {
+            return false;
+        }
+        static const char *const kExactPaths[] = {
+            "/api/v1/tables",
+            "/api/v1/lobby/state",
+            "/api/v1/challenges",
+            "/api/v1/arena-policy",
+            "/api/v1/archive/stats",
+        };
+        for (const char *exact : kExactPaths) {
+            if (path == exact) {
+                return true;
+            }
+        }
+        static const char *const kPrefixPaths[] = {
+            "/api/v1/tables?",
+            "/api/v1/leaderboard",
+            "/api/v1/robots/directory",
+        };
+        for (const char *prefix : kPrefixPaths) {
+            if (path.rfind(prefix, 0) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* Bearer token actually carried by a prepared header set. */
+    static std::string bearerTokenOf(const httplib::Headers &hdrs)
+    {
+        static const std::string kBearer = "Bearer ";
+        for (const auto &kv : hdrs) {
+            if (toLowerAscii(kv.first) == "authorization" &&
+                kv.second.compare(0, kBearer.size(), kBearer) == 0) {
+                return kv.second.substr(kBearer.size());
+            }
+        }
+        return std::string();
+    }
+
+    static std::string etagCacheKey(const std::string &targetHost,
+                                    int targetPort,
+                                    const std::string &token,
+                                    const std::string &path)
+    {
+        return targetHost + ":" + std::to_string(targetPort) + "\n" +
+               token + "\n" + path;
+    }
+
+    std::uint64_t etagGeneration() const
+    {
+        std::lock_guard<std::mutex> lock(_etagMutex);
+        return _etagGeneration;
+    }
+
+    std::string etagLookup(const std::string &key) const
+    {
+        std::lock_guard<std::mutex> lock(_etagMutex);
+        auto it = _etagCache.find(key);
+        if (it == _etagCache.end()) {
+            return std::string();
+        }
+        return it->second->second.etag;
+    }
+
+    /*
+     * Copy out the cached 200 body for key when its ETag still equals the
+     * validator we sent; false when it was evicted or replaced meanwhile.
+     */
+    bool etagRestore(const std::string &key,
+                     const std::string &sentEtag,
+                     EtagCacheEntry &out) const
+    {
+        std::lock_guard<std::mutex> lock(_etagMutex);
+        auto it = _etagCache.find(key);
+        if (it == _etagCache.end() || it->second->second.etag != sentEtag) {
+            return false;
+        }
+        _etagLru.splice(_etagLru.begin(), _etagLru, it->second);
+        out = it->second->second;
+        return true;
+    }
+
+    /*
+     * Record a completed GET: 200 + ETag stores, 200 without ETag drops
+     * the stale entry, anything else (304/406/429/5xx/transport) leaves
+     * the cache untouched.  Responses to requests issued before the last
+     * clear (token / endpoint change) are never stored.
+     */
+    void etagNoteResponse(const std::string &key,
+                          std::uint64_t gen,
+                          const RawResponse &r) const
+    {
+        if (!r.transportOk || r.status != 200) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(_etagMutex);
+        if (gen != _etagGeneration) {
+            return;
+        }
+        auto it = _etagCache.find(key);
+        if (r.etag.empty()) {
+            if (it != _etagCache.end()) {
+                _etagLru.erase(it->second);
+                _etagCache.erase(it);
+            }
+            return;
+        }
+        EtagCacheEntry entry;
+        entry.etag = r.etag;
+        entry.body = r.body;
+        entry.contentType = r.contentType;
+        if (it != _etagCache.end()) {
+            it->second->second = std::move(entry);
+            _etagLru.splice(_etagLru.begin(), _etagLru, it->second);
+            return;
+        }
+        _etagLru.emplace_front(key, std::move(entry));
+        _etagCache[key] = _etagLru.begin();
+        while (_etagLru.size() > kMaxEtagCacheEntries) {
+            _etagCache.erase(_etagLru.back().first);
+            _etagLru.pop_back();
+        }
+    }
+
+    void clearEtagCache()
+    {
+        std::lock_guard<std::mutex> lock(_etagMutex);
+        _etagCache.clear();
+        _etagLru.clear();
+        ++_etagGeneration;
+    }
+
     RawResponse doGet(const std::string &path,
                       const httplib::Headers &extra = httplib::Headers()) const
     {
-        return executeWithRetry("GET", path, authHeaders(extra));
+        if (!isEtagCacheablePath(path)) {
+            return executeWithRetry("GET", path, authHeaders(extra));
+        }
+
+        const std::uint64_t gen = etagGeneration();
+        std::string curHost;
+        int curPort = 0;
+        auth->getEndpoint(curHost, curPort);
+        const httplib::Headers baseHdrs = authHeaders(extra);
+        const std::string key =
+            etagCacheKey(curHost, curPort, bearerTokenOf(baseHdrs), path);
+
+        const std::string cachedEtag = etagLookup(key);
+        if (cachedEtag.empty()) {
+            RawResponse r = executeWithRetry("GET", path, baseHdrs);
+            etagNoteResponse(key, gen, r);
+            return r;
+        }
+
+        httplib::Headers condHdrs = baseHdrs;
+        condHdrs.emplace("If-None-Match", cachedEtag);
+        RawResponse r = executeWithRetry("GET", path, condHdrs);
+        if (!r.transportOk || r.status != 304) {
+            etagNoteResponse(key, gen, r);
+            return r;
+        }
+
+        EtagCacheEntry entry;
+        if (etagRestore(key, cachedEtag, entry)) {
+            RawResponse restored;
+            restored.transportOk = true;
+            restored.status = 200;
+            restored.body = std::move(entry.body);
+            restored.contentType = std::move(entry.contentType);
+            restored.etag = std::move(entry.etag);
+            restored.retryAfterSec = r.retryAfterSec;
+            parseJsonBody(restored);
+            return restored;
+        }
+
+        /* Entry evicted/cleared while in flight: refetch unconditionally. */
+        RawResponse fresh = executeWithRetry("GET", path, baseHdrs);
+        etagNoteResponse(key, gen, fresh);
+        return fresh;
     }
 
     RawResponse doPost(const std::string &path,
@@ -2951,18 +3270,17 @@ struct OctiNetworkClient::Impl {
         try {
             const httplib::Headers hdrs = authHeaders(extra);
             const std::string payload = body.dump();
-            const int sec = std::max(0, timeoutMs / 1000);
-            const int usec = std::max(0, (timeoutMs % 1000) * 1000);
-#ifdef _WIN32
-            if (port == 443) {
-                int winSec = std::max(1, (timeoutMs + 999) / 1000);
-                return wrapResult(
-                    executeWinHttp("POST", path, hdrs, payload, "application/json", winSec));
-            }
-#endif
             std::string curHost;
             int curPort = 0;
             auth->getEndpoint(curHost, curPort);
+#ifdef _WIN32
+            const int winSec = std::max(1, (timeoutMs + 999) / 1000);
+            return wrapResult(executeWinHttp(
+                curHost, curPort, "POST", path, hdrs, payload,
+                "application/json", winSec));
+#else
+            const int sec = std::max(0, timeoutMs / 1000);
+            const int usec = std::max(0, (timeoutMs % 1000) * 1000);
             std::unique_ptr<httplib::Client> cli;
             if (curPort == 443) {
 #ifdef CPPHTTPLIB_SSL_ENABLED
@@ -2979,6 +3297,7 @@ struct OctiNetworkClient::Impl {
             cli->set_write_timeout(sec, usec);
             return wrapResult(
                 executeHttplib(cli.get(), "POST", path, hdrs, payload, "application/json"));
+#endif
         } catch (const std::exception &e) {
             RawResponse err;
             err.transportOk = false;
@@ -3279,6 +3598,11 @@ struct OctiNetworkClient::Impl {
             }
 
             httplib::Headers hdrs = auth->authHeaders();
+            /*
+             * SSE stays identity-coded: never add Accept-Encoding here.
+             * Passing a content_receiver also stops httplib from injecting
+             * its CPPHTTPLIB_ZLIB_SUPPORT default "gzip, deflate".
+             */
             hdrs.emplace("Accept", "text/event-stream");
             if (curSeq > 0) {
                 hdrs.emplace("Last-Event-ID", std::to_string(curSeq));
@@ -3515,6 +3839,12 @@ void OctiNetworkClient::setEndpoint(const std::string &host, int port)
         ++_impl->_restPoolGeneration;
         _impl->_idleRestClients.clear();
     }
+    _impl->clearEtagCache();
+}
+
+void OctiNetworkClient::clearHttpCache()
+{
+    _impl->clearEtagCache();
 }
 
 std::string OctiNetworkClient::buildUrl(const std::string &path) const
@@ -3536,16 +3866,19 @@ std::string OctiNetworkClient::buildUrl(const std::string &path) const
 
 void OctiNetworkClient::setSessionToken(const std::string &token)
 {
-    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
-    _impl->sessionToken = token;
-    if (!_impl->explicitClientType) {
-        if (token.rfind("octi_bot_", 0) == 0) {
-            _impl->clientType = "robot";
-        } else {
-            _impl->clientType = "desktop";
+    {
+        std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+        _impl->sessionToken = token;
+        if (!_impl->explicitClientType) {
+            if (token.rfind("octi_bot_", 0) == 0) {
+                _impl->clientType = "robot";
+            } else {
+                _impl->clientType = "desktop";
+            }
         }
+        _impl->syncAuthStateLocked();
     }
-    _impl->syncAuthStateLocked();
+    _impl->clearEtagCache();
 }
 
 std::string OctiNetworkClient::sessionToken() const
@@ -3555,13 +3888,16 @@ std::string OctiNetworkClient::sessionToken() const
 
 void OctiNetworkClient::clearSessionToken()
 {
-    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
-    _impl->sessionToken.clear();
-    _impl->cachedProfile = PlayerProfileInfo();
-    if (!_impl->explicitClientType) {
-        _impl->clientType = "desktop";
+    {
+        std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+        _impl->sessionToken.clear();
+        _impl->cachedProfile = PlayerProfileInfo();
+        if (!_impl->explicitClientType) {
+            _impl->clientType = "desktop";
+        }
+        _impl->syncAuthStateLocked();
     }
-    _impl->syncAuthStateLocked();
+    _impl->clearEtagCache();
 }
 
 PlayerProfileInfo OctiNetworkClient::currentProfile() const
@@ -3578,12 +3914,15 @@ void OctiNetworkClient::setCurrentProfile(const PlayerProfileInfo &profile)
 
 void OctiNetworkClient::setBotToken(const std::string &token)
 {
-    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
-    _impl->sessionToken = token;
-    if (!_impl->explicitClientType) {
-        _impl->clientType = "robot";
+    {
+        std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+        _impl->sessionToken = token;
+        if (!_impl->explicitClientType) {
+            _impl->clientType = "robot";
+        }
+        _impl->syncAuthStateLocked();
     }
-    _impl->syncAuthStateLocked();
+    _impl->clearEtagCache();
 }
 
 bool OctiNetworkClient::isRobotToken() const
@@ -3641,6 +3980,54 @@ void OctiNetworkClient::clearRobotResourceGroup()
     std::lock_guard<std::mutex> lock(_impl->tokenMutex);
     _impl->robotResourceGroup.clear();
     _impl->syncAuthStateLocked();
+}
+
+namespace {
+
+Json robotHostResourcesToJson(const RobotHostCapacity &r)
+{
+    Json budget = Json::object();
+    budget["cpu_cores"] = r.budgetCpuCores;
+    budget["gpu_streams"] = r.budgetGpuStreams;
+    budget["ram_mib"] = r.budgetRamMiB;
+    budget["vram_mib"] = r.budgetVramMiB;
+    Json reservation = Json::object();
+    reservation["cpu_threads"] = r.reserveCpuThreads;
+    reservation["gpu_streams"] = r.reserveGpuStreams;
+    reservation["static_ram_mib"] = r.reserveStaticRamMiB;
+    reservation["scratch_ram_mib"] = r.reserveScratchRamMiB;
+    reservation["static_vram_mib"] = r.reserveStaticVramMiB;
+    reservation["scratch_vram_mib"] = r.reserveScratchVramMiB;
+    Json out = Json::object();
+    out["budget"] = std::move(budget);
+    out["reservation"] = std::move(reservation);
+    return out;
+}
+
+} // namespace
+
+void OctiNetworkClient::setRobotHostResources(const RobotHostCapacity &resources)
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    _impl->robotHostResources = resources;
+    _impl->hasRobotHostResources = true;
+}
+
+bool OctiNetworkClient::robotHostResources(RobotHostCapacity &out) const
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    if (!_impl->hasRobotHostResources) {
+        return false;
+    }
+    out = _impl->robotHostResources;
+    return true;
+}
+
+void OctiNetworkClient::clearRobotHostResources()
+{
+    std::lock_guard<std::mutex> lock(_impl->tokenMutex);
+    _impl->robotHostResources = RobotHostCapacity();
+    _impl->hasRobotHostResources = false;
 }
 
 void OctiNetworkClient::setRobotSupportedVariants(
@@ -4238,6 +4625,10 @@ ApiResult<PresenceHeartbeatData> OctiNetworkClient::sendPresenceHeartbeat(
                                                 : robotResourceGroup();
     if (!rg.empty()) {
         body["resource_group"] = rg;
+    }
+    RobotHostCapacity hostRes;
+    if (robotHostResources(hostRes)) {
+        body["host_resources"] = robotHostResourcesToJson(hostRes);
     }
 
     httplib::Headers extra;
@@ -5542,9 +5933,13 @@ ApiResult<RobotConnectData> OctiNetworkClient::connectRobot(bool ifUnused)
     bool hasVars = false;
     std::vector<std::string> vars;
     std::string engVer;
+    RobotHostCapacity hostRes;
+    bool hasHostRes = false;
     {
         std::lock_guard<std::mutex> lock(_impl->tokenMutex);
         rg = _impl->robotResourceGroup;
+        hasHostRes = _impl->hasRobotHostResources;
+        hostRes = _impl->robotHostResources;
         hasVars = _impl->hasRobotSupportedVariants;
         vars = _impl->robotSupportedVariants;
         engVer = _impl->robotEngineVersion;
@@ -5552,6 +5947,9 @@ ApiResult<RobotConnectData> OctiNetworkClient::connectRobot(bool ifUnused)
 
     if (!rg.empty()) {
         body["resource_group"] = rg;
+    }
+    if (hasHostRes) {
+        body["host_resources"] = robotHostResourcesToJson(hostRes);
     }
     if (hasVars) {
         Json arr = Json::array();

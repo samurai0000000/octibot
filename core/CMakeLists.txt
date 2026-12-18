@@ -253,13 +253,35 @@ if(WIN32)
 else()
     find_package(Threads REQUIRED)
     find_package(OpenSSL REQUIRED)
+    # gzip/deflate REST transport (Accept-Encoding + transparent inflate).
+    # WIN32 stays zlib-free and uses native WinHTTP decompression instead.
+    set(_OCTI_SAVED_FIND_LIB_SUFFIXES "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+    if(OPENSSL_USE_STATIC_LIBS OR CMAKE_EXE_LINKER_FLAGS MATCHES "(^| )-static($| )")
+        set(ZLIB_USE_STATIC_LIBS ON)
+        set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+        unset(ZLIB_LIBRARY CACHE)
+        unset(ZLIB_LIBRARY_RELEASE CACHE)
+        unset(ZLIB_LIBRARY_DEBUG CACHE)
+    endif()
+    find_package(ZLIB REQUIRED)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES "${_OCTI_SAVED_FIND_LIB_SUFFIXES}")
+    if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        if("${ZLIB_LIBRARIES}" MATCHES "/x86_64-linux-gnu/")
+            message(FATAL_ERROR
+                "aarch64 cross-compile resolved host zlib (${ZLIB_LIBRARIES}); "
+                "install the arm64 multiarch package: "
+                "sudo apt-get install zlib1g-dev:arm64")
+        endif()
+    endif()
     target_compile_definitions(octi_core PUBLIC
         CPPHTTPLIB_OPENSSL_SUPPORT
+        CPPHTTPLIB_ZLIB_SUPPORT
     )
     target_link_libraries(octi_core PUBLIC
         Threads::Threads
         OpenSSL::SSL
         OpenSSL::Crypto
+        ZLIB::ZLIB
     )
 endif()
 

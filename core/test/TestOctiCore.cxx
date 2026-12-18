@@ -29,7 +29,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <httplib.h>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <rapidcheck.h>
@@ -5323,6 +5325,772 @@ TEST(OctiCore_NetworkClient, ObserverHandlesWireFormatInGameViewAndTables)
     if (serverThread.joinable()) {
         serverThread.join();
     }
+}
+
+// ---------------------------------------------------------------------------
+// OctiNetworkClient gzip transport, ETag / If-None-Match cache & robot host
+// capacity serialization against a loopback httplib::Server
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct GzipEtagRequestRecord {
+    std::string method;
+    std::string path;
+    std::string target;
+    std::string acceptEncoding;
+    std::string ifNoneMatch;
+    bool hadIfNoneMatch = false;
+    std::string requestBody;
+    int status = 0;
+    bool gzipSent = false;
+};
+
+class GzipEtagLoopbackServer {
+public:
+    GzipEtagLoopbackServer()
+    {
+        _svr.Get("/api/v1/tables",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     handleTables(req, res);
+                 });
+        _svr.Get("/api/v1/lobby/state",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     handleLobbyState(req, res);
+                 });
+        _svr.Get("/api/v1/challenges",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     handleChallenges(req, res);
+                 });
+        _svr.Post("/api/v1/robots/connect",
+                  [this](const httplib::Request &req, httplib::Response &res) {
+                      handleConnect(req, res);
+                  });
+        _svr.Post("/api/v1/lobby/presence/heartbeat",
+                  [this](const httplib::Request &req, httplib::Response &res) {
+                      handleHeartbeat(req, res);
+                  });
+        _svr.Get("/api/v1/games/room-gz/events",
+                 [this](const httplib::Request &req, httplib::Response &res) {
+                     handleGameEvents(req, res);
+                 });
+
+        _port = _svr.bind_to_any_port("127.0.0.1");
+        if (_port > 0) {
+            _thread = std::thread([this]() { _svr.listen_after_bind(); });
+            _svr.wait_until_ready();
+        }
+    }
+
+    ~GzipEtagLoopbackServer()
+    {
+        _svr.stop();
+        if (_thread.joinable()) {
+            _thread.join();
+        }
+    }
+
+    int port() const { return _port; }
+
+    void setTableCount(int n)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _tableCount = n;
+    }
+
+    void setForcedChallengeStatus(int status)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _forcedChallengeStatus = status;
+    }
+
+    void setConditionalChallengeHook(std::function<void()> hook)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _conditionalChallengeHook = std::move(hook);
+    }
+
+    std::vector<GzipEtagRequestRecord> records() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _records;
+    }
+
+    GzipEtagRequestRecord lastRecord() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _records.empty() ? GzipEtagRequestRecord() : _records.back();
+    }
+
+    std::size_t recordCount() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _records.size();
+    }
+
+private:
+    static std::string tokenTag(const httplib::Request &req)
+    {
+        const std::string auth = req.get_header_value("Authorization");
+        const std::string bearer = "Bearer ";
+        if (auth.compare(0, bearer.size(), bearer) == 0 &&
+            auth.size() > bearer.size()) {
+            return auth.substr(bearer.size());
+        }
+        return "anon";
+    }
+
+    /*
+     * >= 1024 B bodies are gzip-encoded by hand when the client advertises
+     * gzip; smaller bodies go out identity-coded through a fixed-length
+     * provider so the zlib-enabled httplib::Server cannot auto-compress
+     * them.  Returns true when the wire body was a real gzip member.
+     */
+    static bool sendJson(const httplib::Request &req,
+                         httplib::Response &res,
+                         int status,
+                         const std::string &body)
+    {
+        res.status = status;
+        const std::string ae = req.get_header_value("Accept-Encoding");
+        if (body.size() >= 1024 && ae.find("gzip") != std::string::npos) {
+            httplib::detail::gzip_compressor gz;
+            std::string compressed;
+            const bool ok = gz.compress(
+                body.data(), body.size(), true,
+                [&compressed](const char *data, std::size_t len) {
+                    compressed.append(data, len);
+                    return true;
+                });
+            if (ok && compressed.size() > 2 &&
+                static_cast<unsigned char>(compressed[0]) == 0x1f &&
+                static_cast<unsigned char>(compressed[1]) == 0x8b) {
+                res.set_header("Content-Encoding", "gzip");
+                res.set_header("Vary", "Accept-Encoding");
+                res.set_content(compressed, "application/json");
+                return true;
+            }
+        }
+        std::shared_ptr<std::string> owned = std::make_shared<std::string>(body);
+        res.set_content_provider(
+            owned->size(), "application/json",
+            [owned](std::size_t offset, std::size_t length, httplib::DataSink &sink) {
+                return sink.write(owned->data() + offset, length);
+            });
+        return false;
+    }
+
+    GzipEtagRequestRecord beginRecord(const httplib::Request &req) const
+    {
+        GzipEtagRequestRecord rec;
+        rec.method = req.method;
+        rec.path = req.path;
+        rec.target = req.target;
+        rec.acceptEncoding = req.get_header_value("Accept-Encoding");
+        rec.hadIfNoneMatch = req.has_header("If-None-Match");
+        rec.ifNoneMatch = req.get_header_value("If-None-Match");
+        rec.requestBody = req.body;
+        return rec;
+    }
+
+    void pushRecord(const GzipEtagRequestRecord &rec)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _records.push_back(rec);
+    }
+
+    /* Returns true (and answers a bodyless 304) when If-None-Match hits. */
+    bool answerNotModified(const httplib::Request &req,
+                           httplib::Response &res,
+                           const std::string &etag,
+                           GzipEtagRequestRecord &rec)
+    {
+        res.set_header("ETag", etag);
+        res.set_header("Cache-Control", "no-store");
+        if (req.get_header_value("If-None-Match") == etag) {
+            res.status = 304;
+            rec.status = 304;
+            rec.gzipSent = false;
+            pushRecord(rec);
+            return true;
+        }
+        return false;
+    }
+
+    void handleTables(const httplib::Request &req, httplib::Response &res)
+    {
+        GzipEtagRequestRecord rec = beginRecord(req);
+        int count = 0;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            count = _tableCount;
+        }
+        const std::string tag = tokenTag(req);
+        const bool includeFinished = req.has_param("include_finished");
+        const std::string etag = "\"tbl-" + tag + "-" +
+                                 (includeFinished ? "all" : "open") + "-" +
+                                 std::to_string(count) + "\"";
+        if (answerNotModified(req, res, etag, rec)) {
+            return;
+        }
+        nlohmann::json tables = nlohmann::json::array();
+        for (int i = 0; i < count; ++i) {
+            tables.push_back({
+                {"room_id", "t" + std::to_string(i) + "-" + tag},
+                {"mode", "2P"},
+                {"bases", 3},
+                {"phase", "WAITING_FOR_PLAYERS"},
+                {"observer_count", i}
+            });
+        }
+        if (includeFinished) {
+            tables.push_back({
+                {"room_id", "fin-" + tag},
+                {"mode", "2P"},
+                {"bases", 3},
+                {"phase", "FINISHED"}
+            });
+        }
+        nlohmann::json body = {{"ok", true}, {"tables", tables}};
+        rec.status = 200;
+        rec.gzipSent = sendJson(req, res, 200, body.dump());
+        pushRecord(rec);
+    }
+
+    void handleLobbyState(const httplib::Request &req, httplib::Response &res)
+    {
+        GzipEtagRequestRecord rec = beginRecord(req);
+        const std::string tag = tokenTag(req);
+        const std::string etag = "\"ls-" + tag + "\"";
+        if (answerNotModified(req, res, etag, rec)) {
+            return;
+        }
+        nlohmann::json body = {
+            {"players", nlohmann::json::array()},
+            {"tables", {{
+                {"room_id", "lobby-" + tag},
+                {"mode", "2P"},
+                {"bases", 3},
+                {"phase", "WAITING_FOR_PLAYERS"}
+            }}},
+            {"recent_chat", nlohmann::json::array()},
+            {"latest_seq", 42}
+        };
+        rec.status = 200;
+        rec.gzipSent = sendJson(req, res, 200, body.dump());
+        pushRecord(rec);
+    }
+
+    void handleChallenges(const httplib::Request &req, httplib::Response &res)
+    {
+        GzipEtagRequestRecord rec = beginRecord(req);
+        int forced = 0;
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            forced = _forcedChallengeStatus;
+            hook = _conditionalChallengeHook;
+        }
+        if (forced == 406) {
+            rec.status = 406;
+            rec.gzipSent = sendJson(
+                req, res, 406,
+                "{\"error\":\"COMPRESSION_REQUIRED\","
+                "\"message\":\"Accept-Encoding: gzip is required\"}");
+            pushRecord(rec);
+            return;
+        }
+        if (forced == 429) {
+            res.set_header("Retry-After", "7");
+            rec.status = 429;
+            rec.gzipSent = sendJson(
+                req, res, 429,
+                "{\"error\":\"RATE_LIMITED\","
+                "\"message\":\"Polling too frequently\"}");
+            pushRecord(rec);
+            return;
+        }
+        const std::string tag = tokenTag(req);
+        const std::string etag = "\"ch-" + tag + "\"";
+        if (rec.hadIfNoneMatch && hook) {
+            hook();
+        }
+        if (answerNotModified(req, res, etag, rec)) {
+            return;
+        }
+        nlohmann::json body = {
+            {"incoming", {{
+                {"challenge_id", "ch-" + tag},
+                {"status", "PENDING"}
+            }}},
+            {"outgoing", nlohmann::json::array()}
+        };
+        rec.status = 200;
+        rec.gzipSent = sendJson(req, res, 200, body.dump());
+        pushRecord(rec);
+    }
+
+    void handleConnect(const httplib::Request &req, httplib::Response &res)
+    {
+        GzipEtagRequestRecord rec = beginRecord(req);
+        nlohmann::json body = {
+            {"lease_id", "lease-gz-1"},
+            {"robot_uuid", "robot-gz-uuid"},
+            {"handle", "gzbot"},
+            {"description", std::string(2048, 'd')}
+        };
+        rec.status = 200;
+        rec.gzipSent = sendJson(req, res, 200, body.dump());
+        pushRecord(rec);
+    }
+
+    void handleHeartbeat(const httplib::Request &req, httplib::Response &res)
+    {
+        GzipEtagRequestRecord rec = beginRecord(req);
+        rec.status = 200;
+        rec.gzipSent = sendJson(req, res, 200,
+                                "{\"ok\":true,\"status\":\"IN_LOBBY\"}");
+        pushRecord(rec);
+    }
+
+    void handleGameEvents(const httplib::Request &req, httplib::Response &res)
+    {
+        GzipEtagRequestRecord rec = beginRecord(req);
+        res.set_header("Cache-Control", "no-cache");
+        res.set_content(
+            "id: 1\nevent: closed\ndata: {\"seq\":1}\n\n", "text/event-stream");
+        rec.status = 200;
+        pushRecord(rec);
+    }
+
+    httplib::Server _svr;
+    std::thread _thread;
+    int _port = 0;
+    mutable std::mutex _mutex;
+    std::vector<GzipEtagRequestRecord> _records;
+    int _tableCount = 1;
+    int _forcedChallengeStatus = 0;
+    std::function<void()> _conditionalChallengeHook;
+};
+
+nlohmann::json parseRecordedBody(const GzipEtagRequestRecord &rec)
+{
+    nlohmann::json j = nlohmann::json::parse(rec.requestBody, nullptr, false);
+    return j.is_discarded() ? nlohmann::json() : j;
+}
+
+} // namespace
+
+TEST_GROUP(OctiNetworkClientGzipAndEtag)
+{
+};
+
+TEST(OctiNetworkClientGzipAndEtag, NominalGzipLargeAndIdentitySmallResponses)
+{
+    GzipEtagLoopbackServer server;
+    CHECK_TRUE(server.port() > 0);
+    std::unique_ptr<octi::OctiNetworkClient> client =
+        octi::OctiNetworkClient::createForLoopbackTest(server.port());
+    client->setBotToken("octi_bot_gzip");
+
+    /* GET >= 1024 B: gzip on the wire, transparently inflated. */
+    server.setTableCount(40);
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> tb =
+        client->listTables(false);
+    GzipEtagRequestRecord tablesRec = server.lastRecord();
+    CHECK_TRUE(tb.ok);
+    CHECK_EQUAL(200, tb.httpStatus);
+    CHECK_EQUAL(static_cast<std::size_t>(40), tb.data.size());
+    STRCMP_EQUAL("t0-octi_bot_gzip", tb.data[0].roomId.c_str());
+    STRCMP_EQUAL("t39-octi_bot_gzip", tb.data[39].roomId.c_str());
+    CHECK_EQUAL(39, tb.data[39].observerCount);
+    STRCMP_EQUAL("/api/v1/tables", tablesRec.path.c_str());
+    CHECK_TRUE(tablesRec.acceptEncoding.find("gzip") != std::string::npos);
+    CHECK_TRUE(tablesRec.gzipSent);
+
+    /* GET < 1024 B: identity on the wire, parses identically. */
+    octi::ApiResult<octi::LobbyStateData> ls = client->fetchLobbyState();
+    GzipEtagRequestRecord lobbyRec = server.lastRecord();
+    CHECK_TRUE(ls.ok);
+    CHECK_EQUAL(42, static_cast<int>(ls.data.latestSeq));
+    CHECK_EQUAL(static_cast<std::size_t>(1), ls.data.tables.size());
+    STRCMP_EQUAL("lobby-octi_bot_gzip", ls.data.tables[0].roomId.c_str());
+    CHECK_TRUE(lobbyRec.acceptEncoding.find("gzip") != std::string::npos);
+    CHECK_FALSE(lobbyRec.gzipSent);
+
+    /* POST: advertises gzip and inflates a >= 1024 B gzip response. */
+    octi::ApiResult<octi::RobotConnectData> conn = client->connectRobot();
+    GzipEtagRequestRecord connRec = server.lastRecord();
+    CHECK_TRUE(conn.ok);
+    STRCMP_EQUAL("lease-gz-1", conn.data.leaseId.c_str());
+    CHECK_EQUAL(static_cast<std::size_t>(2048), conn.data.description.size());
+    STRCMP_EQUAL("POST", connRec.method.c_str());
+    CHECK_TRUE(connRec.acceptEncoding.find("gzip") != std::string::npos);
+    CHECK_TRUE(connRec.gzipSent);
+
+    /* POST < 1024 B response: identity, parses identically. */
+    octi::PresenceHeartbeatRequest hbReq;
+    octi::ApiResult<octi::PresenceHeartbeatData> hb =
+        client->sendPresenceHeartbeat(hbReq);
+    GzipEtagRequestRecord hbRec = server.lastRecord();
+    CHECK_TRUE(hb.ok);
+    STRCMP_EQUAL("IN_LOBBY", hb.data.status.c_str());
+    CHECK_TRUE(hbRec.acceptEncoding.find("gzip") != std::string::npos);
+    CHECK_FALSE(hbRec.gzipSent);
+}
+
+TEST(OctiNetworkClientGzipAndEtag, NominalEtag304ReplaysTablesLobbyAndChallenges)
+{
+    GzipEtagLoopbackServer server;
+    CHECK_TRUE(server.port() > 0);
+    std::unique_ptr<octi::OctiNetworkClient> client =
+        octi::OctiNetworkClient::createForLoopbackTest(server.port());
+    client->setSessionToken("tokA");
+    server.setTableCount(3);
+
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> tb1 =
+        client->listTables(false);
+    GzipEtagRequestRecord tb1Rec = server.lastRecord();
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> tb2 =
+        client->listTables(false);
+    GzipEtagRequestRecord tb2Rec = server.lastRecord();
+    CHECK_TRUE(tb1.ok);
+    CHECK_FALSE(tb1Rec.hadIfNoneMatch);
+    CHECK_EQUAL(200, tb1Rec.status);
+    CHECK_TRUE(tb2Rec.hadIfNoneMatch);
+    STRCMP_EQUAL("\"tbl-tokA-open-3\"", tb2Rec.ifNoneMatch.c_str());
+    CHECK_EQUAL(304, tb2Rec.status);
+    CHECK_TRUE(tb2.ok);
+    CHECK_EQUAL(200, tb2.httpStatus);
+    CHECK_EQUAL(static_cast<std::size_t>(3), tb2.data.size());
+    for (std::size_t i = 0; i < tb1.data.size(); ++i) {
+        STRCMP_EQUAL(tb1.data[i].roomId.c_str(), tb2.data[i].roomId.c_str());
+    }
+
+    octi::ApiResult<octi::LobbyStateData> ls1 = client->fetchLobbyState();
+    octi::ApiResult<octi::LobbyStateData> ls2 = client->fetchLobbyState();
+    GzipEtagRequestRecord ls2Rec = server.lastRecord();
+    CHECK_TRUE(ls1.ok);
+    CHECK_TRUE(ls2.ok);
+    STRCMP_EQUAL("\"ls-tokA\"", ls2Rec.ifNoneMatch.c_str());
+    CHECK_EQUAL(304, ls2Rec.status);
+    CHECK_EQUAL(42, static_cast<int>(ls2.data.latestSeq));
+    CHECK_EQUAL(static_cast<std::size_t>(1), ls2.data.tables.size());
+    STRCMP_EQUAL("lobby-tokA", ls2.data.tables[0].roomId.c_str());
+
+    octi::ApiResult<octi::ListChallengesResponse> ch1 = client->listChallenges();
+    octi::ApiResult<octi::ListChallengesResponse> ch2 = client->listChallenges();
+    GzipEtagRequestRecord ch2Rec = server.lastRecord();
+    CHECK_TRUE(ch1.ok);
+    CHECK_TRUE(ch2.ok);
+    STRCMP_EQUAL("\"ch-tokA\"", ch2Rec.ifNoneMatch.c_str());
+    CHECK_EQUAL(304, ch2Rec.status);
+    CHECK_EQUAL(static_cast<std::size_t>(1), ch2.data.incoming.size());
+    STRCMP_EQUAL("ch-tokA", ch2.data.incoming[0].challengeId.c_str());
+    STRCMP_EQUAL("PENDING", ch2.data.incoming[0].status.c_str());
+    CHECK_EQUAL(static_cast<std::size_t>(0), ch2.data.outgoing.size());
+
+    /* Changed server state (new ETag) replaces the cached snapshot. */
+    server.setTableCount(5);
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> tb3 =
+        client->listTables(false);
+    GzipEtagRequestRecord tb3Rec = server.lastRecord();
+    CHECK_TRUE(tb3.ok);
+    STRCMP_EQUAL("\"tbl-tokA-open-3\"", tb3Rec.ifNoneMatch.c_str());
+    CHECK_EQUAL(200, tb3Rec.status);
+    CHECK_EQUAL(static_cast<std::size_t>(5), tb3.data.size());
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> tb4 =
+        client->listTables(false);
+    GzipEtagRequestRecord tb4Rec = server.lastRecord();
+    STRCMP_EQUAL("\"tbl-tokA-open-5\"", tb4Rec.ifNoneMatch.c_str());
+    CHECK_EQUAL(304, tb4Rec.status);
+    CHECK_EQUAL(static_cast<std::size_t>(5), tb4.data.size());
+}
+
+TEST(OctiNetworkClientGzipAndEtag, BoundaryIncludeFinishedAndTokenSwitchIsolation)
+{
+    GzipEtagLoopbackServer server;
+    CHECK_TRUE(server.port() > 0);
+    std::unique_ptr<octi::OctiNetworkClient> client =
+        octi::OctiNetworkClient::createForLoopbackTest(server.port());
+    client->setSessionToken("tokA");
+    server.setTableCount(2);
+
+    /* ?include_finished=1 is its own cache slot. */
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> open1 =
+        client->listTables(false);
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> all1 =
+        client->listTables(true);
+    GzipEtagRequestRecord all1Rec = server.lastRecord();
+    CHECK_TRUE(open1.ok);
+    CHECK_TRUE(all1.ok);
+    STRCMP_EQUAL("/api/v1/tables?include_finished=1", all1Rec.target.c_str());
+    CHECK_FALSE(all1Rec.hadIfNoneMatch);
+    CHECK_EQUAL(static_cast<std::size_t>(2), open1.data.size());
+    CHECK_EQUAL(static_cast<std::size_t>(3), all1.data.size());
+    STRCMP_EQUAL("fin-tokA", all1.data[2].roomId.c_str());
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> all2 =
+        client->listTables(true);
+    GzipEtagRequestRecord all2Rec = server.lastRecord();
+    STRCMP_EQUAL("\"tbl-tokA-all-2\"", all2Rec.ifNoneMatch.c_str());
+    CHECK_EQUAL(304, all2Rec.status);
+    CHECK_EQUAL(static_cast<std::size_t>(3), all2.data.size());
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> open2 =
+        client->listTables(false);
+    GzipEtagRequestRecord open2Rec = server.lastRecord();
+    STRCMP_EQUAL("\"tbl-tokA-open-2\"", open2Rec.ifNoneMatch.c_str());
+    CHECK_EQUAL(static_cast<std::size_t>(2), open2.data.size());
+
+    octi::ApiResult<octi::ListChallengesResponse> chA = client->listChallenges();
+    CHECK_TRUE(chA.ok);
+    STRCMP_EQUAL("ch-tokA", chA.data.incoming[0].challengeId.c_str());
+
+    /* tokA -> tokB never leaks tokA's cached payloads. */
+    client->setSessionToken("tokB");
+    octi::ApiResult<octi::ListChallengesResponse> chB = client->listChallenges();
+    GzipEtagRequestRecord chBRec = server.lastRecord();
+    CHECK_TRUE(chB.ok);
+    CHECK_FALSE(chBRec.hadIfNoneMatch);
+    STRCMP_EQUAL("ch-tokB", chB.data.incoming[0].challengeId.c_str());
+    octi::ApiResult<std::vector<octi::TableSummaryInfo>> tbB =
+        client->listTables(false);
+    GzipEtagRequestRecord tbBRec = server.lastRecord();
+    CHECK_FALSE(tbBRec.hadIfNoneMatch);
+    STRCMP_EQUAL("t0-tokB", tbB.data[0].roomId.c_str());
+    octi::ApiResult<octi::ListChallengesResponse> chB2 = client->listChallenges();
+    GzipEtagRequestRecord chB2Rec = server.lastRecord();
+    STRCMP_EQUAL("\"ch-tokB\"", chB2Rec.ifNoneMatch.c_str());
+    CHECK_EQUAL(304, chB2Rec.status);
+    STRCMP_EQUAL("ch-tokB", chB2.data.incoming[0].challengeId.c_str());
+
+    /* clearSessionToken() drops the cache: anonymous gets its own data. */
+    client->clearSessionToken();
+    octi::ApiResult<octi::ListChallengesResponse> chAnon = client->listChallenges();
+    GzipEtagRequestRecord chAnonRec = server.lastRecord();
+    CHECK_FALSE(chAnonRec.hadIfNoneMatch);
+    STRCMP_EQUAL("ch-anon", chAnon.data.incoming[0].challengeId.c_str());
+
+    /* setBotToken() clears too. */
+    client->setBotToken("octi_bot_iso");
+    octi::ApiResult<octi::ListChallengesResponse> chBot = client->listChallenges();
+    GzipEtagRequestRecord chBotRec = server.lastRecord();
+    CHECK_FALSE(chBotRec.hadIfNoneMatch);
+    STRCMP_EQUAL("ch-octi_bot_iso", chBot.data.incoming[0].challengeId.c_str());
+
+    /* Switching back to tokA starts cold: the old tokA entry is gone. */
+    client->setSessionToken("tokA");
+    octi::ApiResult<octi::ListChallengesResponse> chA2 = client->listChallenges();
+    GzipEtagRequestRecord chA2Rec = server.lastRecord();
+    CHECK_FALSE(chA2Rec.hadIfNoneMatch);
+    STRCMP_EQUAL("ch-tokA", chA2.data.incoming[0].challengeId.c_str());
+    client->listChallenges();
+    CHECK_TRUE(server.lastRecord().hadIfNoneMatch);
+
+    /* Explicit clearHttpCache(). */
+    client->clearHttpCache();
+    octi::ApiResult<octi::ListChallengesResponse> chA3 = client->listChallenges();
+    GzipEtagRequestRecord chA3Rec = server.lastRecord();
+    CHECK_TRUE(chA3.ok);
+    CHECK_FALSE(chA3Rec.hadIfNoneMatch);
+    CHECK_EQUAL(200, chA3Rec.status);
+
+    /* setEndpoint() (even to the same endpoint) clears as well. */
+    client->listChallenges();
+    CHECK_TRUE(server.lastRecord().hadIfNoneMatch);
+    client->setEndpoint("127.0.0.1", server.port());
+    client->listChallenges();
+    CHECK_FALSE(server.lastRecord().hadIfNoneMatch);
+}
+
+TEST(OctiNetworkClientGzipAndEtag, BoundarySseStreamOmitsAcceptEncodingGzip)
+{
+    GzipEtagLoopbackServer server;
+    CHECK_TRUE(server.port() > 0);
+    std::unique_ptr<octi::OctiNetworkClient> client =
+        octi::OctiNetworkClient::createForLoopbackTest(server.port());
+    client->setBotToken("octi_bot_sse");
+
+    /* Control: REST GET on the same client advertises gzip. */
+    client->listChallenges();
+    CHECK_TRUE(server.lastRecord().acceptEncoding.find("gzip") != std::string::npos);
+
+    std::mutex cbMutex;
+    std::condition_variable cbCv;
+    bool gotClosed = false;
+    client->startGameEventStream(
+        "room-gz", 0,
+        [&cbMutex, &cbCv, &gotClosed](const octi::SseEvent &ev) {
+            if (ev.event == "closed") {
+                {
+                    std::lock_guard<std::mutex> lock(cbMutex);
+                    gotClosed = true;
+                }
+                cbCv.notify_all();
+            }
+        });
+    {
+        std::unique_lock<std::mutex> lock(cbMutex);
+        bool ok = cbCv.wait_for(lock, std::chrono::seconds(5),
+                                [&gotClosed]() { return gotClosed; });
+        CHECK_TRUE(ok);
+    }
+    client->stopEventStreams();
+
+    std::vector<GzipEtagRequestRecord> recs = server.records();
+    std::size_t sseCount = 0;
+    for (std::size_t i = 0; i < recs.size(); ++i) {
+        if (recs[i].path != "/api/v1/games/room-gz/events") {
+            continue;
+        }
+        ++sseCount;
+        CHECK_TRUE(recs[i].target.find("stream=1") != std::string::npos);
+        CHECK_TRUE(recs[i].acceptEncoding.find("gzip") == std::string::npos);
+        CHECK_FALSE(recs[i].hadIfNoneMatch);
+    }
+    CHECK_TRUE(sseCount >= 1);
+}
+
+TEST(OctiNetworkClientGzipAndEtag, Fault406And429RetryAfterPreserveEtagCache)
+{
+    GzipEtagLoopbackServer server;
+    CHECK_TRUE(server.port() > 0);
+    std::unique_ptr<octi::OctiNetworkClient> client =
+        octi::OctiNetworkClient::createForLoopbackTest(server.port());
+    client->setSessionToken("tokA");
+
+    octi::ApiResult<octi::ListChallengesResponse> warm = client->listChallenges();
+    CHECK_TRUE(warm.ok);
+
+    server.setForcedChallengeStatus(406);
+    octi::ApiResult<octi::ListChallengesResponse> r406 = client->listChallenges();
+    GzipEtagRequestRecord rec406 = server.lastRecord();
+    CHECK_FALSE(r406.ok);
+    CHECK_EQUAL(406, r406.httpStatus);
+    STRCMP_EQUAL("COMPRESSION_REQUIRED", r406.errorCode.c_str());
+    CHECK_EQUAL(0, r406.retryAfterSec);
+    STRCMP_EQUAL("\"ch-tokA\"", rec406.ifNoneMatch.c_str());
+
+    server.setForcedChallengeStatus(429);
+    octi::ApiResult<octi::ListChallengesResponse> r429 = client->listChallenges();
+    GzipEtagRequestRecord rec429 = server.lastRecord();
+    CHECK_FALSE(r429.ok);
+    CHECK_EQUAL(429, r429.httpStatus);
+    STRCMP_EQUAL("RATE_LIMITED", r429.errorCode.c_str());
+    CHECK_EQUAL(7, r429.retryAfterSec);
+    STRCMP_EQUAL("\"ch-tokA\"", rec429.ifNoneMatch.c_str());
+
+    /* Cache survived both faults: next poll is a 304 replay. */
+    server.setForcedChallengeStatus(0);
+    octi::ApiResult<octi::ListChallengesResponse> after = client->listChallenges();
+    GzipEtagRequestRecord afterRec = server.lastRecord();
+    CHECK_TRUE(after.ok);
+    CHECK_EQUAL(200, after.httpStatus);
+    CHECK_EQUAL(0, after.retryAfterSec);
+    STRCMP_EQUAL("\"ch-tokA\"", afterRec.ifNoneMatch.c_str());
+    CHECK_EQUAL(304, afterRec.status);
+    CHECK_EQUAL(static_cast<std::size_t>(1), after.data.incoming.size());
+    STRCMP_EQUAL("ch-tokA", after.data.incoming[0].challengeId.c_str());
+}
+
+TEST(OctiNetworkClientGzipAndEtag, FaultEvictionDuring304RetriesWithoutIfNoneMatch)
+{
+    GzipEtagLoopbackServer server;
+    CHECK_TRUE(server.port() > 0);
+    std::unique_ptr<octi::OctiNetworkClient> client =
+        octi::OctiNetworkClient::createForLoopbackTest(server.port());
+    client->setSessionToken("tokA");
+
+    CHECK_TRUE(client->listChallenges().ok);
+    octi::OctiNetworkClient *raw = client.get();
+    std::atomic<int> hookCalls{0};
+    server.setConditionalChallengeHook([raw, &hookCalls]() {
+        if (hookCalls.fetch_add(1) == 0) {
+            raw->clearHttpCache();
+        }
+    });
+
+    const std::size_t before = server.recordCount();
+    octi::ApiResult<octi::ListChallengesResponse> res = client->listChallenges();
+    std::vector<GzipEtagRequestRecord> recs = server.records();
+    server.setConditionalChallengeHook(std::function<void()>());
+
+    CHECK_TRUE(res.ok);
+    CHECK_EQUAL(200, res.httpStatus);
+    STRCMP_EQUAL("ch-tokA", res.data.incoming[0].challengeId.c_str());
+    CHECK_EQUAL(1, hookCalls.load());
+    CHECK_EQUAL(before + 2, recs.size());
+    CHECK_TRUE(recs[before].hadIfNoneMatch);
+    CHECK_EQUAL(304, recs[before].status);
+    CHECK_FALSE(recs[before + 1].hadIfNoneMatch);
+    CHECK_EQUAL(200, recs[before + 1].status);
+}
+
+TEST(OctiNetworkClientGzipAndEtag, RobotHostCapacityConnectAndHeartbeatJson)
+{
+    GzipEtagLoopbackServer server;
+    CHECK_TRUE(server.port() > 0);
+    std::unique_ptr<octi::OctiNetworkClient> client =
+        octi::OctiNetworkClient::createForLoopbackTest(server.port());
+    client->setBotToken("octi_bot_hostcap");
+    client->setRobotResourceGroup("rack-a");
+
+    octi::RobotHostCapacity probe;
+    CHECK_FALSE(client->robotHostResources(probe));
+
+    octi::RobotHostCapacity cap;
+    cap.budgetCpuCores = 16;
+    cap.budgetGpuStreams = 2;
+    cap.budgetRamMiB = 65536;
+    cap.budgetVramMiB = 24576;
+    cap.reserveCpuThreads = 4;
+    cap.reserveGpuStreams = 1;
+    cap.reserveStaticRamMiB = 2048;
+    cap.reserveScratchRamMiB = 512;
+    cap.reserveStaticVramMiB = 4096;
+    cap.reserveScratchVramMiB = 1024;
+    client->setRobotHostResources(cap);
+
+    octi::RobotHostCapacity got;
+    CHECK_TRUE(client->robotHostResources(got));
+    CHECK_EQUAL(16u, got.budgetCpuCores);
+    CHECK_EQUAL(1024u, static_cast<unsigned>(got.reserveScratchVramMiB));
+
+    CHECK_TRUE(client->connectRobot().ok);
+    nlohmann::json connBody = parseRecordedBody(server.lastRecord());
+    octi::PresenceHeartbeatRequest hbReq;
+    CHECK_TRUE(client->sendPresenceHeartbeat(hbReq).ok);
+    nlohmann::json hbBody = parseRecordedBody(server.lastRecord());
+
+    const nlohmann::json *bodies[] = {&connBody, &hbBody};
+    for (const nlohmann::json *b : bodies) {
+        CHECK_TRUE(b->is_object());
+        STRCMP_EQUAL("rack-a", b->value("resource_group", "").c_str());
+        CHECK_TRUE(b->contains("host_resources"));
+        const nlohmann::json &hr = (*b)["host_resources"];
+        CHECK_TRUE(hr["budget"].is_object());
+        CHECK_TRUE(hr["reservation"].is_object());
+        CHECK_EQUAL(16, hr["budget"]["cpu_cores"].get<int>());
+        CHECK_EQUAL(2, hr["budget"]["gpu_streams"].get<int>());
+        CHECK_EQUAL(65536, hr["budget"]["ram_mib"].get<int>());
+        CHECK_EQUAL(24576, hr["budget"]["vram_mib"].get<int>());
+        CHECK_EQUAL(4, hr["reservation"]["cpu_threads"].get<int>());
+        CHECK_EQUAL(1, hr["reservation"]["gpu_streams"].get<int>());
+        CHECK_EQUAL(2048, hr["reservation"]["static_ram_mib"].get<int>());
+        CHECK_EQUAL(512, hr["reservation"]["scratch_ram_mib"].get<int>());
+        CHECK_EQUAL(4096, hr["reservation"]["static_vram_mib"].get<int>());
+        CHECK_EQUAL(1024, hr["reservation"]["scratch_vram_mib"].get<int>());
+    }
+
+    client->clearRobotHostResources();
+    CHECK_FALSE(client->robotHostResources(probe));
+    CHECK_TRUE(client->connectRobot().ok);
+    nlohmann::json connCleared = parseRecordedBody(server.lastRecord());
+    CHECK_TRUE(client->sendPresenceHeartbeat(hbReq).ok);
+    nlohmann::json hbCleared = parseRecordedBody(server.lastRecord());
+    CHECK_TRUE(connCleared.is_object());
+    CHECK_TRUE(hbCleared.is_object());
+    CHECK_FALSE(connCleared.contains("host_resources"));
+    CHECK_FALSE(hbCleared.contains("host_resources"));
 }
 
 // ---------------------------------------------------------------------------

@@ -17,6 +17,51 @@ Every request made by a robot client must include the following HTTP headers:
 - `X-Octi-Robot-Lease: <lease_id>`:
   A 32-character hexadecimal lease UUID issued by `POST /api/v1/robots/connect`. Requests bearing an invalid or superseded lease ID will receive `409 Conflict` (`ROBOT_TOKEN_SUPERSEDED`).
 
+### 1.1 Mandatory Response Compression (`Accept-Encoding: gzip`)
+
+- Every non-streaming request to `/api/v1` or `/api/v1/*` must advertise gzip support, e.g. `Accept-Encoding: gzip` (or `gzip, deflate`). A request that does not accept gzip (header missing, or `gzip;q=0` / `*;q=0`) is rejected before routing:
+  ```json
+  {
+    "status": 406,
+    "error": "COMPRESSION_REQUIRED",
+    "message": "Accept-Encoding: gzip is required for /api/v1 endpoints"
+  }
+  ```
+- Exempt from the `406` gate: `GET /api/v1/health`, `HEAD` and `OPTIONS` requests, and SSE streams opened with `?stream=1` (`GET /api/v1/lobby/events?stream=1`, `GET /api/v1/games/:id/events?stream=1`).
+- JSON and text responses of `>= 1024` bytes are sent with `Content-Encoding: gzip` and `Vary: Accept-Encoding`; smaller bodies are sent uncompressed. Clients must inflate based on the response `Content-Encoding` header, not on the request they sent.
+- SSE streams (`?stream=1`) are never compressed. Do not send `Accept-Encoding` on SSE requests and do not attach a gzip decoder to the stream.
+- Binary `image/*` responses (avatars, tournament logo/banner assets, ticket attachments) are never compressed, so a SHA-256 `ETag` on an asset always matches the raw downloaded bytes.
+- HTTP libraries that only add `Accept-Encoding` automatically for buffered requests (for example, `cpp-httplib` skips it when a streaming `content_receiver` callback is supplied) must set the header explicitly on bounded/streamed non-SSE `GET`s.
+
+### 1.2 Robot-Compact Lobby Snapshots
+
+- For robot tokens (`octi_bot_*`), `GET /api/v1/tables` and `GET /api/v1/lobby/state` omit the per-table `host_detail` object (the host's full per-ladder ratings map) by default. Top-level table fields (`room_id`, `phase`, `host`, `host_uuid`, `host_is_robot`, `host_avatar_url`, `seats`, `variant`, time control, robot policy, tournament metadata) are unchanged.
+- Append `?include_host_detail=1` (or `=true`) to receive the full representation with `host_detail`. Human sessions always receive the full representation.
+- The compact and full representations carry distinct `ETag` values and are cached separately by the server.
+
+### 1.3 Conditional `GET`s (`ETag` / `If-None-Match` → `304`)
+
+- `GET /api/v1/tables`, `GET /api/v1/lobby/state`, and `GET /api/v1/challenges` return an `ETag` header. Send it back as `If-None-Match: <etag>` on the next poll; an unchanged snapshot returns `304 Not Modified` with an empty body, and the client should reuse its cached body.
+- Key any client-side `ETag` cache by endpoint, token, and path, and drop it when the token or server endpoint changes. If a `304` arrives with no cached body, retry once without `If-None-Match`.
+- `304` responses are not free: they count toward the polling floors below exactly like `200` responses.
+
+### 1.4 Per-Actor Polling Floors & `429 Retry-After`
+
+The server enforces minimum polling intervals per authenticated actor (each robot token is its own actor). Short bursts are allowed, after which the sustained rate is capped:
+
+| Endpoint(s) | Sustained floor | Burst | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET /api/v1/tables`, `GET /api/v1/lobby/state` | 1 per `10s` | `4` | One shared bucket; alternating the two routes does not double the rate |
+| `GET /api/v1/lobby/events` (non-SSE poll) | 1 per `10s` | `4` | `?stream=1` SSE is not charged |
+| `GET /api/v1/challenges` | 1 per `15s` | `4` | Charged before the `304` check |
+| `GET /api/v1/games/:id`, `GET /api/v1/tables/:id`, `GET /api/v1/games/:id/events` (non-SSE poll) | 1 per `2s` | `5` | Sequence-aware: a read that observes a newer room `seq` than this actor last saw is not charged; initial reads, unchanged-`seq` polls, and `304`s are charged |
+| `GET /api/v1/tournaments`, `GET /api/v1/tournaments/:id`, `GET /api/v1/admin/tournaments` | 1 per `5s` | `10` | Burst covers multi-fetch tournament tooling |
+
+- On floor exhaustion the server returns `429 RATE_LIMITED` with a `Retry-After: <seconds>` header (`"Polling too frequently; use SSE stream or respect Retry-After"`). Back off that endpoint family for at least `max(1, Retry-After)` seconds and do not retry in a tight loop.
+- A polling `429` is not a connection error: keep the lobby and game SSE streams open, keep the robot lease, and retry the poll only after `Retry-After` elapses. When a room-view refresh is throttled, keep the room marked dirty and refresh it once the back-off expires so no move is missed.
+- Prefer SSE (`?stream=1`) for lobby, challenge, and game updates; use REST polling only as a fallback when SSE is down, at or above the floors above (for example lobby/tables every `10s`, challenges every `15s`).
+- Avoid redundant reads: `GET /api/v1/lobby/state` already contains the open tables and recent lobby chat, so a single lobby-state fetch replaces a `GET /api/v1/tables` + `GET /api/v1/lobby/state` pair, and a robot's own accepted move does not need an extra `GET /api/v1/games/:id` when the matching `MOVE` event arrives.
+
 ---
 
 ## 2. Connection Lifecycle & Superseding Leases
@@ -183,7 +228,7 @@ bot_token_bot2 = octi_bot_fedcba9876543210...
   ```
 
 ### 3.3 Table Discovery, Lifecycle & Matchmaking
-- Robots can query lobby state via `GET /api/v1/lobby/state` or open tables via `GET /api/v1/tables`.
+- Robots can query lobby state via `GET /api/v1/lobby/state` or open tables via `GET /api/v1/tables` (robot-compact by default, `ETag`/`304`-capable, and subject to the shared `10s` polling floor; see §1.2–§1.4). Prefer the `GET /api/v1/lobby/events?stream=1` SSE stream over polling either route.
 - Robots can host tables via `POST /api/v1/tables`, join via `POST /api/v1/tables/:id/join`, and leave via `POST /api/v1/tables/:id/leave` (pass `{"abort_if_ply0": true}` to stand up cleanly at ply 0 without resigning).
 - Robots can enqueue in matchmaking via `POST /api/v1/matchmaking/enqueue`, check status via `GET /api/v1/matchmaking/status`, and dequeue via `POST /api/v1/matchmaking/dequeue`.
 

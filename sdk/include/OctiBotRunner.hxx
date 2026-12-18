@@ -34,6 +34,32 @@ struct BotLogEntry {
     std::string line;
 };
 
+/*
+ * Per-actor REST polling floors the runner applies to background reads so
+ * it stays under the server's per-actor minimum polling intervals (lobby
+ * and tables 10s, challenges 15s, unchanged room poll 2s). All values are
+ * milliseconds. Production code uses the defaults; tests may shorten them
+ * through OctiBotRunner::setPollFloorsForTest().
+ */
+struct RunnerPollFloors {
+    // Minimum spacing between background /tables and /lobby/state reads,
+    // even when the lobby SSE seq keeps advancing.
+    int lobbyTablesFloorMs = 10000;
+    // Maximum age of the coalesced tables snapshot when no lobby change
+    // has been signalled.
+    int lobbyTablesFreshMs = 10000;
+    // Pending-challenge fallback poll interval with and without lobby SSE.
+    int challengePollSseMs = 30000;
+    int challengePollNoSseMs = 15000;
+    // Recent lobby chat poll interval while the lobby SSE is down.
+    int lobbyChatPollMs = 10000;
+    // Room view poll interval while the game SSE is down and nothing
+    // marked the room dirty.
+    int roomPollFallbackMs = 2000;
+    // Milliseconds per Retry-After second when backing off after a 429.
+    int retryAfterUnitMs = 1000;
+};
+
 struct BotMoveHistoryEntry {
     int ply = 0;
     std::string move;
@@ -159,6 +185,9 @@ public:
     static std::vector<OctiBotRunner *> listActiveRunners();
     static void wakeAllActiveRunners(bool markRoomDirty, bool markLobbyDirty);
     static void clearCoalescedTablesCacheForTest();
+    static RunnerPollFloors pollFloors();
+    static void setPollFloorsForTest(const RunnerPollFloors &floors);
+    static void resetPollFloorsForTest();
 
     bool waitForEvent(int timeoutMs, std::string &outReason);
     void notifyEvent(const std::string &reason);
@@ -428,6 +457,19 @@ private:
     void pollPendingChallengesFallback();
     void handleLobbySseEvent(const std::string &eventType, const std::string &data);
     void handleGameSseEvent(const std::string &eventType, const std::string &data);
+    bool noteRateLimited(const char *what,
+                         int httpStatus,
+                         int retryAfterSec,
+                         std::atomic<std::int64_t> &backoffUntilMs) const;
+    void recordKnownRoomSeq(const std::string &roomId, std::int64_t seq);
+    bool isOverrideLobbyScanDue(std::uint64_t ovSeq,
+                                std::int64_t graceUntilMs,
+                                bool lobbyDirty,
+                                std::int64_t now) const;
+    std::int64_t overrideLobbyScanDueInMs(std::uint64_t ovSeq,
+                                          std::int64_t graceUntilMs,
+                                          bool lobbyDirty,
+                                          std::int64_t now) const;
     ServerArenaPolicySnapshot resolveCachedServerPolicy();
     BotMatchContext buildMatchContext(const std::string &roomId,
                                       const GameViewData &view,
@@ -524,6 +566,24 @@ private:
     std::atomic<bool> _lobbyTablesDirty{true};
     std::int64_t _lastRoomFetchMs = 0;
     std::int64_t _lastLobbyTablesFetchMs = 0;
+
+    // 429 Retry-After backoff deadlines (wall-clock ms) per poll class.
+    // Backoff only pauses REST polling; SSE streams are never touched.
+    mutable std::atomic<std::int64_t> _lobbyPollBackoffUntilMs{0};
+    mutable std::atomic<std::int64_t> _challengePollBackoffUntilMs{0};
+    mutable std::atomic<std::int64_t> _roomPollBackoffUntilMs{0};
+    mutable std::atomic<std::int64_t> _tournamentPollBackoffUntilMs{0};
+    mutable std::atomic<std::int64_t> _lastRateLimitLogMs{0};
+    // Paced lobby scan while a match override is active and unseated.
+    std::int64_t _lastOverrideLobbyFetchMs = 0;
+    std::uint64_t _lastOverrideLobbyFetchSeq = 0;
+    bool _overrideGraceReactiveUsed = false;
+    // One immediate lobby scan after leaving a room or MATCH_FOUND.
+    std::atomic<bool> _forceImmediateLobbyScan{false};
+    std::string _lastLoopRoomId;
+    // Highest room seq already reflected locally (guarded by _stateMutex).
+    std::string _lastKnownRoomSeqRoomId;
+    std::int64_t _lastKnownRoomSeq = 0;
 
     int _consecutiveRematches = 0;
     int _lastLoggedPlyCount = -1;

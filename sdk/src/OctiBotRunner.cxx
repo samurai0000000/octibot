@@ -63,6 +63,22 @@ static std::mutex s_tablesCacheMutex;
 static std::map<std::string, std::shared_ptr<EndpointTablesCacheEntry>>
     s_tablesCacheByEndpoint;
 
+static std::mutex s_pollFloorsMutex;
+static RunnerPollFloors s_pollFloors;
+
+static RunnerPollFloors sanitizePollFloors(const RunnerPollFloors &in)
+{
+    RunnerPollFloors out = in;
+    out.lobbyTablesFloorMs = std::max(0, out.lobbyTablesFloorMs);
+    out.lobbyTablesFreshMs = std::max(out.lobbyTablesFloorMs, out.lobbyTablesFreshMs);
+    out.challengePollSseMs = std::max(1, out.challengePollSseMs);
+    out.challengePollNoSseMs = std::max(1, out.challengePollNoSseMs);
+    out.lobbyChatPollMs = std::max(1, out.lobbyChatPollMs);
+    out.roomPollFallbackMs = std::max(1, out.roomPollFallbackMs);
+    out.retryAfterUnitMs = std::max(1, out.retryAfterUnitMs);
+    return out;
+}
+
 static std::shared_ptr<EndpointTablesCacheEntry> getOrCreateTablesCacheEntryLocked(
     const std::string &endpointKey)
 {
@@ -104,6 +120,103 @@ void OctiBotRunner::clearCoalescedTablesCacheForTest()
     s_tablesCacheByEndpoint.clear();
 }
 
+RunnerPollFloors OctiBotRunner::pollFloors()
+{
+    std::lock_guard<std::mutex> lock(s_pollFloorsMutex);
+    return s_pollFloors;
+}
+
+void OctiBotRunner::setPollFloorsForTest(const RunnerPollFloors &floors)
+{
+    std::lock_guard<std::mutex> lock(s_pollFloorsMutex);
+    s_pollFloors = sanitizePollFloors(floors);
+}
+
+void OctiBotRunner::resetPollFloorsForTest()
+{
+    std::lock_guard<std::mutex> lock(s_pollFloorsMutex);
+    s_pollFloors = RunnerPollFloors();
+}
+
+bool OctiBotRunner::noteRateLimited(const char *what,
+                                    int httpStatus,
+                                    int retryAfterSec,
+                                    std::atomic<std::int64_t> &backoffUntilMs) const
+{
+    if (httpStatus != 429) {
+        return false;
+    }
+    const RunnerPollFloors floors = pollFloors();
+    const std::int64_t now = nowMs();
+    const std::int64_t waitMs =
+        static_cast<std::int64_t>(std::max(1, retryAfterSec)) *
+        static_cast<std::int64_t>(floors.retryAfterUnitMs);
+    const std::int64_t until = now + waitMs;
+    std::int64_t prev = backoffUntilMs.load();
+    while (prev < until && !backoffUntilMs.compare_exchange_weak(prev, until)) {
+    }
+    std::int64_t lastLog = _lastRateLimitLogMs.load();
+    const std::string line =
+        std::string("[RateLimit] ") + (what ? what : "poll") +
+        " returned 429; backing off " + std::to_string(waitMs) +
+        " ms (Retry-After=" + std::to_string(retryAfterSec) +
+        "s); SSE streams left connected.";
+    if (now - lastLog >= 30000 &&
+        _lastRateLimitLogMs.compare_exchange_strong(lastLog, now)) {
+        logMsg(2, line);
+    } else {
+        logMsg(4, line);
+    }
+    return true;
+}
+
+void OctiBotRunner::recordKnownRoomSeq(const std::string &roomId, std::int64_t seq)
+{
+    if (roomId.empty() || seq <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_lastKnownRoomSeqRoomId != roomId) {
+        _lastKnownRoomSeqRoomId = roomId;
+        _lastKnownRoomSeq = seq;
+        return;
+    }
+    if (seq > _lastKnownRoomSeq) {
+        _lastKnownRoomSeq = seq;
+    }
+}
+
+bool OctiBotRunner::isOverrideLobbyScanDue(std::uint64_t ovSeq,
+                                           std::int64_t graceUntilMs,
+                                           bool lobbyDirty,
+                                           std::int64_t now) const
+{
+    return overrideLobbyScanDueInMs(ovSeq, graceUntilMs, lobbyDirty, now) <= 0;
+}
+
+std::int64_t OctiBotRunner::overrideLobbyScanDueInMs(std::uint64_t ovSeq,
+                                                     std::int64_t graceUntilMs,
+                                                     bool lobbyDirty,
+                                                     std::int64_t now) const
+{
+    const std::int64_t backoffRem = _lobbyPollBackoffUntilMs.load() - now;
+    std::int64_t dueIn = 0;
+    if (ovSeq == _lastOverrideLobbyFetchSeq && _lastOverrideLobbyFetchMs > 0) {
+        const RunnerPollFloors floors = pollFloors();
+        dueIn = (_lastOverrideLobbyFetchMs + floors.lobbyTablesFloorMs) - now;
+        // During an explicit 2-party join-grace window, allow one reactive
+        // TABLE_UPDATED refresh so the waiting partner joins as soon as the
+        // host table appears, plus one transition scan when grace expires.
+        if (graceUntilMs > 0 && now < graceUntilMs &&
+            !_overrideGraceReactiveUsed && lobbyDirty) {
+            dueIn = 0;
+        } else if (graceUntilMs > 0 && _lastOverrideLobbyFetchMs < graceUntilMs) {
+            dueIn = std::min(dueIn, graceUntilMs - now);
+        }
+    }
+    return std::max(dueIn, backoffRem);
+}
+
 std::string OctiBotRunner::coalescedTablesEndpointKey() const
 {
     const int port = _client.port();
@@ -138,16 +251,51 @@ ApiResult<std::vector<TableSummaryInfo>> OctiBotRunner::listTablesCoalesced(
 {
     const std::string epKey = coalescedTablesEndpointKey();
     if (epKey.empty()) {
-        return const_cast<OctiNetworkClient &>(_client).listTables(false);
+        auto res = const_cast<OctiNetworkClient &>(_client).listTables(false);
+        noteRateLimited("GET /api/v1/tables", res.httpStatus, res.retryAfterSec,
+                        _lobbyPollBackoffUntilMs);
+        return res;
     }
 
-    auto isEntryFreshLocked = [](const EndpointTablesCacheEntry &e,
-                                 std::int64_t checkNowMs) -> bool {
-        return e.hasValue &&
-               (checkNowMs - e.fetchCompletedAtMs < 2000) &&
+    const RunnerPollFloors floors = pollFloors();
+    // Inside the floor a cached snapshot is served even when the lobby seq
+    // advanced (unrelated chat/presence ticks it continuously); only local
+    // mutations (host/join/leave) or an explicit forceFresh bypass it.
+    auto isEntryFreshLocked = [floors](const EndpointTablesCacheEntry &e,
+                                       std::int64_t checkNowMs) -> bool {
+        if (!e.hasValue || e.satisfiedMutationEpoch < e.localMutationEpoch) {
+            return false;
+        }
+        const std::int64_t ageMs = checkNowMs - e.fetchCompletedAtMs;
+        if (ageMs < floors.lobbyTablesFloorMs) {
+            return true;
+        }
+        return (ageMs < floors.lobbyTablesFreshMs) &&
                e.satisfiedLobbySeq >= e.requiredLobbySeq &&
-               e.satisfiedMutationEpoch >= e.localMutationEpoch &&
                e.fetchStartedAtMs >= e.minFetchStartMs;
+    };
+
+    // A 429 Retry-After backoff pauses every /tables read from this actor;
+    // serve the last snapshot (if any) instead of hitting the server again.
+    auto backoffResultLocked = [this](const EndpointTablesCacheEntry &e,
+                                      std::int64_t checkNowMs,
+                                      bool &outActive)
+        -> ApiResult<std::vector<TableSummaryInfo>> {
+        ApiResult<std::vector<TableSummaryInfo>> out;
+        const std::int64_t untilMs = _lobbyPollBackoffUntilMs.load();
+        outActive = checkNowMs < untilMs;
+        if (!outActive) {
+            return out;
+        }
+        if (e.hasValue) {
+            return e.result;
+        }
+        out.ok = false;
+        out.httpStatus = 429;
+        out.errorCode = "RATE_LIMITED";
+        out.errorMessage = "local Retry-After backoff active";
+        out.retryAfterSec = static_cast<int>((untilMs - checkNowMs + 999) / 1000);
+        return out;
     };
 
     if (forceFresh) {
@@ -161,8 +309,15 @@ ApiResult<std::vector<TableSummaryInfo>> OctiBotRunner::listTablesCoalesced(
             startSeq = entry->requiredLobbySeq;
             startMut = entry->localMutationEpoch;
             startMs = nowMs();
+            bool backoffActive = false;
+            auto held = backoffResultLocked(*entry, startMs, backoffActive);
+            if (backoffActive) {
+                return held;
+            }
         }
         auto res = const_cast<OctiNetworkClient &>(_client).listTables(false);
+        noteRateLimited("GET /api/v1/tables", res.httpStatus, res.retryAfterSec,
+                        _lobbyPollBackoffUntilMs);
         if (res.ok) {
             const std::int64_t completedMs = nowMs();
             std::lock_guard<std::mutex> lock(s_tablesCacheMutex);
@@ -189,6 +344,13 @@ ApiResult<std::vector<TableSummaryInfo>> OctiBotRunner::listTablesCoalesced(
     if (isEntryFreshLocked(*entry, nowMs())) {
         return entry->result;
     }
+    {
+        bool backoffActive = false;
+        auto held = backoffResultLocked(*entry, nowMs(), backoffActive);
+        if (backoffActive) {
+            return held;
+        }
+    }
 
     entry->inFlight = true;
     const std::uint64_t startSeq = entry->requiredLobbySeq;
@@ -208,6 +370,8 @@ ApiResult<std::vector<TableSummaryInfo>> OctiBotRunner::listTablesCoalesced(
     }
 
     const std::int64_t completedMs = nowMs();
+    noteRateLimited("GET /api/v1/tables", res.httpStatus, res.retryAfterSec,
+                    _lobbyPollBackoffUntilMs);
     lock.lock();
     if (res.ok &&
         startSeq >= entry->satisfiedLobbySeq &&
@@ -1728,6 +1892,19 @@ void OctiBotRunner::stop() {
         _client.disconnectRobot();
     }
 
+    bool anyRunning = false;
+    {
+        std::lock_guard<std::mutex> lock(s_activeRunnersMutex);
+        for (const auto *r : s_activeRunners) {
+            if (r && r != this && r->_running.load()) {
+                anyRunning = true;
+                break;
+            }
+        }
+    }
+    if (!anyRunning) {
+        clearCoalescedTablesCacheForTest();
+    }
 }
 
 void OctiBotRunner::wakeLoop(bool markRoomDirty, bool markLobbyDirty) {
@@ -1781,44 +1958,94 @@ int OctiBotRunner::computeNextWaitMs() const {
     bool ovActive = false;
     bool isTourneyRoom = false;
     std::int64_t graceUntilMs = 0;
+    std::uint64_t ovSeq = 0;
     bool hasPendingSse = false;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         roomId = _currentRoomId;
         phase = _currentPhase;
         ovActive = _matchOverride.active;
+        ovSeq = ovActive ? _matchOverrideSeq : 0;
         isTourneyRoom = isOfficialMatchRoom(_activeGameView);
         graceUntilMs = _matchOverrideJoinGraceUntilMs;
         hasPendingSse = !_pendingSseActions.empty();
     }
-    if (hasPendingSse || _pendingTournamentPreemptCheck.load()) {
+    // A pending MATCH_FOUND preempt check is consumed only by the unseated
+    // (non-override) lobby scan and the casual waiting-room loop; waking
+    // at 0 ms anywhere else would busy-spin until the room changes.
+    const bool preemptConsumable =
+        (roomId.empty() && !ovActive) || phase == "WAITING_FOR_PLAYERS";
+    if (hasPendingSse) {
         return 0;
     }
     if (isLobbyOnly() || _policy.tableBehavior() == "lobby_only") {
         return lobbyStreamOk ? 5000 : 1000;
     }
-    if (roomId.empty()) {
-        if (ovActive && graceUntilMs > 0) {
-            std::int64_t remGrace = graceUntilMs - nowMs();
-            if (remGrace <= 0) {
-                return 25;
-            }
-            return static_cast<int>(std::clamp<std::int64_t>(remGrace, 25, 250));
-        }
-        return lobbyStreamOk ? 2000 : 500;
+    if (_pendingTournamentPreemptCheck.load() && preemptConsumable) {
+        return 0;
     }
+    const RunnerPollFloors floors = pollFloors();
+    const std::int64_t now = nowMs();
+    if (roomId.empty()) {
+        std::int64_t idleCapMs = lobbyStreamOk ? 2000 : 500;
+        const std::int64_t challengeFloorMs =
+            lobbyStreamOk ? floors.challengePollSseMs : floors.challengePollNoSseMs;
+        idleCapMs = std::min<std::int64_t>(
+            idleCapMs, std::max<std::int64_t>(50, challengeFloorMs / 2));
+        if (floors.lobbyTablesFloorMs > 0) {
+            idleCapMs = std::min<std::int64_t>(
+                idleCapMs, std::max<std::int64_t>(50, floors.lobbyTablesFloorMs / 2));
+        }
+        if (!lobbyStreamOk) {
+            idleCapMs = std::min<std::int64_t>(
+                idleCapMs, std::max<std::int64_t>(50, floors.lobbyChatPollMs / 2));
+        }
+        if (ovActive) {
+            const std::int64_t dueIn =
+                overrideLobbyScanDueInMs(ovSeq, graceUntilMs, _lobbyTablesDirty.load(), now);
+            return static_cast<int>(std::clamp<std::int64_t>(dueIn, 25, idleCapMs));
+        }
+        if (_forceImmediateLobbyScan.load()) {
+            return 0;
+        }
+        if (_lobbyTablesDirty.load() || !lobbyStreamOk) {
+            std::int64_t dueIn = floors.lobbyTablesFloorMs - (now - _lastLobbyTablesFetchMs);
+            dueIn = std::max(dueIn, _lobbyPollBackoffUntilMs.load() - now);
+            return static_cast<int>(std::clamp<std::int64_t>(dueIn, 25, idleCapMs));
+        }
+        return static_cast<int>(idleCapMs);
+    }
+    // A room view read that hit 429 leaves _roomStateDirty set; wake exactly
+    // when the Retry-After backoff ends so the pending move is never dropped.
+    const std::int64_t roomBackoffRem = _roomPollBackoffUntilMs.load() - now;
+    const bool roomBackoffWake = roomBackoffRem > 0 && _roomStateDirty.load();
+    auto capRoomWait = [roomBackoffWake, roomBackoffRem](std::int64_t waitMs) -> int {
+        if (roomBackoffWake) {
+            waitMs = std::min(waitMs, std::max<std::int64_t>(roomBackoffRem, 25));
+        }
+        return static_cast<int>(waitMs);
+    };
     if (phase == "WAITING_FOR_PLAYERS") {
         if (!shouldSkipIdleWaitingLobbyScan(ovActive, false) && _lobbyTablesDirty.load()) {
-            std::int64_t remThrottle = 2000 - (nowMs() - _lastLobbyTablesFetchMs);
+            std::int64_t remThrottle =
+                floors.lobbyTablesFloorMs - (now - _lastLobbyTablesFetchMs);
+            remThrottle = std::max(remThrottle, _lobbyPollBackoffUntilMs.load() - now);
             if (remThrottle <= 25) {
-                return 25;
+                return capRoomWait(25);
             }
-            return static_cast<int>(std::min<std::int64_t>(remThrottle, 2000));
+            return capRoomWait(std::min<std::int64_t>(remThrottle, 2000));
         }
-        return (gameStreamOk && lobbyStreamOk) ? 5000 : 500;
+        return capRoomWait((gameStreamOk && lobbyStreamOk) ? 5000 : 500);
     }
     if (phase == "IN_PROGRESS") {
-        return gameStreamOk ? 1000 : 250;
+        if (gameStreamOk) {
+            return capRoomWait(1000);
+        }
+        if (_roomStateDirty.load() && !roomBackoffWake) {
+            return 25;
+        }
+        std::int64_t fallbackRem = floors.roomPollFallbackMs - (now - _lastRoomFetchMs);
+        return capRoomWait(std::clamp<std::int64_t>(fallbackRem, 25, floors.roomPollFallbackMs));
     }
     if (phase == "FINISHED" || phase == "GAME_OVER" || phase == "ABANDONED") {
         int lingerSec = isTourneyRoom
@@ -4321,12 +4548,16 @@ void OctiBotRunner::pollRecentLobbyChat() {
     }
     std::int64_t now = nowMs();
     std::int64_t lastSeq = 0;
+    if (now < _lobbyPollBackoffUntilMs.load()) {
+        return;
+    }
+    const RunnerPollFloors floors = pollFloors();
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         if (_currentPhase == "IN_PROGRESS") {
             return;
         }
-        if (now - _lastLobbyChatPollMs < 2000) {
+        if (now - _lastLobbyChatPollMs < floors.lobbyChatPollMs) {
             return;
         }
         _lastLobbyChatPollMs = now;
@@ -4335,6 +4566,8 @@ void OctiBotRunner::pollRecentLobbyChat() {
 
     auto lobbyRes = _client.fetchLobbyState();
     if (!lobbyRes.ok) {
+        noteRateLimited("GET /api/v1/lobby/state", lobbyRes.httpStatus,
+                        lobbyRes.retryAfterSec, _lobbyPollBackoffUntilMs);
         return;
     }
     if (lobbyRes.data.latestSeq > 0) {
@@ -4818,7 +5051,12 @@ void OctiBotRunner::pollPendingChallengesFallback() {
         return;
     }
     const std::int64_t now = nowMs();
-    const std::int64_t intervalMs = sseActive ? 5000 : 1500;
+    if (now < _challengePollBackoffUntilMs.load()) {
+        return;
+    }
+    const RunnerPollFloors floors = pollFloors();
+    const std::int64_t intervalMs =
+        sseActive ? floors.challengePollSseMs : floors.challengePollNoSseMs;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         if (now - _lastChallengePollMs < intervalMs) {
@@ -4828,6 +5066,8 @@ void OctiBotRunner::pollPendingChallengesFallback() {
     }
     auto res = _client.listChallenges();
     if (!res.ok) {
+        noteRateLimited("GET /api/v1/challenges", res.httpStatus, res.retryAfterSec,
+                        _challengePollBackoffUntilMs);
         return;
     }
     for (const auto &ch : res.data.incoming) {
@@ -4921,22 +5161,44 @@ void OctiBotRunner::loopStep() {
         exclPlayerUntil = _excludedPlayerUntilMs;
     }
 
+    if (roomId.empty() && !_lastLoopRoomId.empty()) {
+        // Just left a room: allow one immediate lobby scan past the floor.
+        _forceImmediateLobbyScan.store(true);
+    }
+    _lastLoopRoomId = roomId;
+
     if (roomId.empty()) {
         _roomStateDirty.store(false);
         if (!ov.active) {
             (void) pollTournamentSelfService(false);
         }
         bool lobbyStreamOk = _client.isLobbyEventStreamActive();
-        bool shouldScanLobby = _lobbyTablesDirty.exchange(false) ||
+        const RunnerPollFloors idleFloors = pollFloors();
+        const bool forceImmediateScan =
+            !ov.active &&
+            (_forceImmediateLobbyScan.load() || _pendingTournamentPreemptCheck.load());
+        bool shouldScanLobby = _lobbyTablesDirty.load() ||
                                !lobbyStreamOk ||
                                ov.active ||
-                               (now - _lastLobbyTablesFetchMs >= 10000);
+                               forceImmediateScan ||
+                               (now - _lastLobbyTablesFetchMs >= idleFloors.lobbyTablesFloorMs);
         if (!shouldScanLobby) {
             return;
         }
+        if (!ov.active && !forceImmediateScan &&
+            (now - _lastLobbyTablesFetchMs < idleFloors.lobbyTablesFloorMs ||
+             now < _lobbyPollBackoffUntilMs.load())) {
+            // Inside the 10s floor (or a 429 backoff): leave the dirty flag
+            // pending; computeNextWaitMs wakes when the floor expires.
+            return;
+        }
+        const bool lobbyWasDirty = _lobbyTablesDirty.exchange(false);
         if (ov.active) {
             std::unique_lock<std::mutex> ovTryLock(_overrideMutex, std::try_to_lock);
             if (!ovTryLock.owns_lock()) {
+                if (lobbyWasDirty) {
+                    _lobbyTablesDirty.store(true);
+                }
                 return;
             }
             std::int64_t graceUntilMs = 0;
@@ -4978,6 +5240,24 @@ void OctiBotRunner::loopStep() {
                 }
             };
 
+            // Paced override scan: at most one fetch round per lobby floor
+            // (immediately for a new override, once on TABLE_UPDATED during
+            // join-grace, and once at grace expiry).
+            const std::int64_t scanNow = nowMs();
+            if (!isOverrideLobbyScanDue(ovSeq, graceUntilMs, lobbyWasDirty, scanNow)) {
+                if (lobbyWasDirty) {
+                    _lobbyTablesDirty.store(true);
+                }
+                return;
+            }
+            if (_lastOverrideLobbyFetchSeq != ovSeq) {
+                _lastOverrideLobbyFetchSeq = ovSeq;
+                _overrideGraceReactiveUsed = false;
+            } else if (graceUntilMs > 0 && scanNow < graceUntilMs && lobbyWasDirty) {
+                _overrideGraceReactiveUsed = true;
+            }
+            _lastOverrideLobbyFetchMs = scanNow;
+
             if (!ov.targetRoomId.empty()) {
                 auto gvTarget = _client.fetchGameView(ov.targetRoomId);
                 if (gvTarget.ok) {
@@ -5015,8 +5295,21 @@ void OctiBotRunner::loopStep() {
             bool sawUnsupportedTargetTable = false;
             OctiVariantSpec unsupportedTargetSpec;
             std::string unsupportedTargetReason;
-            auto tablesRes = listTablesCoalesced(true);
+            // One GET /api/v1/lobby/state per paced round supplies both the
+            // tables and the online players (no separate /tables read).
+            auto ovLobbyRes = _client.fetchLobbyState();
             _lastLobbyTablesFetchMs = nowMs();
+            if (!ovLobbyRes.ok &&
+                noteRateLimited("GET /api/v1/lobby/state", ovLobbyRes.httpStatus,
+                                ovLobbyRes.retryAfterSec, _lobbyPollBackoffUntilMs)) {
+                return;
+            }
+            ApiResult<std::vector<TableSummaryInfo>> tablesRes;
+            tablesRes.ok = ovLobbyRes.ok;
+            tablesRes.httpStatus = ovLobbyRes.httpStatus;
+            if (ovLobbyRes.ok) {
+                tablesRes.data = ovLobbyRes.data.tables;
+            }
             if (tablesRes.ok && !curTarget.empty()) {
                 for (const auto &t : tablesRes.data) {
                     if (t.phase != "WAITING_FOR_PLAYERS") {
@@ -5101,7 +5394,7 @@ void OctiBotRunner::loopStep() {
                     }
                 }
                 if (!targetOnline) {
-                    auto lobbyRes = _client.fetchLobbyState();
+                    const auto &lobbyRes = ovLobbyRes;
                     if (lobbyRes.ok) {
                         for (const auto &p : lobbyRes.data.players) {
                             if (iequalsStr(p.handle, curTarget)) {
@@ -5182,17 +5475,20 @@ void OctiBotRunner::loopStep() {
 
         // Lobby state & autonomous matchmaking
         std::string behavior = _policy.tableBehavior();
+        // MATCH_FOUND / room exit bypass the lobby floor exactly once.
+        const bool forceImmediateTables =
+            _pendingTournamentPreemptCheck.exchange(false) |
+            _forceImmediateLobbyScan.exchange(false);
         if (behavior == "idle") {
             return;
         }
 
         if (behavior == "auto" || behavior == "join_only" || behavior == "host_only") {
-            _pendingTournamentPreemptCheck.store(false);
             {
                 std::lock_guard<std::mutex> lock(_stateMutex);
                 _pendingMatchFoundRoomId.clear();
             }
-            auto tablesRes = listTablesCoalesced(false);
+            auto tablesRes = listTablesCoalesced(forceImmediateTables);
             _lastLobbyTablesFetchMs = nowMs();
             if (tablesRes.ok) {
                 // Pass 1: Adopt/join any table where we are already seated (prioritizing tournament & exhibition rooms first)
@@ -5522,21 +5818,39 @@ void OctiBotRunner::loopStep() {
     } else {
         // Room active
         bool gameStreamOk = _client.isGameEventStreamActive();
-        bool needRoomFetch = _roomStateDirty.exchange(false) || !gameStreamOk;
+        const RunnerPollFloors roomFloors = pollFloors();
+        const bool roomWasDirty = _roomStateDirty.exchange(false);
+        bool needRoomFetch = roomWasDirty ||
+                             (!gameStreamOk &&
+                              now - _lastRoomFetchMs >= roomFloors.roomPollFallbackMs);
         {
             std::lock_guard<std::mutex> lock(_stateMutex);
             if (_activeGameView.roomId != roomId || _currentPhase == "IDLE" || _currentPhase.empty()) {
                 needRoomFetch = true;
             } else if (_currentPhase == "IN_PROGRESS" &&
-                       (now - _lastRoomFetchMs >= (gameStreamOk ? 10000 : 2000))) {
+                       (now - _lastRoomFetchMs >=
+                        (gameStreamOk ? 10000 : roomFloors.roomPollFallbackMs))) {
                 needRoomFetch = true;
             }
+        }
+
+        if (needRoomFetch && now < _roomPollBackoffUntilMs.load()) {
+            // Retry-After backoff: keep the room dirty so the view (and any
+            // pending turn) is refreshed as soon as the backoff ends;
+            // computeNextWaitMs wakes exactly at _roomPollBackoffUntilMs.
+            _roomStateDirty.store(true);
+            return;
         }
 
         if (needRoomFetch) {
             auto gvRes = _client.fetchGameView(roomId);
             _lastRoomFetchMs = nowMs();
             if (!gvRes.ok) {
+                if (noteRateLimited("GET /api/v1/games/:id", gvRes.httpStatus,
+                                    gvRes.retryAfterSec, _roomPollBackoffUntilMs)) {
+                    _roomStateDirty.store(true);
+                    return;
+                }
                 if (gvRes.httpStatus == 404 || gvRes.httpStatus == 410) {
                     {
                         std::lock_guard<std::mutex> lock(_stateMutex);
@@ -5644,6 +5958,14 @@ void OctiBotRunner::loopStep() {
                     _activeGameViewFetchedMs = _lastRoomFetchMs;
                     _currentPhase = gvRes.data.phase;
                     _currentSeat = foundSeat;
+                    if (gvRes.data.seq > 0) {
+                        if (_lastKnownRoomSeqRoomId != roomId) {
+                            _lastKnownRoomSeqRoomId = roomId;
+                            _lastKnownRoomSeq = gvRes.data.seq;
+                        } else if (gvRes.data.seq > _lastKnownRoomSeq) {
+                            _lastKnownRoomSeq = gvRes.data.seq;
+                        }
+                    }
 
                     std::set<std::string> seatedOpps;
                     for (const auto &seat : gvRes.data.seats) {
@@ -5900,13 +6222,16 @@ void OctiBotRunner::loopStep() {
 
             const bool lobbyDirtyOrUnstreamed =
                 _lobbyTablesDirty.load() || !_client.isLobbyEventStreamActive() || forceLobbyCheckNow;
+            const RunnerPollFloors waitFloors = pollFloors();
             const bool throttleElapsed =
-                forceLobbyCheckNow || ov.active || (now - _lastLobbyTablesFetchMs >= 2000);
+                forceLobbyCheckNow ||
+                ((ov.active || now - _lastLobbyTablesFetchMs >= waitFloors.lobbyTablesFloorMs) &&
+                 now >= _lobbyPollBackoffUntilMs.load());
             if (shouldSkipIdleWaitingLobbyScan(ov.active, forceLobbyCheckNow)) {
                 _lobbyTablesDirty.store(false);
             } else if (!hasValidSeatedOpponent && lobbyDirtyOrUnstreamed && throttleElapsed) {
                 _lobbyTablesDirty.store(false);
-                auto tablesRes = listTablesCoalesced(false);
+                auto tablesRes = listTablesCoalesced(forceLobbyCheckNow);
                 _lastLobbyTablesFetchMs = nowMs();
                 if (tablesRes.ok) {
                     if (!isOfficialMatchRoom(_activeGameView) && _policy.acceptTournamentMatches()) {
@@ -6591,6 +6916,9 @@ bool OctiBotRunner::pollTournamentSelfService(bool forceNow) {
     }
 
     const std::int64_t now = nowMs();
+    if (now < _tournamentPollBackoffUntilMs.load()) {
+        return false;
+    }
     if (!forceNow && _lastTournamentPollMs > 0 &&
         (now - _lastTournamentPollMs < kTournamentPollIntervalMs)) {
         return false;
@@ -6599,6 +6927,8 @@ bool OctiBotRunner::pollTournamentSelfService(bool forceNow) {
 
     auto listRes = _client.listTournaments("", 50, 0);
     if (!listRes.ok) {
+        noteRateLimited("GET /api/v1/tournaments", listRes.httpStatus,
+                        listRes.retryAfterSec, _tournamentPollBackoffUntilMs);
         return false;
     }
 
@@ -6630,6 +6960,10 @@ bool OctiBotRunner::pollTournamentSelfService(bool forceNow) {
 
         auto detRes = _client.fetchTournament(idOrSlug);
         if (!detRes.ok) {
+            if (noteRateLimited("GET /api/v1/tournaments/:id", detRes.httpStatus,
+                                detRes.retryAfterSec, _tournamentPollBackoffUntilMs)) {
+                break;
+            }
             continue;
         }
         const TournamentSummaryInfo &tour = detRes.data.tournament;
@@ -6915,10 +7249,16 @@ void OctiBotRunner::playEngineTurn() {
             auto res = _client.submitMove(roomId, chosenMove, telemetry);
             ok = res.ok;
             moveErr = res.errorMessage;
+            if (res.ok) {
+                recordKnownRoomSeq(roomId, res.data.seq);
+            }
         } else {
             auto res = _client.submitMove(roomId, chosenMove);
             ok = res.ok;
             moveErr = res.errorMessage;
+            if (res.ok) {
+                recordKnownRoomSeq(roomId, res.data.seq);
+            }
         }
         if (ok) {
             wakeLoop(true, false);
@@ -7610,6 +7950,41 @@ void OctiBotRunner::handleGameSseEvent(const std::string &eventType, const std::
         wakeLoop(true, false);
         return;
     } else if (eventType == "TURN" || eventType == "MOVE" || eventType == "GAME_STARTED") {
+        if (eventType == "MOVE") {
+            // Own-move dedup: a MOVE whose room seq is already reflected
+            // locally (our submitMove response or a later room view read)
+            // needs no further GET /api/v1/games/:id.
+            std::int64_t evSeq = 0;
+            std::string evRoom;
+            try {
+                auto j = nlohmann::json::parse(data);
+                if (j.is_object()) {
+                    if (j.contains("seq") && j["seq"].is_number_integer()) {
+                        evSeq = j["seq"].get<std::int64_t>();
+                    }
+                    if (j.contains("room_id") && j["room_id"].is_string()) {
+                        evRoom = normalizeHandleOrId(j["room_id"].get<std::string>(), '#');
+                    }
+                }
+            } catch (...) {
+                evSeq = 0;
+            }
+            bool alreadyApplied = false;
+            if (evSeq > 0) {
+                std::lock_guard<std::mutex> lock(_stateMutex);
+                alreadyApplied =
+                    !_currentRoomId.empty() &&
+                    _lastKnownRoomSeqRoomId == _currentRoomId &&
+                    (evRoom.empty() || evRoom == _currentRoomId) &&
+                    evSeq <= _lastKnownRoomSeq;
+            }
+            if (alreadyApplied) {
+                logMsg(4, "[SSE] MOVE seq=" + std::to_string(evSeq) +
+                          " already applied locally; skipping room view refetch");
+                notifyEvent("TURN");
+                return;
+            }
+        }
         notifyEvent("TURN");
         wakeLoop(true, false);
         return;

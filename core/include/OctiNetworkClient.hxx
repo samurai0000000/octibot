@@ -310,6 +310,24 @@ struct LobbyPlayerInfo {
     std::string engineVersion;
 };
 
+/*
+ * Host capacity a robot reports so the server can admit tables per host:
+ * the host budget (shared by every robot with the same resource_group) and
+ * this robot's own reservation while it plays.
+ */
+struct RobotHostCapacity {
+    std::uint32_t budgetCpuCores = 0;
+    std::uint32_t budgetGpuStreams = 0;
+    std::uint64_t budgetRamMiB = 0;
+    std::uint64_t budgetVramMiB = 0;
+    std::uint32_t reserveCpuThreads = 0;
+    std::uint32_t reserveGpuStreams = 0;
+    std::uint64_t reserveStaticRamMiB = 0;
+    std::uint64_t reserveScratchRamMiB = 0;
+    std::uint64_t reserveStaticVramMiB = 0;
+    std::uint64_t reserveScratchVramMiB = 0;
+};
+
 struct PresenceHeartbeatRequest {
     std::string sessionId;
     std::string activity = "IN_LOBBY";
@@ -1245,6 +1263,13 @@ public:
     void setEndpoint(const std::string &host, int port);
     std::string buildUrl(const std::string &path = "") const;
 
+    /*
+     * Drop every cached ETag / If-None-Match snapshot body.  The cache is
+     * also cleared automatically on setEndpoint(), setSessionToken(),
+     * clearSessionToken() and setBotToken().
+     */
+    void clearHttpCache();
+
     void setSessionToken(const std::string &token);
     std::string sessionToken() const;
     void clearSessionToken();
@@ -1266,6 +1291,10 @@ public:
     void setRobotResourceGroup(const std::string &resourceGroup);
     std::string robotResourceGroup() const;
     void clearRobotResourceGroup();
+
+    void setRobotHostResources(const RobotHostCapacity &resources);
+    bool robotHostResources(RobotHostCapacity &out) const;
+    void clearRobotHostResources();
 
     void setRobotSupportedVariants(
         const std::vector<std::string> &supportedVariants);
